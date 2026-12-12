@@ -330,8 +330,20 @@ void Layout_tick_UI()
                 ImGui::Text("UDP 状态：%s | 后端 %s | %s",
                             jojo::udp::StateName(udp.state),
                             udp.capture_userspace ? "用户态 AF_PACKET"
-                                                  : (udp.capture_twt ? "TwT" : "DFM"),
+                                                  : (udp.capture_twt ? "内核 TwT" : "内核 DFM"),
                             udp.capture_bound ? "已绑定端口" : "未绑定端口");
+                // v21: 内核链路可诊断性。以前内核起不来面板只会显示
+                // "已跳过抓包"，看不出是主 fd 没装、TwT 装不上、还是 init 被拒。
+                {
+                    const bool kernelFd =
+                        driver && driver->is_kernel_driver_connected();
+                    const bool kernelReady =
+                        driver && driver->udp_capture_kernel_ready();
+                    ImGui::Text("内核通道：主 fd %s | 抓包 %s | TwT fd %s",
+                                kernelFd ? "在" : "无",
+                                kernelReady ? "可试" : "不可用",
+                                udp.capture_twt ? "已启用" : "未启用");
+                }
                 if (udp.last_error[0] != '\0')
                     ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.35f, 1.0f),
                                        "抓包：%s", udp.last_error);

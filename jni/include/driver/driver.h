@@ -379,6 +379,9 @@ private:
     jojo::twt::UdpCapture twt_udp_;
     bool twt_udp_enabled_ = false;
     pid_t twt_udp_pid_ = 0;
+    // v21: auto 模式试过一次 TwT 后缓存结果，避免每帧 reboot syscall
+    bool twt_udp_probe_failed_ = false;
+    int  twt_udp_probe_errno_ = 0;
 
     // DFM 主 fd 上的 UDP 抓包（0x4010441A / 0xC028441B / 0xC0304429 / 0x0000441C）
     bool  dfm_udp_enabled_ = false;
@@ -481,6 +484,9 @@ public:
     bool udp_capture_available() const;
     // 当前抓包走的是哪条后端：true=TwT（独立 fd），false=DFM 主 fd
     bool udp_capture_twt_backend() const { return twt_udp_enabled_; }
+    // v21: 内核抓包可用性探针。不看 DFM 主 fd（那只是内存通道），
+    // 而是看「主 fd 或 TwT fd 至少有一条能开」。
+    bool udp_capture_kernel_ready();
     // DFM 后端的绑定句柄（未绑定时为 0）
     uint64_t udp_capture_handle() const { return dfm_udp_handle_; }
 

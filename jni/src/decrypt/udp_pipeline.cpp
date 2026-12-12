@@ -94,6 +94,25 @@ bool Pipeline::Tick(std::int32_t game_pid, int backend, bool kernel_allowed)
         return TickUserspace(game_pid) > 0;
     }
 
+    // v21：用户态跑着的时候，每 ~5 s 试一次回到内核（驱动可能是后加载的，
+    // 也可能用户后来把 ko 装上了）。切回成功就丢掉 AF_PACKET。
+    if (userspace_mode_ && stats_.ticks % 300 == 0)
+    {
+        if (driver->udp_capture_init(game_pid, 0x08000010u, backend_mode_))
+        {
+            userspace_.Close();
+            userspace_mode_ = false;
+            running_ = true;
+            active_pid_ = game_pid;
+            bind_ok_ = false;
+            last_bind_tick_ = 0;
+            init_failures_ = 0;
+            stats_.last_error[0] = '\0';
+            UDP_LOGI("UDP capture upgraded userspace -> kernel (pid=%d backend=%s)",
+                     game_pid, driver->udp_capture_twt_backend() ? "TwT" : "DFM");
+        }
+    }
+
     // 切换后端：释放旧后端，清掉退避状态，下一帧重新初始化。
     if (backend_mode_ != backend)
     {
@@ -131,39 +150,31 @@ bool Pipeline::Tick(std::int32_t game_pid, int backend, bool kernel_allowed)
         samples_.clear();
         harvest_tried_ = false;
         key_ready_ = keys_.HasKey();
-        if (!driver->is_kernel_driver_connected())
-        {
-            // v20：没有驱动 fd 时不再停用，直接走用户态 AF_PACKET。
-            UDP_LOGI("kernel driver not connected -> userspace AF_PACKET backend");
-            return TickUserspace(game_pid) > 0;
-        }
+        // v21：内核优先。以前这里先看 is_kernel_driver_connected()（只反映
+        // DFM 主 fd），主 fd 装不上就把整条内核链路短路掉，TwT 永远轮不到。
+        // 现在直接调 udp_capture_init，由驱动层决定 DFM / TwT 哪条能开。
         if (!driver->udp_capture_init(game_pid, 0x08000010u, backend_mode_))
         {
             ++init_failures_;
-            stats_.state = PipelineState::NoDriver;
             stats_.capture = driver->udp_capture_stats();
             const char *backendName = backend_mode_ == 1
                                           ? "仅TwT"
                                           : backend_mode_ == 2 ? "仅DFM" : "自动";
-            if (init_failures_ >= 3)
+            const int twtErr = stats_.capture.last_errno;
+            // 内核确实开不起来 → 当帧就落用户态，不等 5 秒退避，
+            // 也不永久停用（用户态本来就能用，没必要禁掉整条管线）。
+            if (init_failures_ == 1)
             {
-                init_disabled_ = true;
+                UDP_LOGW("kernel UDP capture unavailable (%s errno=%d) -> userspace AF_PACKET",
+                         backendName, twtErr);
                 std::snprintf(stats_.last_error, sizeof(stats_.last_error),
-                              "抓包初始化连续失败 %d 次（%s），已停用；切一次解密方式可重试",
-                              init_failures_, backendName);
+                              "内核抓包不可用（%s errno=%d），已切用户态 AF_PACKET",
+                              backendName, twtErr);
             }
-            else
-            {
-                next_init_tick_ = stats_.ticks + 300; // ~5 s @60fps
-                std::snprintf(stats_.last_error, sizeof(stats_.last_error),
-                              "抓包初始化失败（%s，第 %d 次，5 秒后重试）",
-                              backendName, init_failures_);
-            }
-            UDP_LOGW("UDP capture init failed for pid=%d backend=%s failures=%d",
-                     game_pid, backendName, init_failures_);
-            return false;
+            return TickUserspace(game_pid) > 0;
         }
         init_failures_ = 0;
+        init_disabled_ = false;
         next_init_tick_ = 0;
         stats_.last_error[0] = '\0';
         running_ = true;
@@ -212,8 +223,18 @@ bool Pipeline::Tick(std::int32_t game_pid, int backend, bool kernel_allowed)
     std::uint32_t got = 0;
     if (!driver->udp_capture_read(read_buffer_.data(), kReadBatch, &got))
     {
-        stats_.state = PipelineState::NoDriver;
-        return false;
+        // v21: 内核读到一半失效（驱动卸载 / hook 被摘）→ 不把管线判死，
+        // 直接切用户态，下一帧 socket 就能续上。
+        if (running_)
+        {
+            driver->udp_capture_release();
+            running_ = false;
+            active_pid_ = 0;
+        }
+        UDP_LOGW("kernel UDP read failed -> fallback to userspace AF_PACKET");
+        std::snprintf(stats_.last_error, sizeof(stats_.last_error),
+                      "内核抓包读失败，已切用户态 AF_PACKET");
+        return TickUserspace(game_pid) > 0;
     }
 
     if (got == 0)

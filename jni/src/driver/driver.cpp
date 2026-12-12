@@ -57,6 +57,8 @@
     __android_log_print(ANDROID_LOG_INFO, "JoJo", __VA_ARGS__)
 #define DRIVER_LOGE(...) \
     __android_log_print(ANDROID_LOG_ERROR, "JoJo", __VA_ARGS__)
+#define DRIVER_LOGW(...) \
+    __android_log_print(ANDROID_LOG_WARN, "JoJo", __VA_ARGS__)
 
 // 单次 pwrite 上限：KO process_mem_rw_core@0x7aac 是 `cmp x25,#1,lsl#12`
 // 超过 0x1000 直接返回 -E2BIG(-7)，所以用户态必须切片。
@@ -665,8 +667,30 @@ bool paradise_driver::udp_capture_init(pid_t target_pid, uint32_t queue_bytes,
     }
     if (backend == 0 && fd < 0)
     {
-        // auto 且没有 DFM 主 fd：直接放弃，不调用 reboot syscall。
-        DRIVER_LOGE("UDP capture auto: no DFM fd, skip (TwT 需显式选择)");
+        // v21: auto 且没有 DFM 主 fd 时不再直接放弃 —— 先真试一次 TwT。
+        // 老版本在这里 return false，导致纯 proc-mem 环境下内核抓包永远
+        // 起不来（面板只会显示「已跳过抓包」）。TwT 装 fd 走 reboot 号
+        // syscall，失败会留下 errno，被 udp_capture_kernel_ready() 缓存。
+        if (twt_udp_probe_failed_)
+        {
+            DRIVER_LOGE("UDP capture auto: TwT previously failed (errno=%d), skip",
+                        twt_udp_probe_errno_);
+            return false;
+        }
+        DRIVER_LOGI("UDP capture auto: no DFM fd, probing TwT");
+        if (twt_udp_.Enable(target_pid))
+        {
+            twt_udp_pid_ = target_pid;
+            twt_udp_enabled_ = true;
+            twt_udp_probe_failed_ = false;
+            twt_udp_probe_errno_ = 0;
+            DRIVER_LOGI("TwT UDP capture enabled via auto: pid=%d", target_pid);
+            return true;
+        }
+        twt_udp_probe_failed_ = true;
+        twt_udp_probe_errno_ = twt_udp_.GetStats().last_errno;
+        DRIVER_LOGE("UDP capture auto: TwT probe failed errno=%d",
+                    twt_udp_probe_errno_);
         return false;
     }
 
@@ -750,6 +774,17 @@ bool paradise_driver::udp_capture_read(void *buffer, uint32_t max_records,
     dfm_udp_captured_ = read.captured;
     if (records_read)
         *records_read = std::min<uint32_t>(read.out_count, want);
+    // v21: 记录数已夹紧；同时把"内核确实在抓包"这个事实透出给面板。
+    if (read.out_count == 0 && read.captured == 0 && read.overflow == 0)
+    {
+        static uint64_t emptyReads = 0;
+        if (++emptyReads == 1 || (emptyReads % 600) == 0)
+        {
+            DRIVER_LOGW("DFM udp_capture_read 连续空读 %llu 次（captured=0，"
+                        "说明 hook 没挂到目标 socket，或还没 bind）",
+                        static_cast<unsigned long long>(emptyReads));
+        }
+    }
     return true;
 }
 
@@ -846,6 +881,22 @@ bool paradise_driver::udp_capture_available() const
     if (twt_udp_.GetStats().opened && twt_udp_.GetStats().running)
         return true;
     return dfm_udp_enabled_ && fd >= 0;
+}
+
+// v21: 内核抓包是否可能可用。与 is_kernel_driver_connected() 的区别：
+//   前者只反映 DFM 主 fd（内存通道），后者把 TwT 独立 fd 也算进来。
+// 已确认 TwT 装不上时返回 false 并缓存 errno，避免每帧 syscall。
+bool paradise_driver::udp_capture_kernel_ready()
+{
+    if (dfm_udp_enabled_ && fd >= 0)
+        return true;
+    if (twt_udp_.GetStats().running)
+        return true;
+    if (twt_udp_probe_failed_)
+        return false;
+    if (fd >= 0)
+        return true; // 主 fd 在，DFM 抓包还没 init 但可以试
+    return !twt_udp_probe_failed_;
 }
 
 // ---------------------------------------------------------------------------

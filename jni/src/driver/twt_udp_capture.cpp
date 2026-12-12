@@ -248,14 +248,20 @@ size_t UdpCapture::Read(std::vector<UdpCapPacket> &out, uint32_t max_packets)
             out.clear();
             return 0;
         }
-        out.resize(v1.out_count);
+        // v21: out_count 由内核填写，必须夹到 [0, max_packets] 再 resize ——
+        // 驱动回坏值时直接 resize(0xFFFFFFFF) 会把进程撑爆。
+        const uint32_t v1_count =
+            v1.out_count > max_packets ? max_packets : v1.out_count;
+        out.resize(v1_count);
         stats_.overflow = v1.overflow;
         stats_.captured = v1.captured;
         stats_.exact_bound = false;
     }
     else
     {
-        out.resize(req.out_count);
+        const uint32_t v2_count =
+            req.out_count > max_packets ? max_packets : req.out_count;
+        out.resize(v2_count);
         stats_.overflow = req.overflow;
         stats_.captured = req.captured;
         stats_.exact_bound = (req.out_flags & kUdpCapStateExactBound) != 0;
