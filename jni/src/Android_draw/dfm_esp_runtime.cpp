@@ -197,6 +197,124 @@ namespace
         }
     }
 
+    // ===== v9: 本赛季 Pawn / 相机偏移候选 =====
+    // SDK_Classes.hpp 已确认 APlayerController::AcknowledgedPawn = 0x3F0；
+    // AController::Pawn(0x3A0) 在历史赛季可用，保留为候选。
+    constexpr uint32_t kPawnOffsets[] = {0x3F0, 0x3A0, 0x398, 0x3A8, 0x3B0};
+    // SDK 确认 PlayerCameraManager = 0x408；0x400(MyHUD)/0x410/0x418 仅作兜底。
+    constexpr uint32_t kCameraMgrOffsets[] = {0x408, 0x400, 0x410, 0x418};
+
+    uintptr_t ReadPawnCandidate(uintptr_t controller, uint32_t *usedOffset)
+    {
+        if (!IsObject(controller))
+            return 0;
+        for (uint32_t offset : kPawnOffsets)
+        {
+            const uintptr_t pawn = driver->read<uintptr_t>(controller + offset);
+            if (!IsObject(pawn))
+                continue;
+            // 排除落在 PlayerState / Component 上的伪指针：ClassPrivate 必须可读。
+            const uintptr_t classPrivate =
+                driver->read<uintptr_t>(pawn + Offset::UObject::ClassPrivate);
+            if (!DFMEspRuntime::IsPointer(classPrivate))
+                continue;
+            if (usedOffset != nullptr)
+                *usedOffset = offset;
+            return pawn;
+        }
+        return 0;
+    }
+
+    uintptr_t ReadCameraCandidate(uintptr_t controller, uint32_t *usedOffset)
+    {
+        if (!IsObject(controller))
+            return 0;
+        for (uint32_t offset : kCameraMgrOffsets)
+        {
+            const uintptr_t camera = driver->read<uintptr_t>(controller + offset);
+            if (!DFMEspRuntime::IsPointer(camera))
+                continue;
+            if (usedOffset != nullptr)
+                *usedOffset = offset;
+            return camera;
+        }
+        return 0;
+    }
+
+    // Actor 世界坐标：RootComponent(0x180) -> ComponentToWorld(0x210).Translation(0x10)，
+    // 失败再退 CapsuleComponent(0x3E0) 与 Actor 自身（同一 FTransform 布局）。
+    bool ReadActorLocation(uintptr_t actor, Vector3 &out)
+    {
+        const uintptr_t root =
+            driver->read<uintptr_t>(actor + Offset::Actor::RootComponent);
+        if (DFMEspRuntime::IsPointer(root))
+        {
+            Vector3 location{};
+            if (driver->read(root + Offset::Component::Position2,
+                             &location, sizeof(location)) &&
+                DFMEspRuntime::IsWorldVector(location))
+            {
+                out = location;
+                return true;
+            }
+        }
+        const uintptr_t capsule =
+            driver->read<uintptr_t>(actor + Offset::Character::CapsuleComponent);
+        if (DFMEspRuntime::IsPointer(capsule))
+        {
+            Vector3 location{};
+            if (driver->read(capsule + Offset::Component::Position2,
+                             &location, sizeof(location)) &&
+                DFMEspRuntime::IsWorldVector(location))
+            {
+                out = location;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // 相机 POV 全部失效时，用本地 Pawn 合成视角：
+    //   位置 = Pawn 世界坐标 + 眼高；旋转 = Controller::ControlRotation；FOV = 90
+    bool BuildSyntheticView(uintptr_t pawn,
+                            uintptr_t controller,
+                            MinimalViewInfo &view)
+    {
+        Vector3 location{};
+        if (!ReadActorLocation(pawn, location))
+            return false;
+
+        float eyeHeight = driver->read<float>(pawn + Offset::Pawn::BaseEyeHeight);
+        if (!(eyeHeight > 1.0f && eyeHeight < 300.0f))
+        {
+            const uintptr_t capsule =
+                driver->read<uintptr_t>(
+                    pawn + Offset::Character::CapsuleComponent);
+            eyeHeight = DFMEspRuntime::IsPointer(capsule)
+                ? driver->read<float>(capsule + Offset::CapsuleComp::HalfHeight)
+                : 0.0f;
+            if (!(eyeHeight > 1.0f && eyeHeight < 300.0f))
+                eyeHeight = 64.0f;
+        }
+
+        FRotator rotation{};
+        if (!driver->read(controller + Offset::Controller::ControlRotation,
+                          &rotation, sizeof(rotation)) ||
+            !std::isfinite(rotation.Pitch) ||
+            !std::isfinite(rotation.Yaw) ||
+            !std::isfinite(rotation.Roll))
+        {
+            rotation.Pitch = 0.0f;
+            rotation.Yaw = 0.0f;
+            rotation.Roll = 0.0f;
+        }
+
+        view.Location = Vector3(location.x, location.y, location.z + eyeHeight);
+        view.Rotation = rotation;
+        view.FOV = 90.0f;
+        return IsValidView(view);
+    }
+
     // 相机 POV 两套候选：旧赛季直读 vs CameraCachePrivate(0x2D60)+POV(0x10)。
     // 本赛季 SDK 没有解出 CameraCache 偏移，哪套能读出合法视角就用哪套。
     struct CameraCandidate
@@ -277,17 +395,13 @@ namespace
                         driver->read<uintptr_t>(localPlayer + pcOffset);
                     if (!IsObject(controller))
                         continue;
+                    uint32_t pawnOffset = 0;
+                    uint32_t cameraOffset = 0;
                     const uintptr_t pawn =
-                        driver->read<uintptr_t>(
-                            controller + Offset::PlayerController::Pawn);
+                        ReadPawnCandidate(controller, &pawnOffset);
                     const uintptr_t camera =
-                        driver->read<uintptr_t>(
-                            controller + Offset::PlayerController::CameraMgr);
-                    if (!IsObject(pawn) || !DFMEspRuntime::IsPointer(camera))
-                        continue;
-                    MinimalViewInfo view{};
-                    const char *cameraSource = nullptr;
-                    if (!ReadCameraPov(camera, view, &cameraSource))
+                        ReadCameraCandidate(controller, &cameraOffset);
+                    if (!IsObject(pawn))
                         continue;
 
                     frame.controller = controller;
@@ -296,15 +410,18 @@ namespace
                     std::snprintf(
                         detail, detailSize,
                         "giOff=0x%X gi=0x%llX playersOff=0x%X lpOff=0x%X "
-                        "lp=0x%llX pc=0x%llX cam=0x%llX camSrc=%s",
+                        "lp=0x%llX pc=0x%llX pawn=0x%llX pawnOff=0x%X "
+                        "cam=0x%llX camOff=0x%X",
                         giOffset,
                         static_cast<unsigned long long>(gameInstance),
                         playersOffset,
                         pcOffset,
                         static_cast<unsigned long long>(localPlayer),
                         static_cast<unsigned long long>(controller),
+                        static_cast<unsigned long long>(pawn),
+                        pawnOffset,
                         static_cast<unsigned long long>(camera),
-                        cameraSource != nullptr ? cameraSource : "?");
+                        cameraOffset);
                     return true;
                 }
             }
@@ -340,44 +457,53 @@ namespace
             DFMEspRuntime::GetActors(world);
         int controllerCandidates = 0;
         std::string sample;
-        for (const DFMEspRuntime::ActorRecord &record : actors)
+        for (int pass = 0; pass < 2; ++pass)
         {
-            if (record.className.find("Controller") == std::string::npos)
-                continue;
-            if (++controllerCandidates <= 4)
+            for (const DFMEspRuntime::ActorRecord &record : actors)
             {
-                if (!sample.empty())
-                    sample += ",";
-                sample += record.className;
+                const bool preferred =
+                    record.className.find("PlayerController") != std::string::npos;
+                const bool anyController =
+                    record.className.find("Controller") != std::string::npos;
+                if (!anyController)
+                    continue;
+                if (pass == 0 && !preferred)
+                    continue;
+                if (pass == 1 && preferred)
+                    continue;
+                if (++controllerCandidates <= 4)
+                {
+                    if (!sample.empty())
+                        sample += ",";
+                    sample += record.className;
+                }
+
+                const uintptr_t controller = record.actor;
+                uint32_t pawnOffset = 0;
+                uint32_t cameraOffset = 0;
+                const uintptr_t pawn =
+                    ReadPawnCandidate(controller, &pawnOffset);
+                const uintptr_t camera =
+                    ReadCameraCandidate(controller, &cameraOffset);
+                if (!IsObject(pawn))
+                    continue;
+
+                frame.controller = controller;
+                frame.pawn = pawn;
+                frame.cameraManager = camera;
+                std::snprintf(
+                    detail, detailSize,
+                    "actors=%zu ctrl=%d pc=0x%llX pawn=0x%llX pawnOff=0x%X "
+                    "cam=0x%llX camOff=0x%X",
+                    actors.size(),
+                    controllerCandidates,
+                    static_cast<unsigned long long>(controller),
+                    static_cast<unsigned long long>(pawn),
+                    pawnOffset,
+                    static_cast<unsigned long long>(camera),
+                    cameraOffset);
+                return true;
             }
-
-            const uintptr_t controller = record.actor;
-            const uintptr_t pawn =
-                driver->read<uintptr_t>(
-                    controller + Offset::PlayerController::Pawn);
-            const uintptr_t camera =
-                driver->read<uintptr_t>(
-                    controller + Offset::PlayerController::CameraMgr);
-            if (!IsObject(pawn) || !DFMEspRuntime::IsPointer(camera))
-                continue;
-            MinimalViewInfo view{};
-            const char *cameraSource = nullptr;
-            if (!ReadCameraPov(camera, view, &cameraSource))
-                continue;
-
-            frame.controller = controller;
-            frame.pawn = pawn;
-            frame.cameraManager = camera;
-            std::snprintf(
-                detail, detailSize,
-                "actors=%zu ctrl=%d pc=0x%llX pawn=0x%llX cam=0x%llX camSrc=%s",
-                actors.size(),
-                controllerCandidates,
-                static_cast<unsigned long long>(controller),
-                static_cast<unsigned long long>(pawn),
-                static_cast<unsigned long long>(camera),
-                cameraSource != nullptr ? cameraSource : "?");
-            return true;
         }
 
         std::snprintf(
@@ -424,9 +550,16 @@ namespace
             frame.world, frame, resolveDetail, sizeof(resolveDetail));
         if (!resolved)
         {
-            EMU_LOGW("Frame回退: GameInstance/LocalPlayer 未命中（%s），"
-                     "改从 Actor 列表找 PlayerController",
-                     resolveDetail);
+            static long long s_lastFallbackLog = -1;
+            const long long fallbackNow =
+                static_cast<long long>(std::time(nullptr));
+            if (fallbackNow != s_lastFallbackLog)
+            {
+                s_lastFallbackLog = fallbackNow;
+                EMU_LOGW("Frame回退: GameInstance/LocalPlayer 未命中（%s），"
+                         "改从 Actor 列表找 PlayerController",
+                         resolveDetail);
+            }
             resolved = TryResolveFromActors(
                 frame.world, frame, resolveDetail, sizeof(resolveDetail));
             if (!resolved)
@@ -480,69 +613,84 @@ namespace
             }
         }
 
-        frame.pawn =
-            driver->read<uintptr_t>(
-                frame.controller + Offset::PlayerController::Pawn);
+        uint32_t pawnOffset = 0;
+        uint32_t cameraOffset = 0;
+        frame.pawn = ReadPawnCandidate(frame.controller, &pawnOffset);
         frame.cameraManager =
-            driver->read<uintptr_t>(
-                frame.controller + Offset::PlayerController::CameraMgr);
-        if (!IsObject(frame.pawn) || !IsPointer(frame.cameraManager))
+            ReadCameraCandidate(frame.controller, &cameraOffset);
+        if (!IsObject(frame.pawn))
         {
-            char detail[96]{};
-            std::snprintf(detail, sizeof(detail), "pc=0x%llX pawn=0x%llX cam=0x%llX",
+            char detail[128]{};
+            std::snprintf(detail, sizeof(detail),
+                          "pc=0x%llX pawn=0x%llX pawnOff=0x%X "
+                          "cam=0x%llX camOff=0x%X",
                           static_cast<unsigned long long>(frame.controller),
                           static_cast<unsigned long long>(frame.pawn),
-                          static_cast<unsigned long long>(frame.cameraManager));
+                          pawnOffset,
+                          static_cast<unsigned long long>(frame.cameraManager),
+                          cameraOffset);
             ReportFrameFailure("Pawn/Camera", detail);
             return false;
         }
 
+        // PlayerState 只用于队伍/阵营配色，读不到不再中断绘制。
         frame.playerState =
             driver->read<uintptr_t>(
                 frame.pawn + Offset::Actor::PlayerState);
-        if (!IsPointer(frame.playerState))
+        frame.team = 0;
+        frame.camp = 0;
+        if (IsPointer(frame.playerState))
         {
-            char detail[96]{};
-            std::snprintf(detail, sizeof(detail), "pawn=0x%llX ps=0x%llX",
-                          static_cast<unsigned long long>(frame.pawn),
-                          static_cast<unsigned long long>(frame.playerState));
-            ReportFrameFailure("PlayerState", detail);
-            return false;
+            const uintptr_t teamComponent =
+                driver->read<uintptr_t>(
+                    frame.pawn + Offset::Actor::TeamMgrComponent);
+            if (IsPointer(teamComponent))
+            {
+                frame.team = driver->read<int>(
+                    teamComponent + Offset::TeamComponent::TeamID);
+                frame.camp = driver->read<int>(
+                    teamComponent + Offset::TeamComponent::FactionID);
+            }
+            else
+            {
+                frame.team = driver->read<int>(
+                    frame.playerState + Offset::PlayerState::TeamID);
+                frame.camp = driver->read<int>(
+                    frame.playerState + Offset::PlayerState::Camp);
+            }
         }
 
-        const uintptr_t teamComponent =
-            driver->read<uintptr_t>(
-                frame.pawn + Offset::Actor::TeamMgrComponent);
-        if (IsPointer(teamComponent))
-        {
-            frame.team = driver->read<int>(
-                teamComponent + Offset::TeamComponent::TeamID);
-            frame.camp = driver->read<int>(
-                teamComponent + Offset::TeamComponent::FactionID);
-        }
-        else
-        {
-            frame.team = driver->read<int>(
-                frame.playerState + Offset::PlayerState::TeamID);
-            frame.camp = driver->read<int>(
-                frame.playerState + Offset::PlayerState::Camp);
-        }
-
+        // v9：相机 POV 命中就用真相机；全失效时用 Pawn 合成视角兜底，
+        // 保证 Frame 一定建立、ESP 一定进入绘制。
         const char *cameraSource = nullptr;
-        if (!ReadCameraPov(frame.cameraManager, frame.view, &cameraSource) ||
-            !BuildProjection(frame.view, frame.projection))
+        MinimalViewInfo view{};
+        bool haveView = false;
+        if (DFMEspRuntime::IsPointer(frame.cameraManager) &&
+            ReadCameraPov(frame.cameraManager, view, &cameraSource))
+        {
+            haveView = true;
+        }
+        else if (BuildSyntheticView(frame.pawn, frame.controller, view))
+        {
+            cameraSource = "synthetic(pawn)";
+            haveView = true;
+        }
+        if (!haveView || !BuildProjection(view, frame.projection))
         {
             char detail[160]{};
             std::snprintf(detail, sizeof(detail),
-                          "cam=0x%llX loc=(%.0f,%.0f,%.0f) rot=(%.1f,%.1f,%.1f) fov=%.1f",
+                          "cam=0x%llX pawn=0x%llX loc=(%.0f,%.0f,%.0f) "
+                          "rot=(%.1f,%.1f,%.1f) fov=%.1f",
                           static_cast<unsigned long long>(frame.cameraManager),
-                          frame.view.Location.x, frame.view.Location.y,
-                          frame.view.Location.z,
-                          frame.view.Rotation.Pitch, frame.view.Rotation.Yaw,
-                          frame.view.Rotation.Roll, frame.view.FOV);
+                          static_cast<unsigned long long>(frame.pawn),
+                          view.Location.x, view.Location.y,
+                          view.Location.z,
+                          view.Rotation.Pitch, view.Rotation.Yaw,
+                          view.Rotation.Roll, view.FOV);
             ReportFrameFailure("CameraPOV/Projection", detail);
             return false;
         }
+        frame.view = view;
         {
             static const char *lastSource = nullptr;
             static long long lastLog = -1;

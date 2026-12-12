@@ -123,7 +123,7 @@ namespace Offset {
 
     namespace PlayerController {
         constexpr uintptr_t CameraMgr = 0x408;              // APlayerController::PlayerCameraManager
-        constexpr uintptr_t Pawn = 0x3A0;                   // AController::Pawn
+        constexpr uintptr_t Pawn = 0x3F0;                   // APlayerController::AcknowledgedPawn (SDK 2026-12 确认；0x3A0 旧值仅作候选)
         constexpr uintptr_t MyHUD = 0x400;                  // APlayerController::MyHUD
         constexpr uintptr_t NetConnection = 0x568;          // APlayerController::NetConnection
         // 注: BigMapViewport 属于 UDFMapBaseHUDView, 不在 PlayerController 上,
