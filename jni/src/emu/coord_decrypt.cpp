@@ -154,7 +154,7 @@ std::vector<uint8_t> g_cachedShellcode;
 
 // v16 诊断：find_dec 失败时把候选方法的反汇编 + component 结构落盘，
 // 供离线补 finder 模式（每把加密不同，只能靠真机样本迭代）。
-constexpr const char *kEvidenceDisasmPath = "/sdcard/JoJo_dec.txt";
+constexpr const char *kEvidenceDisasmPath = "/sdcard/QingQingliyuan_dec.txt";
 int g_evidenceCandidates = 0;
 bool g_componentDumped = false;
 
