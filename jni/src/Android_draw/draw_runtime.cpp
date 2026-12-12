@@ -276,6 +276,10 @@ void Layout_tick_UI()
                             es.bridgeReady ? "就绪" : "未就绪",
                             es.candidates,
                             es.probeOk ? "成功" : "失败");
+                ImGui::Text("模式：%s",
+                            es.mode == 1 ? "明文直读 (ComponentToWorld)"
+                                         : es.mode == 2 ? "桥仿真 (Unicorn)"
+                                                        : "未就绪");
                 ImGui::Text("Unicorn %s | 参数 %s | key=0x%llX ring=0x%llX",
                             es.unicornReady ? "OK" : "FAIL",
                             es.paramsReady ? "OK" : "FAIL",
@@ -325,8 +329,9 @@ void Layout_tick_UI()
                     jojo::udp::SharedPipeline().GetStats();
                 ImGui::Text("UDP 状态：%s | 后端 %s | %s",
                             jojo::udp::StateName(udp.state),
-                            udp.capture_twt ? "TwT" : "DFM",
-                            udp.capture_bound ? "已绑定 socket" : "未绑定 socket");
+                            udp.capture_userspace ? "用户态 AF_PACKET"
+                                                  : (udp.capture_twt ? "TwT" : "DFM"),
+                            udp.capture_bound ? "已绑定端口" : "未绑定端口");
                 if (udp.last_error[0] != '\0')
                     ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.35f, 1.0f),
                                        "抓包：%s", udp.last_error);
@@ -337,6 +342,8 @@ void Layout_tick_UI()
                     static_cast<unsigned long long>(udp.decoded),
                     static_cast<unsigned long long>(udp.decoded_a),
                     static_cast<unsigned long long>(udp.decoded_b));
+                if (udp.capture_userspace)
+                    ImGui::TextDisabled("用户态抓包：socket 直读，未调用任何内核 ioctl");
                 ImGui::Text(
                     "内核 captured %llu | overflow %llu | truncated %llu",
                     static_cast<unsigned long long>(udp.capture.captured),

@@ -26,6 +26,8 @@ constexpr std::size_t kMaxSamples = 8;
 constexpr std::size_t kMessageHeadBytes = 64;
 constexpr std::uint64_t kHarvestIntervalTicks = 600; // ~5 s @120fps
 constexpr std::uint32_t kReadBatch = jojo::twt::kUdpCapReadMax;
+// v20: AF_PACKET 用户态后端每轮最多取这么多包。
+constexpr std::uint32_t kUserspaceBatch = 32;
 
 std::uint64_t NowNs()
 {
@@ -79,7 +81,8 @@ bool Pipeline::Tick(std::int32_t game_pid, int backend, bool kernel_allowed)
         return false;
     }
 
-    // v15：内核抓包显式授权。默认配置下这一步直接返回，一个 ioctl 都不发。
+    // v20：内核抓包仍然默认关（一个 ioctl 都不发），但不再等于「不能抓」——
+    // 关掉内核门时自动落到 AF_PACKET 用户态后端，纯 socket，不需要驱动。
     if (!kernel_allowed)
     {
         if (running_)
@@ -88,10 +91,7 @@ bool Pipeline::Tick(std::int32_t game_pid, int backend, bool kernel_allowed)
             running_ = false;
             active_pid_ = 0;
         }
-        stats_.state = PipelineState::NoDriver;
-        std::snprintf(stats_.last_error, sizeof(stats_.last_error),
-                      "未授权内核抓包：请勾选「允许内核抓包」（可能重启游戏）");
-        return false;
+        return TickUserspace(game_pid) > 0;
     }
 
     // 切换后端：释放旧后端，清掉退避状态，下一帧重新初始化。
@@ -133,14 +133,9 @@ bool Pipeline::Tick(std::int32_t game_pid, int backend, bool kernel_allowed)
         key_ready_ = keys_.HasKey();
         if (!driver->is_kernel_driver_connected())
         {
-            // 纯 proc-mem 模式下抓包只能靠 syscall/ioctl，部分环境会被
-            // 游戏自保护直接重启；这里提前停用，不碰任何内核接口。
-            init_disabled_ = true;
-            stats_.state = PipelineState::NoDriver;
-            std::snprintf(stats_.last_error, sizeof(stats_.last_error),
-                          "内核驱动未连接（纯 proc-mem 模式）：已跳过抓包，未调用内核接口");
-            UDP_LOGW("UDP capture skipped: kernel driver not connected");
-            return false;
+            // v20：没有驱动 fd 时不再停用，直接走用户态 AF_PACKET。
+            UDP_LOGI("kernel driver not connected -> userspace AF_PACKET backend");
+            return TickUserspace(game_pid) > 0;
         }
         if (!driver->udp_capture_init(game_pid, 0x08000010u, backend_mode_))
         {
@@ -230,6 +225,19 @@ bool Pipeline::Tick(std::int32_t game_pid, int backend, bool kernel_allowed)
         return true;
     }
 
+    ProcessBatch(got, game_pid);
+
+    if (!key_ready_)
+        stats_.state = PipelineState::NeedKey;
+    else if (stats_.decoded > 0)
+        stats_.state = PipelineState::Decoding;
+    else
+        stats_.state = PipelineState::WaitingData;
+    return true;
+}
+
+void Pipeline::ProcessBatch(std::uint32_t got, std::int32_t game_pid)
+{
     for (std::uint32_t i = 0; i < got; ++i)
     {
         const jojo::twt::UdpCapPacket &packet = read_buffer_[i];
@@ -302,6 +310,70 @@ bool Pipeline::Tick(std::int32_t game_pid, int backend, bool kernel_allowed)
         stats_.chain_strict = keys_.chain_strict_ok;
         stats_.chain_relaxed = keys_.chain_relaxed_ok;
     }
+}
+
+// v20: 用户态 AF_PACKET 后端。整个函数不发任何 ioctl / syscall 注入，
+// 只做 socket 收发 + 复用同一套魔数过滤/采样/解密/密钥收割。
+std::size_t Pipeline::TickUserspace(std::int32_t game_pid)
+{
+    if (!userspace_mode_ || !userspace_.IsOpen())
+    {
+        if (!userspace_.Open(game_pid))
+        {
+            stats_.state = PipelineState::NoDriver;
+            std::snprintf(stats_.last_error, sizeof(stats_.last_error), "%s",
+                          userspace_.LastError());
+            UDP_LOGW("userspace capture open failed: %s", userspace_.LastError());
+            return 0;
+        }
+        userspace_mode_ = true;
+        active_pid_ = game_pid;
+        samples_.clear();
+        harvest_tried_ = false;
+        key_ready_ = keys_.HasKey();
+        UDP_LOGI("UDP pipeline started (userspace AF_PACKET): pid=%d port=%u key=%s",
+                 game_pid,
+                 static_cast<unsigned>(userspace_.GetStats().game_port),
+                 key_ready_ ? KeySourceName(keys_.Source()) : "none");
+    }
+    if (active_pid_ != game_pid)
+    {
+        userspace_.Close();
+        userspace_mode_ = false;
+        return 0;
+    }
+
+    if (read_buffer_.size() != kUserspaceBatch)
+        read_buffer_.resize(kUserspaceBatch);
+    const std::size_t got = userspace_.Read(read_buffer_, kUserspaceBatch);
+
+    const AfPacketStats af = userspace_.GetStats();
+    stats_.capture_userspace = true;
+    stats_.capture_twt = false;
+    stats_.capture_bound = af.bound_port;
+    stats_.capture_fd = -1;
+    stats_.key_source = keys_.Source();
+
+    if (got == 0)
+    {
+        if (!key_ready_)
+            stats_.state = stats_.packets_magic > 0 ? PipelineState::NeedKey
+                                                    : PipelineState::WaitingData;
+        else if (stats_.decoded > 0)
+            stats_.state = PipelineState::Decoding;
+        else
+            stats_.state = PipelineState::WaitingData;
+        if (stats_.packets_magic == 0 && af.udp_packets > 0)
+        {
+            std::snprintf(stats_.last_error, sizeof(stats_.last_error),
+                          "已抓到 %llu 个 UDP 包，但都不是 0x00000B00 头（端口过滤 %u）",
+                          static_cast<unsigned long long>(af.udp_packets),
+                          static_cast<unsigned>(af.game_port));
+        }
+        return 0;
+    }
+
+    ProcessBatch(static_cast<std::uint32_t>(got), game_pid);
 
     if (!key_ready_)
         stats_.state = PipelineState::NeedKey;
@@ -309,7 +381,7 @@ bool Pipeline::Tick(std::int32_t game_pid, int backend, bool kernel_allowed)
         stats_.state = PipelineState::Decoding;
     else
         stats_.state = PipelineState::WaitingData;
-    return true;
+    return got;
 }
 
 Outcome Pipeline::Feed(const std::uint8_t *data, std::size_t size)
@@ -373,6 +445,8 @@ void Pipeline::Stop()
     std::lock_guard<std::mutex> lock(mutex_);
     if (running_ && driver)
         driver->udp_capture_release();
+    userspace_.Close();
+    userspace_mode_ = false;
     running_ = false;
     active_pid_ = 0;
     init_failures_ = 0;

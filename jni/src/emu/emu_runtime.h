@@ -16,6 +16,8 @@ struct Status
 	bool probeOk = false;       // FindDec + Unicorn 参数准备成功
 	bool unicornReady = false;
 	bool paramsReady = false;
+	// v20: 0=未就绪 / 1=明文直读 / 2=桥仿真
+	int mode = 0;
 	uint64_t keyOffset = 0;
 	int64_t indexOffset = 0;
 	uint32_t poolOffset = 0;

@@ -50,7 +50,10 @@ const char *StatusName(Status status) noexcept;
 constexpr std::uint32_t kPacketMagic = 0x00000B00U; // 2816
 constexpr std::size_t   kPacketHeaderSize = 9U;     // 密文从 +9 开始
 constexpr std::size_t   kChecksumSize = 2U;         // 明文尾部 2 字节
-constexpr std::uint32_t kChecksumSeed = 2091U;
+// v20: 35937 = 33^3。asm 是 h = (le32(packet)>>8) * 33^3 + packet[4]，
+// 再 4 次 33*h + packet[5..8]。旧值 2091 是 (packet[4]+2091) 里的加数，
+// 被当成初值后 packet[4] 多乘一次 33，真包全部 bad_checksum。
+constexpr std::uint32_t kChecksumSeed = 35937U;
 constexpr std::uint32_t kChecksumMul = 33U;
 constexpr std::size_t   kPlainMax = 8000U;          // 0x1F40
 constexpr std::uint32_t kSubMagic = 0x2CA4U;        // 11428

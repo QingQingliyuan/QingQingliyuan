@@ -145,9 +145,19 @@ std::uint16_t Decoder::ChecksumValue(const std::uint8_t *packet,
                                      const std::uint8_t *plain,
                                      std::size_t plain_len)
 {
-    // h = 2091，先吃 packet[4..8]，再吃明文（不含最后 2 字节）
-    std::uint32_t h = kChecksumSeed;
-    for (std::size_t i = 4; i < 9; ++i)
+    // v20 修正：种子权重。
+    // 样本 0x4F9494..0x4F94DC 逐指令：
+    //   LDR  W9, [SP]          ; W9 = le32(packet) >> 8 = 0x00000B = 11
+    //   MOV  W8, #0x8C61       ; 35937 = 33^3
+    //   LDRB W19, [X25,#4]     ; packet[4]
+    //   MADD W8, W9, W8, W19   ; h = 11*33^3 + packet[4]   ← packet[4] 只加一次
+    //   ADD  W8, W8, W8, LSL#5 ; 再连续 4 次 ×33 + packet[5..8]
+    // 旧代码写的是 h = 2091 起手再吃 packet[4..8]（5 次乘），等于把
+    // packet[4] 多乘了一次 33 → 真包恒 bad_checksum → 候选密钥全灭。
+    // 等价写法：h = 11*33^3 + packet[4]；for i in 5..8: h = 33h + packet[i]
+    const std::uint32_t lead = ReadLe32(packet) >> 8;
+    std::uint32_t h = lead * kChecksumSeed + packet[4];
+    for (std::size_t i = 5; i < 9; ++i)
         h = kChecksumMul * h + packet[i];
     for (std::size_t i = 0; i < plain_len; ++i)
         h = kChecksumMul * h + plain[i];

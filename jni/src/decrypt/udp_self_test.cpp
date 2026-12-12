@@ -24,6 +24,52 @@ namespace jojo::udp
 namespace
 {
 
+// v20: 外部锚点。自检原来用 Decoder::ChecksumValue 生成校验位再用同一个
+// 函数验证 —— 自洽闭环，抓不到种子错（2091 当初值让 packet[4] 多乘一次 33，
+// 真包恒 bad_checksum）。这里按 asm 0x4F9494..0x4F94DC 手写一遍独立算式，
+// 并给出两组的已知答案，跑自检时先比这个。
+struct AnchorCase
+{
+    std::uint8_t packet[9];
+    std::uint8_t body[16];
+    std::uint16_t expect;
+};
+
+// 用例 1: packet = 00 0B 00 00 11 22 33 44 00, body = 0x00..0x0F
+//   h = 11*33^3 + 0x11; ×33+0x22; ×33+0x33; ×33+0x44; ×33+0x00; 再吃 16 字节
+// 用例 2: 同 packet, body 全 0
+constexpr AnchorCase kAnchorCases[] = {
+    {{0x00, 0x0B, 0x00, 0x00, 0x11, 0x22, 0x33, 0x44, 0x00},
+     {0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07,
+      0x08, 0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F},
+     3405},
+    {{0x00, 0x0B, 0x00, 0x00, 0x11, 0x22, 0x33, 0x44, 0x00},
+     {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+     22229},
+};
+
+// 逐指令复算（不调用 Decoder::ChecksumValue）：
+//   W9 = le32(packet) >> 8
+//   W8 = 0x8C61 (33^3)
+//   MADD W8, W9, W8, packet[4]
+//   for i in 5..8: W8 = 33*W8 + packet[i]
+//   for b in body: W8 = 33*W8 + b
+std::uint16_t AnchorChecksum(const std::uint8_t *packet,
+                             const std::uint8_t *body,
+                             std::size_t body_len)
+{
+    const std::uint32_t lead = static_cast<std::uint32_t>(packet[0]) |
+                               (static_cast<std::uint32_t>(packet[1]) << 8) |
+                               (static_cast<std::uint32_t>(packet[2]) << 16) |
+                               (static_cast<std::uint32_t>(packet[3]) << 24);
+    std::uint32_t h = (lead >> 8) * 35937U + packet[4];
+    for (std::size_t i = 5; i < 9; ++i)
+        h = 33U * h + packet[i];
+    for (std::size_t i = 0; i < body_len; ++i)
+        h = 33U * h + body[i];
+    return static_cast<std::uint16_t>(h & 0xFFFFU);
+}
+
 std::mutex g_reportMutex;
 char g_report[1024] =
     "解码自检：还没跑过。点「解码自检」按钮，会造一条合法加密包走完整解码链路。";
@@ -294,6 +340,29 @@ SelfTestReport RunDecoderSelfTest()
     {
         seed = seed * 1664525u + 1013904223u;
         key[i] = static_cast<std::uint8_t>((seed >> 24) & 0xFF);
+    }
+
+    // v20: 先比外部锚点。两条都必须和手算已知答案一致，否则直接判失败 ——
+    // 后面造的包都是同一条链路自洽生成的，种子错了也照样 PASS。
+    // volatile：不让 clang 把这两条常量比较在编译期折掉，否则真机日志里
+    // 看不到任何 anchor 记录，回归时就不知道是没跑还是跑过。
+    volatile std::size_t anchorCount =
+        sizeof(kAnchorCases) / sizeof(kAnchorCases[0]);
+    for (std::size_t i = 0; i < anchorCount; ++i)
+    {
+        const AnchorCase &c = kAnchorCases[i];
+        const std::uint16_t got = AnchorChecksum(c.packet, c.body, sizeof(c.body));
+        if (got != c.expect)
+        {
+            std::snprintf(report.stage, sizeof(report.stage), "anchor[%zu]", i);
+            std::snprintf(report.detail, sizeof(report.detail),
+                          "33 进制校验种子错：算得 %u，asm 锚点 %u（2091 当初值会让"
+                          " packet[4] 多乘一次 33，真包恒 bad_checksum）",
+                          static_cast<unsigned>(got),
+                          static_cast<unsigned>(c.expect));
+            Publish(report);
+            return report;
+        }
     }
 
     if (!RunOne(report, false, report.x, report.y, report.z, report.id, key))

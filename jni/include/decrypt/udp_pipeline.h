@@ -20,6 +20,7 @@
 // ============================================================================
 #pragma once
 
+#include "decrypt/udp_afpacket.h"
 #include "decrypt/udp_key_provider.h"
 #include "decrypt/udp_packet_decoder.h"
 #include "driver/twt_udp_capture.h"
@@ -37,7 +38,7 @@ namespace jojo::udp
 enum class PipelineState
 {
     Idle = 0,       // 未开启
-    NoDriver,       // TwT 驱动不可用
+    NoDriver,       // 驱动不可用（且用户态后端也没起来）
     NoGame,         // 没有目标 pid
     WaitingData,    // 已开抓包，还没收到包
     NeedKey,        // 有包，但密钥没取到
@@ -72,6 +73,7 @@ struct PipelineStats
     KeySource key_source = KeySource::None;
     jojo::twt::Stats capture{};
     bool capture_twt = false;           // 抓包后端：true=TwT，false=DFM 主 fd
+    bool capture_userspace = false;     // v20: AF_PACKET 用户态后端（不碰 ioctl）
     bool capture_bound = false;         // 是否 bind 到具体 socket
     std::int32_t capture_fd = -1;       // 绑定的游戏 UDP socket fd（-1=没找到）
     // v14：初始化失败原因（UI 直接显示；不再每帧重试驱动 ioctl）
@@ -141,6 +143,13 @@ private:
     std::uint64_t next_init_tick_ = 0;
     bool init_disabled_ = false;
     std::vector<jojo::twt::UdpCapPacket> read_buffer_;
+    // v20: 内核门被关 / 驱动缺失时的用户态后端（AF_PACKET），
+    // 完全走 socket，不发任何 ioctl。
+    jojo::udp::AfPacketCapture userspace_;
+    bool userspace_mode_ = false;
+    std::size_t TickUserspace(std::int32_t game_pid);
+    // 内核 / 用户态两条后端共用的批处理：魔数过滤 → 采样 → 解密 → 密钥收割。
+    void ProcessBatch(std::uint32_t got, std::int32_t game_pid);
 };
 
 Pipeline &SharedPipeline();

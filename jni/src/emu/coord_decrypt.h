@@ -43,6 +43,8 @@ struct DebugInfo
 	bool v87Supported = false;
 	bool unicornReady = false;
 	bool paramsReady = false;
+	// v20: 0=未就绪 / 1=明文直读（ComponentToWorld）/ 2=桥仿真
+	int mode = 0;
 };
 
 void Tick(bool enabled, uint64_t libUE4);

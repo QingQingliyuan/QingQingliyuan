@@ -41,6 +41,9 @@ uint64_t g_lastWaitLogMs = 0;
 
 int g_candidates = 0;
 bool g_probeOk = false;
+// v20: 解密模式（1=明文直读 / 2=桥仿真），面板直接用，不再每帧取锁。
+int g_mode = 0;
+bool g_plainLogged = false;
 // v18: 桥扫描连续失败计数。兜底扫描很贵（要读几十 MB 代码段），
 // 连续失败到阈值就停手，不再定时重扫，只在用户点「重新探测」时重来。
 int g_scanFailStreak = 0;
@@ -342,6 +345,40 @@ void RunDiscovery()
 		return;
 	}
 	++g_probeAttempts;
+
+	// v20: 明文直读优先。component 的 +0x220/+0x148 就是世界坐标，能读就算
+	// 成功，直接跳过桥扫描 —— 100MB 扫段 + 反汇编正是 v19 每隔 10 s 卡一下、
+	// 候选 0 命中的来源。
+	{
+		CoordDecrypt::DebugInfo plainInfo{};
+		if (CoordDecrypt::Probe(g_base, g_component) &&
+			CoordDecrypt::GetDebugInfo(plainInfo) && plainInfo.mode == 1)
+		{
+			g_probeOk = true;
+			g_mode = 1;
+			g_candidates = 0;
+			g_unicornReady = false;
+			g_paramsReady = true;
+			g_keyOffset = 0;
+			g_ringOffset = 0;
+			g_indexOffset = 0;
+			g_poolOffset = 0;
+			g_v87Supported = false;
+			g_scanFailStreak = 0;
+			g_scanGivenUp = false;
+			emu::SetLastError("-");
+			const uint64_t plainNow = NowMs();
+			if (!g_plainLogged || plainNow - g_lastScanLogMs >= 30000)
+			{
+				g_lastScanLogMs = plainNow;
+				g_plainLogged = true;
+				EMU_LOGI("emu mode=plain: component=0x%llX 直读 ComponentToWorld.Translation，跳过桥扫描",
+						 static_cast<unsigned long long>(g_component));
+			}
+			return;
+		}
+	}
+
 	// v18: 已经放弃就只做一次轻量确认，不再跑完整扫描。
 	if (g_scanGivenUp)
 	{
@@ -446,6 +483,7 @@ void RunDiscovery()
 	CoordDecrypt::GetDebugInfo(info);
 	g_unicornReady = info.unicornReady;
 	g_paramsReady = info.paramsReady;
+	g_mode = info.mode;
 	g_v87Supported = info.v87Supported;
 	g_keyOffset = info.keyOffset;
 	g_ringOffset = info.ringOffset;
@@ -494,6 +532,7 @@ void WorkerLoop()
 		{
 			CoordDecrypt::Reset();
 			g_probeOk = false;
+			g_mode = 0;
 			g_unicornReady = false;
 			g_paramsReady = false;
 			g_keyOffset = 0;
@@ -665,6 +704,8 @@ void Reset()
 	g_scanGivenUp = false;
 	g_manualProbe = false;
 	g_probeOk = false;
+	g_mode = 0;
+	g_plainLogged = false;
 	g_unicornReady = false;
 	g_paramsReady = false;
 	g_coordOk = 0;
@@ -702,6 +743,7 @@ Status GetStatus()
 	status.probeOk = g_probeOk;
 	status.unicornReady = g_unicornReady;
 	status.paramsReady = g_paramsReady;
+	status.mode = g_mode;
 	status.keyOffset = g_keyOffset;
 	status.indexOffset = g_indexOffset;
 	status.poolOffset = g_poolOffset;
@@ -734,7 +776,7 @@ void SetComponentHint(uint64_t component)
 
 bool TryReadCoordinate(uint64_t component, float &x, float &y, float &z)
 {
-	if (!EmuWanted() || !g_probeOk || !g_configured)
+	if (!EmuWanted() || !g_configured)
 		return false;
 	// 后台正在扫描/反汇编时直接跳过：TryRead 会等 CoordDecrypt 的锁，
 	// 等下去就是每帧卡住（之前 1.6 FPS 的来源之一）。

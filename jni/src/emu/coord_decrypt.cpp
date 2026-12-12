@@ -95,6 +95,12 @@ struct DecryptContext
 	bool enabled = false;
 	bool unicornReady = false;
 	bool paramsReady = false;
+	// v20: 明文直读。component 的 +0x220/+0x148 就是 ComponentToWorld.Translation，
+	// 桥仿真三轮 0 命中后以这条为准，Unicorn 只保留 fallback 身份。
+	bool plainReady = false;
+	uint64_t plainComponent = 0;
+	Coordinate lastPlain{};
+	uint64_t lastPlainFrame = 0;
 };
 
 struct DecryptSlot
@@ -175,6 +181,39 @@ bool PositionMatches(const Coordinate &decoded, const Coordinate &plain)
 	return dx <= tol && dy <= tol && dz <= tol;
 }
 
+// v20: 明文模式。传送/复活本来就会瞬移，所以跳变只计数+打日志，不否决；
+// 真正要挡的 (1,1,1) 已经在 ReadPlainPosition 的幅值门里处理掉了。
+constexpr float kPlainJumpLimit = 200000.0f;
+uint64_t g_plainJumps = 0;
+
+bool ReadPlainPositionTracked(uint64_t component, Coordinate &out, uint64_t frame)
+{
+	if (!ReadPlainPosition(component, out))
+		return false;
+	if (g_context.plainComponent == component && g_context.lastPlainFrame != 0)
+	{
+		const float dx = std::fabs(out.x - g_context.lastPlain.x);
+		const float dy = std::fabs(out.y - g_context.lastPlain.y);
+		const float dz = std::fabs(out.z - g_context.lastPlain.z);
+		if (std::max(dx, std::max(dy, dz)) > kPlainJumpLimit)
+		{
+			++g_plainJumps;
+			if (g_plainJumps <= 4 || (g_plainJumps % 64) == 0)
+			{
+				std::printf("[plain] jump #%llu component=0x%llX (%.0f,%.0f,%.0f) -> (%.0f,%.0f,%.0f)\n",
+							static_cast<unsigned long long>(g_plainJumps),
+							static_cast<unsigned long long>(component),
+							g_context.lastPlain.x, g_context.lastPlain.y, g_context.lastPlain.z,
+							out.x, out.y, out.z);
+			}
+		}
+	}
+	g_context.plainComponent = component;
+	g_context.lastPlain = out;
+	g_context.lastPlainFrame = frame;
+	return true;
+}
+
 bool ReadMemory(uint64_t address, void *buffer, size_t size)
 {
 	return CoordDriverBridge::Read(Untag(address), buffer, size);
@@ -193,6 +232,7 @@ void CloseDecryptLocked()
 	std::vector<uint8_t>().swap(g_cachedShellcode);
 	g_evidenceCandidates = 0;
 	g_componentDumped = false;
+	g_plainJumps = 0;
 }
 
 void DumpComponentOnce(uint64_t component, uint64_t keyOffset)
@@ -795,6 +835,24 @@ bool TryInitFromBridge(uint64_t context, uint64_t entry, uint64_t component)
 
 bool EnsureInitialized(uint64_t component)
 {
+	// v20: 明文直读优先。component 可读就直接就绪，完全不进桥扫描。
+	if (g_context.plainReady && IsPointer(component) && component == g_context.plainComponent)
+		return true;
+	if (IsPointer(component))
+	{
+		Coordinate plain{};
+		if (ReadPlainPosition(component, plain))
+		{
+			g_context.plainReady = true;
+			g_context.plainComponent = component;
+			g_context.lastPlain = plain;
+			g_context.lastPlainFrame = g_context.frame;
+			std::printf("[plain] ready component=0x%llX (%.1f,%.1f,%.1f) 跳过桥扫描\n",
+						static_cast<unsigned long long>(component),
+						plain.x, plain.y, plain.z);
+			return true;
+		}
+	}
 	if (g_context.unicornReady && g_context.paramsReady)
 		return true;
 	if (!IsPointer(g_context.libUE4))
@@ -897,6 +955,14 @@ bool TryRead(uint64_t component, Coordinate &out)
 	std::lock_guard<std::mutex> lock(g_mutex);
 	if (!g_context.enabled || !IsPointer(component))
 		return false;
+	// v20: 明文快路径。v17/v18/v19 三轮里桥路径 0 命中（新版 libUE4 没有
+	// 「+0xA0 存解密入口」的桥对象），而 component 的 +0x220/+0x148 本来就是
+	// 明文世界坐标。先直读，读不到才退回仿真。
+	if (ReadPlainPositionTracked(component, out, g_context.frame))
+	{
+		g_context.plainReady = true;
+		return true;
+	}
 	if (!g_context.paramsReady && !EnsureInitialized(component))
 		return false;
 
@@ -1228,6 +1294,19 @@ bool Probe(uint64_t libUE4, uint64_t component)
 	g_context.enabled = true;
 	g_context.libUE4 = libUE4;
 	++g_context.frame;
+	// v20: 明文可读就算 Probe 成功，不再跑 100MB 扫段 + 反汇编。
+	if (IsPointer(component))
+	{
+		Coordinate plain{};
+		if (ReadPlainPosition(component, plain))
+		{
+			g_context.plainReady = true;
+			g_context.plainComponent = component;
+			g_context.lastPlain = plain;
+			g_context.lastPlainFrame = g_context.frame;
+			return true;
+		}
+	}
 	return EnsureInitialized(component);
 }
 
@@ -1248,7 +1327,9 @@ bool GetDebugInfo(DebugInfo &info)
 	info.v87Supported = g_findDec.v87_supported;
 	info.unicornReady = g_context.unicornReady;
 	info.paramsReady = g_context.paramsReady;
-	return info.unicornReady;
+	// v20: 0=未就绪 / 1=明文直读 / 2=桥仿真
+	info.mode = g_context.plainReady ? 1 : (g_context.unicornReady ? 2 : 0);
+	return g_context.plainReady || g_context.unicornReady;
 }
 
 void Reset()
