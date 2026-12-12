@@ -71,6 +71,11 @@ std::atomic<bool> g_workerStarted{false};
 std::atomic<bool> g_workerExit{false};
 std::atomic<bool> g_probeRequest{false};
 std::atomic<bool> g_probeBusy{false};
+// v19: 「重新探测」以前在 UI 线程里 StopWorker() -> g_worker.join()，
+// 后台正在跑 Probe（持 g_mutex、反汇编几十万条）时按钮一按就卡到
+// fps=9.3（实测 03:36:33.671 -> 03:36:33.867）。现在只置标志，
+// 由后台线程在下一个循环自己重置，渲染线程永不 join。
+std::atomic<bool> g_restartRequest{false};
 
 uint64_t NowMs()
 {
@@ -353,7 +358,7 @@ void RunDiscovery()
 		// v17 P0: 把拒绝原因分布打出来，一眼能看出是 self/align/read/exec/no-madd
 		// 哪一类把候选筛掉了。
 		EMU_LOGI("[scan] %s | segments=%llu bytes=%llu slots=%llu ptrLike=%llu candidates=%zu "
-				 "reject=%llu[self=%llu align=%llu read=%llu exec=%llu madd=%llu]",
+				 "reject=%llu[self=%llu align=%llu read=%llu exec=%llu madd=%llu shape=%llu]",
 				 scan.message,
 				 static_cast<unsigned long long>(scan.segments),
 				 static_cast<unsigned long long>(scan.bytesScanned),
@@ -365,7 +370,8 @@ void RunDiscovery()
 				 static_cast<unsigned long long>(scan.rejectAlign),
 				 static_cast<unsigned long long>(scan.rejectRead),
 				 static_cast<unsigned long long>(scan.rejectExec),
-				 static_cast<unsigned long long>(scan.rejectNoMadd));
+				 static_cast<unsigned long long>(scan.rejectNoMadd),
+				 static_cast<unsigned long long>(scan.rejectShape));
 	}
 
 	if (scan.candidates.empty())
@@ -483,6 +489,20 @@ void WorkerLoop()
 {
 	while (!g_workerExit.load())
 	{
+		// v19: 「重新探测」的重置在后台线程做，UI 线程不再 join。
+		if (g_restartRequest.exchange(false))
+		{
+			CoordDecrypt::Reset();
+			g_probeOk = false;
+			g_unicornReady = false;
+			g_paramsReady = false;
+			g_keyOffset = 0;
+			g_indexOffset = 0;
+			g_poolOffset = 0;
+			g_ringOffset = 0;
+			g_v87Supported = false;
+			g_probeRequest.store(true);
+		}
 		if (g_probeRequest.exchange(false))
 		{
 			g_probeBusy.store(true);
@@ -656,10 +676,9 @@ void Reset()
 
 void RetryNow()
 {
-	// 先停后台线程再清状态：否则 CoordDecrypt::Reset() 会和正在跑的
-	// Probe 抢同一把锁，按钮按下去像卡死。
-	StopWorker();
-	CoordDecrypt::Reset();
+	// v19: 不在渲染线程里 StopWorker()+join()，也不在这里拿 g_mutex。
+	// 后台线程可能在 Probe 里持有 g_mutex 几十秒，join 会把 UI 冻住
+	// （实测 fps 9.3）。这里只置标志，重置与重扫都由后台线程完成。
 	g_lastDiscoveryMs = 0;
 	g_lastScanLogMs = 0;
 	g_lastWaitLogMs = 0;
@@ -667,9 +686,8 @@ void RetryNow()
 	g_scanGivenUp = false;
 	g_manualProbe = true; // RetryNow 是手动动作
 	g_candidates = 0;
-	g_probeOk = false;
-	g_unicornReady = false;
-	g_paramsReady = false;
+	EnsureWorker();
+	g_restartRequest.store(true);
 	SetLastError("手动重试：重新扫描桥对象");
 	EMU_LOGI("emu manual retry requested");
 }

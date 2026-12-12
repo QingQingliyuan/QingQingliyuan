@@ -1407,6 +1407,17 @@ namespace
         const bool verboseLevelLog = levelLogNow - s_lastLevelLogSec >= 30;
         if (verboseLevelLog)
             s_lastLevelLogSec = levelLogNow;
+        // v19: 以前这里对 265 个 level 每个都打一行 EMU_LOGI，30 秒一次
+        // 刷出 265 行（实测 03:35:27 那一秒 550 行），写盘 + 格式化直接
+        // 把渲染线程拖到 9 FPS。现在只详细打前 8 个命中/前 4 个未命中，
+        // 其余聚合成一行汇总。
+        constexpr int kLevelLogHitCap = 8;
+        constexpr int kLevelLogMissCap = 4;
+        int levelLogHits = 0;
+        int levelLogMisses = 0;
+        int levelLogOkTotal = 0;
+        int levelLogMissTotal = 0;
+        int levelLogActorsTotal = 0;
         for (uintptr_t level : levels) {
                 const int thisLevel = levelIndex++;
                 if (scannedActorPointers >= kMaxScannedActorPointers ||
@@ -1418,25 +1429,35 @@ namespace
                 if (!ResolveLevelActors(level, actorAddress, actorCount,
                                         actorMode))
                 {
-                    EMU_LOGW("ULevel 数组链未命中 level[%d]=0x%llX cluster=0x%llX "
-                             "a98=0x%llX/%d a1f0=0x%llX/%d",
-                             thisLevel,
-                             static_cast<unsigned long long>(level),
-                             static_cast<unsigned long long>(driver->read<uintptr_t>(
-                                 level + Offset::Level::ActorCluster)),
-                             static_cast<unsigned long long>(driver->read<uintptr_t>(
-                                 level + Offset::Level::ActorArray)),
-                             driver->read<int32_t>(level + Offset::Level::ActorCount),
-                             static_cast<unsigned long long>(driver->read<uintptr_t>(
-                                 level + Offset::Level::ActorArrayFallback)),
-                             driver->read<int32_t>(level + Offset::Level::ActorCountFallback));
+                    ++levelLogMissTotal;
+                    if (verboseLevelLog && levelLogMisses < kLevelLogMissCap)
+                    {
+                        ++levelLogMisses;
+                        EMU_LOGW("ULevel 数组链未命中 level[%d]=0x%llX cluster=0x%llX "
+                                 "a98=0x%llX/%d a1f0=0x%llX/%d",
+                                 thisLevel,
+                                 static_cast<unsigned long long>(level),
+                                 static_cast<unsigned long long>(driver->read<uintptr_t>(
+                                     level + Offset::Level::ActorCluster)),
+                                 static_cast<unsigned long long>(driver->read<uintptr_t>(
+                                     level + Offset::Level::ActorArray)),
+                                 driver->read<int32_t>(level + Offset::Level::ActorCount),
+                                 static_cast<unsigned long long>(driver->read<uintptr_t>(
+                                     level + Offset::Level::ActorArrayFallback)),
+                                 driver->read<int32_t>(level + Offset::Level::ActorCountFallback));
+                    }
                     continue;
                 }
                 activeActorMode = actorMode;
-                if (verboseLevelLog)
+                ++levelLogOkTotal;
+                levelLogActorsTotal += actorCount;
+                if (verboseLevelLog && levelLogHits < kLevelLogHitCap)
+                {
+                    ++levelLogHits;
                     EMU_LOGI("level[%d]=0x%llX chain=%s n=%d", thisLevel,
                              static_cast<unsigned long long>(level),
                              kLevelActorModeNames[actorMode], actorCount);
+                }
                 activeActorCount += actorCount;
                 for (int i = 0;
                      i < actorCount &&
@@ -1474,6 +1495,13 @@ namespace
                      g_actorCache.actors.size(),
                      activeActorMode >= 0 ? kLevelActorModeNames[activeActorMode] : "none",
                      activeActorCount, elapsedMs);
+        if (verboseLevelLog && (levelLogOkTotal > kLevelLogHitCap ||
+                                levelLogMissTotal > kLevelLogMissCap))
+        {
+            EMU_LOGI("levels 汇总: ok=%d miss=%d actors=%d (逐条仅打印前 %d/%d)",
+                     levelLogOkTotal, levelLogMissTotal, levelLogActorsTotal,
+                     kLevelLogHitCap, kLevelLogMissCap);
+        }
         if (elapsedMs > 200)
         {
             EMU_LOGW("RefreshActors 慢: %lld ms actors=%zu chain=%s n=%d",

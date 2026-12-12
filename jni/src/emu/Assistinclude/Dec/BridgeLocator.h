@@ -32,6 +32,7 @@ struct BridgeScanResult
 	uint64_t rejectRead = 0;
 	uint64_t rejectExec = 0;
 	uint64_t rejectNoMadd = 0;
+	uint64_t rejectShape = 0;   // v19: 有 MADD 但缺 hash_end/第二条 MADD
 	uint64_t fallbackHeads = 0;
 	std::vector<uint32_t> entryOffsets; // 兜底扫描实测到的 entry 字段偏移
 	std::vector<BridgeCandidate> candidates;

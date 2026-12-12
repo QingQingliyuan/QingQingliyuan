@@ -51,9 +51,28 @@ constexpr uint64_t kMaxShellcodeDumpSize = 128ULL * 1024ULL * 1024ULL;
 // v14: capstone 的 cs_disasm(count=0) 会把整段都反汇编成 cs_insn（每条
 // ~240B + detail），119MB 的 .text 会直接 OOM。find_dec 只需要入口函数
 // 前后的一小段（create_method 上限 20000 条 ≈ 80KB），所以固定取窗口。
-constexpr uint64_t kAnalysisWindowBack = 256ULL * 1024ULL;
-constexpr uint64_t kAnalysisWindowForward = 1280ULL * 1024ULL;
+// v19: 原窗口 256KB + 1280KB = 1.5MB，每个候选都要 pread 384 次 +
+// capstone 反汇编 37 万条，4 个候选直接把渲染线程饿死（fps 117 -> 9.3）。
+// find_dec 的 create_method 上限是 20000 条 ≈ 80KB，所以前向 256KB 足够，
+// 后向只需覆盖函数头之前的少量指令。
+constexpr uint64_t kAnalysisWindowBack = 32ULL * 1024ULL;
+constexpr uint64_t kAnalysisWindowForward = 128ULL * 1024ULL;
 constexpr size_t kDumpPageSize = 4096;
+
+// v19: 闭环自证。
+// component dump 实测：+0x220 / +0x180 是 ComponentToWorld.Translation
+// （明文 -357k/+769k/+16797，与游戏世界坐标同量级），+0x148/+0x168 是
+// 同一对象的密文对。也就是说“解密结果”必须落在 ComponentToWorld 附近，
+// 否则这条链路（桥对象 + key offset + ring/index 表达式）一定是错的。
+// 以前没有任何一条链路自证，假候选跑通也能被当成成功；现在用明文坐标
+// 当裁判，容差 1.5% 或 64 单位（地图 800k 量级下已经很宽）。
+constexpr uint64_t kPlainPosOffsets[] = {0x220, 0x180, 0x168, 0x148};
+constexpr float kPlainPosToleranceRatio = 0.015f;
+constexpr float kPlainPosToleranceAbs = 64.0f;
+// 连续多少次“和明文对不上”就判定当前链路是假的并丢弃缓存。
+constexpr uint32_t kSelfCheckFailLimit = 12;
+uint32_t g_selfCheckFails = 0;
+uint64_t g_selfCheckRef = 0;
 
 using CoordDecrypt::Coordinate;
 
@@ -112,6 +131,42 @@ bool IsFiniteCoordinate(const Coordinate &value)
 	return std::isfinite(value.x) &&
 		   std::isfinite(value.y) &&
 		   std::isfinite(value.z);
+}
+
+bool ReadMemory(uint64_t address, void *buffer, size_t size);
+
+// 读 component 里的明文世界坐标（ComponentToWorld.Translation）。
+// 只读，不写；读不到或不是有限值就返回 false。
+bool ReadPlainPosition(uint64_t component, Coordinate &out)
+{
+	if (!IsPointer(component))
+		return false;
+	for (uint64_t offset : kPlainPosOffsets)
+	{
+		Coordinate value{};
+		if (!ReadMemory(component + offset, &value, sizeof(value)))
+			continue;
+		if (!IsFiniteCoordinate(value))
+			continue;
+		// 世界坐标量级：地图 800k 级，允许小范围（局部坐标系）但不允许全 0。
+		const float mag = std::fabs(value.x) + std::fabs(value.y) + std::fabs(value.z);
+		if (mag < 1.0f)
+			continue;
+		out = value;
+		return true;
+	}
+	return false;
+}
+
+bool PositionMatches(const Coordinate &decoded, const Coordinate &plain)
+{
+	const float dx = std::fabs(decoded.x - plain.x);
+	const float dy = std::fabs(decoded.y - plain.y);
+	const float dz = std::fabs(decoded.z - plain.z);
+	const float scale = std::max(1.0f, std::max(std::fabs(plain.x),
+								  std::max(std::fabs(plain.y), std::fabs(plain.z))));
+	const float tol = std::max(kPlainPosToleranceAbs, scale * kPlainPosToleranceRatio);
+	return dx <= tol && dy <= tol && dz <= tol;
 }
 
 bool ReadMemory(uint64_t address, void *buffer, size_t size)
@@ -234,7 +289,7 @@ std::vector<coord_dec::BridgeCandidate> LocateCandidates(uint64_t libUE4, std::s
 	char buffer[512]{};
 	std::snprintf(buffer, sizeof(buffer),
 				  "%s segments=%llu bytes=%llu slots=%llu ptrLike=%llu cand=%zu "
-				  "reject=%llu[self=%llu align=%llu read=%llu exec=%llu madd=%llu]",
+				  "reject=%llu[self=%llu align=%llu read=%llu exec=%llu madd=%llu shape=%llu]",
 				  scan.message,
 				  static_cast<unsigned long long>(scan.segments),
 				  static_cast<unsigned long long>(scan.bytesScanned),
@@ -246,7 +301,8 @@ std::vector<coord_dec::BridgeCandidate> LocateCandidates(uint64_t libUE4, std::s
 				  static_cast<unsigned long long>(scan.rejectAlign),
 				  static_cast<unsigned long long>(scan.rejectRead),
 				  static_cast<unsigned long long>(scan.rejectExec),
-				  static_cast<unsigned long long>(scan.rejectNoMadd));
+				  static_cast<unsigned long long>(scan.rejectNoMadd),
+				  static_cast<unsigned long long>(scan.rejectShape));
 	detail = buffer;
 
 	if (scan.candidates.empty())
@@ -833,7 +889,9 @@ void Tick(bool enabled, uint64_t libUE4)
 bool TryRead(uint64_t component, Coordinate &out)
 {
 	std::lock_guard<std::mutex> lock(g_mutex);
-	if (!g_context.enabled || !IsPointer(component) || !EnsureInitialized(component))
+	if (!g_context.enabled || !IsPointer(component))
+		return false;
+	if (!g_context.paramsReady && !EnsureInitialized(component))
 		return false;
 
 	RefreshPoolPointer();
@@ -892,6 +950,42 @@ bool TryRead(uint64_t component, Coordinate &out)
 
 	if (!stable || !IsFiniteCoordinate(decoded))
 		return false;
+
+	// v19 闭环自证：解密结果必须和 component 里的明文世界坐标对得上。
+	// 对不上说明这条链路（桥对象/key offset/ring/index 表达式）是假的，
+	// 以前会直接把假坐标返回给 ESP，画出一堆乱飘的框。
+	Coordinate plain{};
+	if (ReadPlainPosition(component, plain))
+	{
+		if (!PositionMatches(decoded, plain))
+		{
+			++g_selfCheckFails;
+			if (g_selfCheckRef != component ||
+				g_selfCheckFails == 1 ||
+				(g_selfCheckFails % 32) == 0)
+			{
+				g_selfCheckRef = component;
+				std::printf("[bridge] selfcheck MISMATCH #%u component=0x%llX "
+							"decoded=(%.1f,%.1f,%.1f) plain=(%.1f,%.1f,%.1f)\n",
+							g_selfCheckFails,
+							static_cast<unsigned long long>(component),
+							decoded.x, decoded.y, decoded.z,
+							plain.x, plain.y, plain.z);
+			}
+			if (g_selfCheckFails >= kSelfCheckFailLimit)
+			{
+				// 连续失败到阈值：判定当前桥/参数全错，丢弃缓存等下一轮重扫。
+				std::printf("[bridge] selfcheck 连续 %u 次不匹配，判定当前链路无效，重置\n",
+							g_selfCheckFails);
+				g_selfCheckFails = 0;
+				g_selfCheckRef = 0;
+				g_slots.clear();
+				CloseDecryptLocked();
+			}
+			return false;
+		}
+		g_selfCheckFails = 0;
+	}
 
 	out = decoded;
 	return true;

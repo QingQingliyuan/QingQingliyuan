@@ -16,9 +16,15 @@ constexpr uint64_t kMaxSegmentScan = 48ULL * 1024 * 1024;
 constexpr uint64_t kMaxTotalScan = 96ULL * 1024 * 1024;
 
 // v17 P0: 方法体预检窗口与拒绝日志上限。
-constexpr uint64_t kMaddPrecheckSpan = 0x800;
+// v19: 0x800 太大 —— 假候选的方法体只有 0x08~0x150 字节，0x800 会数到
+// 下一个函数的 MADD，四个假候选因此全部通过预检，再在 find_dec 里死掉。
+// 收紧到 0x200（128 条指令）并且遇 ret 即停，等于只看“本函数”。
+constexpr uint64_t kMaddPrecheckSpan = 0x200;
 constexpr uint64_t kCtxReadableSpan = 0x200;
 constexpr size_t kMaxRejectLog = 48;
+// v19: 每个候选都要读 + 解码 0x200 字节，真机几十万候选会重复读同一个
+// entry。按 entry 缓存判定结果，一次扫描内只算一次。
+constexpr size_t kMaxEntryProbe = 4096;
 
 // v17 P2: 代码段兜底扫描参数。
 constexpr uint64_t kExecChunk = 1ULL * 1024 * 1024;
@@ -62,36 +68,126 @@ bool IsSmaddlWord(uint32_t insn)
 	return (insn & kMaddMask) == kSmaddlValue;
 }
 
-// P0: 方法体前 0x800 字节内必须有 MADD/SMADDL，否则不可能是解密函数。
-uint32_t CountMaddNear(uint64_t entry)
+// v19: 解密例程的“算法指纹”。
+// find_dec 真正需要的是 find_binary_search_end 那三件事：
+//   1) 方法体内有 MADD/SMADDL（hash 混合）；
+//   2) 该 MADD 的结果被 STP/STR 落到 [sp]（hash_end）；
+//   3) 之后还能找到第二条 MADD/UMADDL 做 48 步长的环地址计算。
+// 只数第 1 条会把“下一个函数的 MADD”算进来，所以这里：
+//   - 窗口收到 0x200，且遇到 ret 立刻停（只看本函数）；
+//   - 额外统计“MADD 之后 8 条内有没有 STP/STR [sp]”和“有没有第二条 MADD”。
+// 调用方用 HasAlgorithmShape 做门，CountMaddNear 只用于打分/日志。
+struct EntryFingerprint
 {
+	uint32_t madd = 0;        // MADD/SMADDL 条数（本函数内）
+	bool stackStore = false;  // MADD 结果落栈
+	bool secondMadd = false;  // 第二条 MADD/UMADDL（环地址计算）
+	uint32_t insns = 0;       // 本函数指令数
+	bool truncated = false;   // 0x200 内没遇到 ret（可能不是函数头）
+};
+
+// STP/STR 到 [sp]：任意寻址模式，Rn == SP。
+bool IsStackStore(uint32_t insn)
+{
+	const uint32_t cls = insn & 0x3F000000U;
+	const bool stp = cls == 0x29000000U || cls == 0x28000000U;
+	const bool str = cls == 0x39000000U || cls == 0x38000000U;
+	return (stp || str) && (((insn >> 5) & 0x1FU) == 31U);
+}
+
+EntryFingerprint FingerprintEntry(uint64_t entry)
+{
+	EntryFingerprint fp;
 	uint8_t buffer[kMaddPrecheckSpan] = {};
 	if (!ReadMem(entry, buffer, sizeof(buffer)))
 	{
-		// 读不到半段就按已读到的部分算；整段读失败返回 0 由调用方丢弃。
 		uint8_t head[0x100] = {};
 		if (!ReadMem(entry, head, sizeof(head)))
-			return 0;
-		uint32_t count = 0;
-		for (size_t offset = 0; offset + 4 <= sizeof(head); offset += 4)
-		{
-			uint32_t insn = 0;
-			std::memcpy(&insn, head + offset, sizeof(insn));
-			if (IsMaddWord(insn) || IsSmaddlWord(insn))
-				++count;
-		}
-		return count;
+			return fp;
+		std::memcpy(buffer, head, sizeof(head));
 	}
 
-	uint32_t count = 0;
-	for (size_t offset = 0; offset + 4 <= sizeof(buffer); offset += 4)
+	const size_t limit = sizeof(buffer) / 4;
+	bool sawRet = false;
+	size_t maddAt[8] = {};
+	size_t maddCount = 0;
+	for (size_t i = 0; i < limit; ++i)
 	{
 		uint32_t insn = 0;
-		std::memcpy(&insn, buffer + offset, sizeof(insn));
+		std::memcpy(&insn, buffer + i * 4, sizeof(insn));
+		if (insn == 0xD65F03C0U) // ret
+		{
+			sawRet = true;
+			fp.insns = static_cast<uint32_t>(i + 1);
+			break;
+		}
 		if (IsMaddWord(insn) || IsSmaddlWord(insn))
-			++count;
+		{
+			if (maddCount < 8)
+				maddAt[maddCount] = i;
+			++maddCount;
+		}
 	}
-	return count;
+	if (!sawRet)
+	{
+		fp.truncated = true;
+		fp.insns = static_cast<uint32_t>(limit);
+	}
+	fp.madd = static_cast<uint32_t>(maddCount);
+	fp.secondMadd = maddCount >= 2;
+
+	// hash_end：MADD 之后 8 条内出现 STP/STR [sp]。
+	for (size_t k = 0; k < maddCount && k < 8; ++k)
+	{
+		for (size_t step = 1; step <= 8; ++step)
+		{
+			const size_t idx = maddAt[k] + step;
+			if (idx >= limit)
+				break;
+			uint32_t next = 0;
+			std::memcpy(&next, buffer + idx * 4, sizeof(next));
+			if (next == 0xD65F03C0U)
+				break;
+			if (IsStackStore(next))
+			{
+				fp.stackStore = true;
+				break;
+			}
+		}
+		if (fp.stackStore)
+			break;
+	}
+	return fp;
+}
+
+uint32_t CountMaddNear(uint64_t entry)
+{
+	return FingerprintEntry(entry).madd;
+}
+
+// 门：必须有 MADD，且（结果落栈 或 有第二条 MADD）。两条都不满足的，
+// find_binary_search_end 必死，直接不占候选名额。
+bool HasAlgorithmShape(const EntryFingerprint &fp)
+{
+	if (fp.madd == 0)
+		return false;
+	return fp.stackStore || fp.secondMadd;
+}
+
+// 打分：越像解密例程越高。
+int AlgorithmScore(const EntryFingerprint &fp)
+{
+	int score = 0;
+	score += static_cast<int>(std::min<uint32_t>(fp.madd, 4)) * 3;
+	if (fp.stackStore)
+		score += 12; // hash_end 是 find_dec 的第一关
+	if (fp.secondMadd)
+		score += 8;  // 环地址计算
+	if (!fp.truncated)
+		score += 6;  // 0x200 内收尾，说明 entry 真的是函数头
+	if (fp.insns > 0x20 && fp.insns < 0x180)
+		score += 4;  // 规模合理
+	return score;
 }
 
 struct Segment
@@ -266,7 +362,7 @@ BridgeScanResult Scan(uint64_t libUE4, size_t maxCandidates)
 
 	std::vector<BridgeCandidate> found;
 	std::unordered_set<uint64_t> seenObjects;
-	std::unordered_map<uint64_t, uint32_t> maddByEntry;
+	std::unordered_map<uint64_t, EntryFingerprint> fpByEntry;
 	uint64_t total = 0;
 	size_t logged = 0;
 
@@ -338,22 +434,8 @@ BridgeScanResult Scan(uint64_t libUE4, size_t maxCandidates)
 				if (!selfBack)
 					++result.rejectSelf; // 只计数，不丢弃
 
-				// P0-2: ctx 必须 8 字节对齐且 ctx-8 起 0x200 字节可读。
-				if (!IsPointer(Untag(ctx)) || (Untag(ctx) & 0x7) != 0)
-				{
-					++result.rejectAlign;
-					Reject("align", cursor + offset, pointer, Untag(ctx), Untag(entry), Untag(ctx) & 0x7);
-					continue;
-				}
-				uint8_t ctxProbe[kCtxReadableSpan] = {};
-				if (!ReadMem(Untag(ctx) - 8, ctxProbe, sizeof(ctxProbe)))
-				{
-					++result.rejectRead;
-					Reject("read", cursor + offset, pointer, Untag(ctx), Untag(entry), 0);
-					continue;
-				}
-
-				// P0-3: entry 必须落在可执行段。
+				// v19: 先做零成本判断。exec 是纯地址区间比较，
+				// ctx 可读性要读 0x200 字节 —— 顺序反了会白读几十 MB。
 				if (!IsPointer(Untag(entry)) || !InExec(execRegions, Untag(entry)))
 				{
 					++result.rejectExec;
@@ -361,24 +443,40 @@ BridgeScanResult Scan(uint64_t libUE4, size_t maxCandidates)
 					continue;
 				}
 
-				// P0-4: 方法体前 0x800 字节内必须有 MADD/SMADDL。
+				if (!IsPointer(Untag(ctx)) || (Untag(ctx) & 0x7) != 0)
+				{
+					++result.rejectAlign;
+					Reject("align", cursor + offset, pointer, Untag(ctx), Untag(entry), Untag(ctx) & 0x7);
+					continue;
+				}
+				// 只读 8 字节探活，不再读 0x200。
+				uint64_t ctxHead = 0;
+				if (!ReadMem(Untag(ctx) - 8, &ctxHead, sizeof(ctxHead)))
+				{
+					++result.rejectRead;
+					Reject("read", cursor + offset, pointer, Untag(ctx), Untag(entry), 0);
+					continue;
+				}
+
+				// P0-4 / v19: 用“算法指纹”当门，而不是“附近有没有 MADD”。
 				// 同一 entry 只读一次：真机里几十万候选会收敛到少数几个 entry。
 				const uint64_t entryU = Untag(entry);
-				uint32_t madd = 0;
-				const auto cachedMadd = maddByEntry.find(entryU);
-				if (cachedMadd != maddByEntry.end())
-				{
-					madd = cachedMadd->second;
-				}
-				else
-				{
-					madd = CountMaddNear(entryU);
-					maddByEntry.emplace(entryU, madd);
-				}
-				if (madd == 0)
+				const auto cachedFp = fpByEntry.find(entryU);
+				const EntryFingerprint fp = (cachedFp != fpByEntry.end())
+												? cachedFp->second
+												: FingerprintEntry(entryU);
+				if (cachedFp == fpByEntry.end() && fpByEntry.size() < kMaxEntryProbe)
+					fpByEntry.emplace(entryU, fp);
+				if (fp.madd == 0)
 				{
 					++result.rejectNoMadd;
 					Reject("no-madd", cursor + offset, pointer, Untag(ctx), entryU, 0);
+					continue;
+				}
+				if (!HasAlgorithmShape(fp))
+				{
+					++result.rejectShape;
+					Reject("no-hash-end", cursor + offset, pointer, Untag(ctx), entryU, fp.insns);
 					continue;
 				}
 
@@ -388,7 +486,7 @@ BridgeScanResult Scan(uint64_t libUE4, size_t maxCandidates)
 				candidate.ctx = Untag(ctx);
 				candidate.entry = Untag(entry);
 				candidate.entryOffset = 0xA0;
-				candidate.score = 1 + static_cast<int>(std::min<uint32_t>(madd, 8)) * 2;
+				candidate.score = AlgorithmScore(fp);
 				if (selfBack)
 					candidate.score += 6; // 自引用是强特征
 				if (candidate.object >= segment.begin && candidate.object < segment.end)
@@ -515,12 +613,18 @@ BridgeScanResult ScanCodeFallback(uint64_t libUE4, size_t maxCandidates)
 			continue;
 		if (!InExec(execRegions, head))
 			continue;
+		// v19: 回溯出来的头也过同一道算法指纹门，别再把“某个带 MADD 的
+		// 普通函数”当成解密入口。
+		const EntryFingerprint fp = FingerprintEntry(head);
+		if (!HasAlgorithmShape(fp))
+			continue;
 		headSet.insert(head);
 		heads.push_back(head);
-		std::printf("[bridge] fallback head=0x%llX hit=0x%llX madd=%u\n",
+		std::printf("[bridge] fallback head=0x%llX hit=0x%llX madd=%u sp=%d madd2=%d insns=%u score=%d\n",
 					static_cast<unsigned long long>(head),
 					static_cast<unsigned long long>(hit),
-					CountMaddNear(head));
+					fp.madd, fp.stackStore ? 1 : 0, fp.secondMadd ? 1 : 0,
+					fp.insns, AlgorithmScore(fp));
 	}
 	result.fallbackHeads = heads.size();
 	if (heads.empty())
@@ -540,6 +644,7 @@ BridgeScanResult ScanCodeFallback(uint64_t libUE4, size_t maxCandidates)
 
 	std::vector<BridgeCandidate> found;
 	std::unordered_set<uint64_t> seenObjects;
+	std::unordered_map<uint64_t, EntryFingerprint> headFp;
 	uint64_t total = 0;
 	for (const Segment &segment : segments)
 	{
@@ -607,10 +712,23 @@ BridgeScanResult ScanCodeFallback(uint64_t libUE4, size_t maxCandidates)
 					++result.rejectAlign;
 					continue;
 				}
-				uint8_t ctxProbe[kCtxReadableSpan] = {};
-				if (!ReadMem(Untag(ctx) - 8, ctxProbe, sizeof(ctxProbe)))
+				// v19: 只探 8 字节，别为每个候选读 0x200。
+				uint64_t ctxHead = 0;
+				if (!ReadMem(Untag(ctx) - 8, &ctxHead, sizeof(ctxHead)))
 				{
 					++result.rejectRead;
+					continue;
+				}
+				const uint64_t entryU = Untag(entry);
+				const auto cachedFp = headFp.find(entryU);
+				const EntryFingerprint fp = (cachedFp != headFp.end())
+												? cachedFp->second
+												: FingerprintEntry(entryU);
+				if (cachedFp == headFp.end() && headFp.size() < kMaxEntryProbe)
+					headFp.emplace(entryU, fp);
+				if (!HasAlgorithmShape(fp))
+				{
+					++result.rejectShape;
 					continue;
 				}
 				BridgeCandidate candidate;
@@ -619,7 +737,7 @@ BridgeScanResult ScanCodeFallback(uint64_t libUE4, size_t maxCandidates)
 				candidate.ctx = Untag(ctx);
 				candidate.entry = Untag(entry);
 				candidate.entryOffset = entryOff;
-				candidate.score = 1;
+				candidate.score = AlgorithmScore(fp);
 				seenObjects.insert(pointer);
 				found.push_back(candidate);
 				if (found.size() >= maxCandidates)
