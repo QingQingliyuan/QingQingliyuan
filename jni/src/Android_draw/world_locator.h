@@ -29,8 +29,11 @@ int FindGWorldSlots(pid_t pid,
 
 // 校验一个 UWorld*：PersistentLevel(+0xF8) 可读，且 Level::OwningWorld(+0xA8)
 // 回指自身。detail 里写失败原因或命中信息。
+// libUE4/moduleEnd 非 0 时额外校验 world vtable 落在模块内。
 bool ValidateWorld(pid_t pid,
 				   uintptr_t world,
+				   uintptr_t libUE4,
+				   uintptr_t moduleEnd,
 				   char *detail,
 				   size_t detailSize);
 

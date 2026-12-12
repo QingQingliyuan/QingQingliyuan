@@ -292,6 +292,14 @@ int FindGWorldSlots(pid_t pid,
 				if (!LooksHeapPointer(regions, rawLevel))
 					continue;
 				const uintptr_t candidateLevel = static_cast<uintptr_t>(rawLevel);
+				// 自指结构（TArray/容器）会在这里被误判，先排掉。
+				if (candidateLevel == world)
+					continue;
+				uint64_t levelVtable = 0;
+				if (!ReadU64(pid, candidateLevel, levelVtable) ||
+					levelVtable < libUE4 || levelVtable >= moduleLimit ||
+					(levelVtable & 3) != 0)
+					continue;
 				uint64_t ownerWindow[0x10]{};
 				if (!ReadMem(pid, candidateLevel + 0x60, ownerWindow, sizeof(ownerWindow)))
 					continue;
@@ -303,6 +311,11 @@ int FindGWorldSlots(pid_t pid,
 						levelOffset = plOffset;
 						ownerOffset = static_cast<uint32_t>(0x60 + ownerIndex * 8);
 						score += 8;
+						// 赛季 SDK：PersistentLevel 固定 0xF8、OwningWorld 固定 0xA8
+						if (plOffset == 0xF8)
+							score += 4;
+						if (ownerOffset == 0xA8)
+							score += 4;
 						break;
 					}
 				}
@@ -381,6 +394,8 @@ bool LooksObjectPointer(uintptr_t value, uintptr_t libUE4, uintptr_t moduleEnd)
 
 bool ValidateWorld(pid_t pid,
 				   uintptr_t world,
+				   uintptr_t libUE4,
+				   uintptr_t moduleEnd,
 				   char *detail,
 				   size_t detailSize)
 {
@@ -402,6 +417,15 @@ bool ValidateWorld(pid_t pid,
 		std::snprintf(detail, detailSize, "读 world 头失败");
 		return false;
 	}
+	if (libUE4 != 0 && moduleEnd > libUE4 &&
+		(vtable < libUE4 || vtable >= moduleEnd))
+	{
+		std::snprintf(detail, detailSize,
+					  "world=0x%llX vtable=0x%llX 不在模块内",
+					  static_cast<unsigned long long>(world),
+					  static_cast<unsigned long long>(vtable));
+		return false;
+	}
 
 	uint64_t levelRaw = 0;
 	if (!ReadU64(pid, world + 0xF8, levelRaw))
@@ -416,6 +440,27 @@ bool ValidateWorld(pid_t pid,
 					  static_cast<unsigned long long>(world),
 					  static_cast<unsigned long long>(levelRaw));
 		return false;
+	}
+	if (static_cast<uintptr_t>(levelRaw) == world)
+	{
+		std::snprintf(detail, detailSize,
+					  "world=0x%llX PersistentLevel 自指（伪对象）",
+					  static_cast<unsigned long long>(world));
+		return false;
+	}
+	if (libUE4 != 0 && moduleEnd > libUE4)
+	{
+		uint64_t levelVtable = 0;
+		if (!ReadU64(pid, static_cast<uintptr_t>(levelRaw), levelVtable) ||
+			levelVtable < libUE4 || levelVtable >= moduleEnd)
+		{
+			std::snprintf(detail, detailSize,
+						  "world=0x%llX level=0x%llX vtable=0x%llX 不在模块内",
+						  static_cast<unsigned long long>(world),
+						  static_cast<unsigned long long>(levelRaw),
+						  static_cast<unsigned long long>(levelVtable));
+			return false;
+		}
 	}
 
 	uint64_t owner = 0;

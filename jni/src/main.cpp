@@ -11,6 +11,10 @@
 #include <algorithm>
 #include <android/log.h>
 #include <chrono>
+#include <cstdlib>
+#include <cxxabi.h>
+#include <exception>
+#include <unwind.h>
 
 #define JOJO_LOGI(...) \
     __android_log_print(ANDROID_LOG_INFO, "JoJo", __VA_ARGS__)
@@ -26,11 +30,61 @@ alignas(64) thread_local volatile unsigned char g_dfm_tls_alignment_anchor
 
 namespace
 {
+constexpr int kMaxBacktrace = 24;
 
+struct BacktraceState
+{
+    uintptr_t pc[kMaxBacktrace]{};
+    int count = 0;
+};
+
+_Unwind_Reason_Code CollectFrame(_Unwind_Context *context, void *argument)
+{
+    BacktraceState *state = static_cast<BacktraceState *>(argument);
+    const uintptr_t pc = static_cast<uintptr_t>(_Unwind_GetIP(context));
+    if (pc != 0 && state->count < kMaxBacktrace)
+        state->pc[state->count++] = pc;
+    return _URC_NO_REASON;
+}
+
+void TerminateHandler()
+{
+    const char *typeName = "unknown";
+    if (std::type_info *info = abi::__cxa_current_exception_type())
+        typeName = info->name();
+    EMU_LOGE("std::terminate! type=%s", typeName);
+
+    const std::exception_ptr current = std::current_exception();
+    if (current)
+    {
+        try
+        {
+            std::rethrow_exception(current);
+        }
+        catch (const std::exception &error)
+        {
+            EMU_LOGE("terminate what(): %s", error.what());
+        }
+        catch (...)
+        {
+            EMU_LOGE("terminate: 非 std::exception");
+        }
+    }
+
+    BacktraceState state;
+    _Unwind_Backtrace(CollectFrame, &state);
+    for (int i = 0; i < state.count; ++i)
+    {
+        EMU_LOGE("bt[%02d] 0x%llX", i,
+                 static_cast<unsigned long long>(state.pc[i]));
+    }
+    std::_Exit(3);
+}
 } // namespace
 
 int main()
 {
+    std::set_terminate(TerminateHandler);
     g_dfm_tls_alignment_anchor = 1;
     emu::InitLog();
     EMU_LOGI("JoJo start, log=%s", emu::LogPath());
@@ -102,6 +156,8 @@ int main()
     FramePacer pacer;
     bool gameReady = game_pid > 0 && libUE4 != 0 && GName != 0;
     auto nextGameProbe = std::chrono::steady_clock::now();
+    auto nextHeartbeat =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
 
     while (running_flag)
     {
@@ -113,7 +169,16 @@ int main()
             if (!gameReady)
             {
                 init_game();
-                gameReady = game_pid > 0 && libUE4 != 0 && GName != 0;
+                const bool ready =
+                    game_pid > 0 && libUE4 != 0 && GName != 0;
+                if (ready && !gameReady)
+                {
+                    EMU_LOGI("gameReady=1 pid=%d world=0x%llX status=%s",
+                             static_cast<int>(game_pid),
+                             static_cast<unsigned long long>(game_world()),
+                             game_runtime_status());
+                }
+                gameReady = ready;
             }
 
             nextGameProbe = now + std::chrono::seconds(1);
@@ -122,15 +187,36 @@ int main()
         if (!drawBegin())
             break;
 
-        emu::Tick(gameReady ? game_pid : 0,
-                  gameReady ? libUE4 : 0);
+        try
+        {
+            emu::Tick(gameReady ? game_pid : 0,
+                      gameReady ? libUE4 : 0);
 
-        graphics->NewFrame();
-        Layout_tick_UI();
-        DrawPlayer(ImGui::GetBackgroundDrawList());
-        DrawLoot(ImGui::GetBackgroundDrawList());
-        DrawWatermark(ImGui::GetBackgroundDrawList());
-        graphics->EndFrame();
+            graphics->NewFrame();
+            Layout_tick_UI();
+            DrawPlayer(ImGui::GetBackgroundDrawList());
+            DrawLoot(ImGui::GetBackgroundDrawList());
+            DrawWatermark(ImGui::GetBackgroundDrawList());
+            graphics->EndFrame();
+        }
+        catch (const std::exception &error)
+        {
+            EMU_LOGE("frame exception: %s", error.what());
+        }
+        catch (...)
+        {
+            EMU_LOGE("frame exception: unknown");
+        }
+
+        if (now >= nextHeartbeat)
+        {
+            EMU_LOGI("loop: fps=%.1f ready=%d world=0x%llX status=%s",
+                     ImGui::GetIO().Framerate,
+                     gameReady ? 1 : 0,
+                     static_cast<unsigned long long>(game_world()),
+                     game_runtime_status());
+            nextHeartbeat = now + std::chrono::seconds(2);
+        }
 
         pacer.SetTargetFps(
             std::clamp(config.renderTargetFps, 15, 200));
@@ -144,5 +230,8 @@ int main()
         android::ANativeWindowCreator::Destroy(window);
     window = nullptr;
     graphics.reset();
-    return 0;
+    EMU_LOGI("main exit");
+    // 跳过静态析构：后台线程/全局 std::thread 在退出阶段容易触发
+    // "terminate" 和已销毁互斥锁的 FORTIFY abort，直接退出更干净。
+    std::_Exit(0);
 }

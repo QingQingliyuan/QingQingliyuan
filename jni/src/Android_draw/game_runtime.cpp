@@ -136,6 +136,7 @@ std::atomic<uintptr_t> g_worldDirect{0};
 std::atomic<bool> g_objectsScanRunning{false};
 std::atomic<long long> g_objectsScanLastMs{0};
 std::atomic<long long> g_worldValidateMs{0};
+std::atomic<int> g_worldSlotFailStreak{0};
 
 long long SteadyNowMs()
 {
@@ -194,6 +195,16 @@ void SaveWorldOffsetOverride(uintptr_t offset)
     EMU_LOGW("GWorld 偏移保存失败：两个路径都不可写");
 }
 
+void ClearWorldOffsetOverride(const char *reason)
+{
+    for (const char *path : kWorldOffsetFiles)
+        std::remove(path);
+    Offset::Module::GWorld = 0;
+    g_worldScanOffset.store(0);
+    g_worldSlotFailStreak.store(0);
+    EMU_LOGW("清除无效 GWorld 缓存并重新定位（%s）", reason);
+}
+
 void StartWorldScan(pid_t pid, uintptr_t ue4)
 {
     if (g_worldScanRunning.exchange(true))
@@ -204,25 +215,47 @@ void StartWorldScan(pid_t pid, uintptr_t ue4)
              static_cast<unsigned long long>(ue4));
 
     std::thread worker([pid, ue4]() {
-        jojo::WorldSlot hits[3]{};
+        jojo::WorldSlot hits[8]{};
         uintptr_t moduleEnd = 0;
         char detail[512]{};
-        const int count = jojo::FindGWorldSlots(pid, ue4, hits, 3, &moduleEnd,
+        const int count = jojo::FindGWorldSlots(pid, ue4, hits, 8, &moduleEnd,
                                                 detail, sizeof(detail));
         if (count > 0)
         {
             EMU_LOGI("world-scan HIT: %s", detail);
-            const uintptr_t offset = hits[0].slot - ue4;
-            g_worldScanOffset.store(offset);
-            SaveWorldOffsetOverride(offset);
-            EMU_LOGI("world-scan apply: GWorld=0x%llX slot=0x%llX world=0x%llX "
-                     "plOff=0x%X ownOff=0x%X score=%d",
-                     static_cast<unsigned long long>(offset),
-                     static_cast<unsigned long long>(hits[0].slot),
-                     static_cast<unsigned long long>(hits[0].world),
-                     hits[0].levelOffset,
-                     hits[0].ownerOffset,
-                     hits[0].score);
+            int applied = 0;
+            for (int i = 0; i < count; ++i)
+            {
+                char check[256]{};
+                if (!jojo::ValidateWorld(pid, hits[i].world, ue4,
+                                         ue4 + 0x40000000ULL,
+                                         check, sizeof(check)))
+                {
+                    EMU_LOGW("world-scan 候选 #%d 校验失败 slot=+0x%llX "
+                             "world=0x%llX: %s",
+                             i,
+                             static_cast<unsigned long long>(hits[i].slot - ue4),
+                             static_cast<unsigned long long>(hits[i].world),
+                             check);
+                    continue;
+                }
+                const uintptr_t offset = hits[i].slot - ue4;
+                g_worldScanOffset.store(offset);
+                SaveWorldOffsetOverride(offset);
+                EMU_LOGI("world-scan apply: GWorld=0x%llX slot=0x%llX "
+                         "world=0x%llX plOff=0x%X ownOff=0x%X score=%d | %s",
+                         static_cast<unsigned long long>(offset),
+                         static_cast<unsigned long long>(hits[i].slot),
+                         static_cast<unsigned long long>(hits[i].world),
+                         hits[i].levelOffset,
+                         hits[i].ownerOffset,
+                         hits[i].score,
+                         check);
+                ++applied;
+                break;
+            }
+            if (applied == 0)
+                EMU_LOGW("world-scan: 所有候选都没通过校验（不写缓存）");
         }
         else
         {
@@ -260,7 +293,8 @@ void StartObjectsScan(pid_t pid, uintptr_t ue4)
 
         char check[256]{};
         if (world != 0 &&
-            jojo::ValidateWorld(pid, world, check, sizeof(check)))
+            jojo::ValidateWorld(pid, world, ue4, ue4 + 0x40000000ULL,
+                                check, sizeof(check)))
         {
             EMU_LOGI("objects-scan HIT: %s | %s", detail, check);
             g_worldDirect.store(world);
@@ -297,7 +331,9 @@ uintptr_t game_world()
         return world;
 
     char detail[256]{};
-    if (!jojo::ValidateWorld(game_pid, world, detail, sizeof(detail)))
+    if (!jojo::ValidateWorld(game_pid, world, libUE4,
+                             libUE4 + 0x40000000ULL,
+                             detail, sizeof(detail)))
     {
         EMU_LOGW("game_world 校验失败，作废指针: %s", detail);
         g_worldDirect.store(0);
@@ -399,11 +435,13 @@ void init_game()
             &world,
             sizeof(world));
         if (worldRead && IsGamePointer(world) &&
-            jojo::ValidateWorld(pid, world, worldDetail, sizeof(worldDetail)))
+            jojo::ValidateWorld(pid, world, ue4, ue4 + 0x40000000ULL,
+                                worldDetail, sizeof(worldDetail)))
         {
             EMU_LOGI("GWorld 槽命中: off=0x%llX %s",
                      static_cast<unsigned long long>(Offset::Module::GWorld),
                      worldDetail);
+            g_worldSlotFailStreak.store(0);
         }
         else
         {
@@ -413,6 +451,8 @@ void init_game()
                      static_cast<unsigned long long>(world),
                      worldDetail);
             world = 0;
+            if (g_worldSlotFailStreak.fetch_add(1) + 1 >= 3)
+                ClearWorldOffsetOverride("连续 3 次槽校验失败");
         }
     }
 
@@ -421,7 +461,8 @@ void init_game()
         const uintptr_t direct = g_worldDirect.load();
         if (direct != 0)
         {
-            if (jojo::ValidateWorld(pid, direct, worldDetail, sizeof(worldDetail)))
+            if (jojo::ValidateWorld(pid, direct, ue4, ue4 + 0x40000000ULL,
+                                    worldDetail, sizeof(worldDetail)))
             {
                 world = direct;
                 EMU_LOGI("GObjects World 命中: %s", worldDetail);
@@ -458,12 +499,12 @@ void init_game()
 
         const long long now = SteadyNowMs();
         if (!g_objectsScanRunning.load() &&
-            now - g_objectsScanLastMs.load() >= 30000)
+            now - g_objectsScanLastMs.load() >= 10000)
         {
             StartObjectsScan(pid, ue4);
         }
         else if (!g_worldScanRunning.load() &&
-                 now - g_worldScanLastMs.load() >= 120000)
+                 now - g_worldScanLastMs.load() >= 30000)
         {
             StartWorldScan(pid, ue4);
         }

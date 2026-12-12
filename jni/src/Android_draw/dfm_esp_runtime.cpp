@@ -62,7 +62,7 @@ namespace
     };
     constexpr float kContainerCategory = 10.0f;
     constexpr float kComputerCategory = 30.0f;
-    constexpr std::chrono::milliseconds kActorRefreshInterval(300);
+    constexpr std::chrono::milliseconds kActorRefreshInterval(900);
     constexpr std::size_t kMaxScannedActorPointers = 200000;
     constexpr std::size_t kMaxCachedActorRecords = 65536;
 
@@ -515,6 +515,7 @@ namespace
 
     void RefreshActors(uintptr_t world)
     {
+        const auto refreshStarted = std::chrono::steady_clock::now();
         g_actorCache.actors.clear();
 
         std::vector<uintptr_t> levels;
@@ -653,6 +654,18 @@ namespace
             activeActorMode >= 0 ? kLevelActorModeNames[activeActorMode] : "none",
             activeActorCount);
         SetRuntimeStatus(status);
+        const long long elapsedMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - refreshStarted)
+                .count();
+        if (elapsedMs > 200)
+        {
+            EMU_LOGW("RefreshActors 慢: %lld ms actors=%zu chain=%s n=%d",
+                     elapsedMs,
+                     g_actorCache.actors.size(),
+                     activeActorMode >= 0 ? kLevelActorModeNames[activeActorMode] : "none",
+                     activeActorCount);
+        }
     }
 }
 
