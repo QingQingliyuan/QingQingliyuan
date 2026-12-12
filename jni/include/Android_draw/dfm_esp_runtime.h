@@ -108,5 +108,8 @@ namespace DFMEspRuntime
     bool InsideBigMap(const ImVec2 &point);
     const std::vector<ActorRecord> &GetActors(uintptr_t world);
 
+    // v13：World 定位失败时用 GObjects 反查（Actor.Outer -> ULevel -> OwningWorld）。
+    uintptr_t RecoverWorldViaObjects(char *detail, size_t detailSize);
+
     void Reset();
 }

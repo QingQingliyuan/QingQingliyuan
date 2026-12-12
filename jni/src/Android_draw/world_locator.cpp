@@ -14,6 +14,10 @@ namespace
 {
 constexpr uintptr_t kHeapLow = 0x1000000000ULL;
 constexpr uintptr_t kHeapHigh = 0x8000000000ULL;
+// v13: 对象指针用运行时 IsObject 同口径（>0x10000000, <0x10000000000, 4 字节对齐），
+// 堆结构指针（ULevel / ULevelActorContainer / TArray Data）继续用上面的 64GB..512GB。
+constexpr uintptr_t kObjectLow = 0x10000000ULL;
+constexpr uintptr_t kObjectHigh = 0x10000000000ULL;
 constexpr size_t kPageSize = 0x1000;
 constexpr size_t kObjectWindow = 0x200;
 
@@ -119,7 +123,7 @@ constexpr int32_t kMaxLevelActors = 10000;
 
 bool LooksObjectPointerValue(uint64_t value, uintptr_t libUE4, uintptr_t moduleEnd)
 {
-	if (value < kHeapLow || value >= kHeapHigh || (value & 7) != 0)
+	if (value < kObjectLow || value >= kObjectHigh || (value & 3) != 0)
 		return false;
 	if (libUE4 != 0 && moduleEnd > libUE4 &&
 		value >= libUE4 && value < moduleEnd)
@@ -640,29 +644,26 @@ bool ValidateGNames(pid_t pid,
 	return true;
 }
 
-uintptr_t FindWorldViaObjects(pid_t pid,
-							  uintptr_t libUE4,
-							  uintptr_t moduleEnd,
-							  uintptr_t uobjectArrayOffset,
-							  char *detail,
-							  size_t detailSize)
+struct ObjectsArray
 {
-	if (driver == nullptr || pid <= 0 || libUE4 == 0 || uobjectArrayOffset == 0)
-	{
-		std::snprintf(detail, detailSize, "invalid args");
-		return 0;
-	}
+	uintptr_t objectsAddress = 0;
+	int32_t numElements = 0;
+	int32_t numChunks = 0;
+	int usedCandidate = -1;
+	uint64_t chunkPointers[256]{};
+};
 
-	std::vector<Region> regions;
-	if (!ParseMaps(pid, regions) || regions.empty())
-	{
-		std::snprintf(detail, detailSize, "read /proc/%d/maps failed", pid);
-		return 0;
-	}
-
-	if (moduleEnd <= libUE4)
-		moduleEnd = libUE4 + 0x40000000ULL;
-
+// 解析 FUObjectArray：ObjObjects、NumElements（+0x8/+0xC/+0x14/+0x18 逐个试）、
+// Chunk 指针表。FindWorldViaObjects / FindWorldViaActorOuter 共用。
+bool OpenObjectsArray(pid_t pid,
+					  uintptr_t libUE4,
+					  uintptr_t moduleEnd,
+					  uintptr_t uobjectArrayOffset,
+					  const std::vector<Region> &regions,
+					  ObjectsArray &array,
+					  char *detail,
+					  size_t detailSize)
+{
 	const uintptr_t arrayAddress = libUE4 + uobjectArrayOffset;
 	uint8_t head[0x40]{};
 	if (!ReadMem(pid, arrayAddress, head, sizeof(head)))
@@ -738,6 +739,46 @@ uintptr_t FindWorldViaObjects(pid_t pid,
 	EMU_LOGI("objects-scan: Objects=0x%llX NumElements=%d chunks=%d (field+0x%X)",
 			 static_cast<unsigned long long>(objectsAddress),
 			 numElements, numChunks, 0x8 + usedCandidate * 4);
+	array.objectsAddress = objectsAddress;
+	array.numElements = numElements;
+	array.numChunks = numChunks;
+	array.usedCandidate = usedCandidate;
+	for (int i = 0; i < numChunks; ++i)
+		array.chunkPointers[i] = chunkPointers[i];
+	return true;
+}
+
+uintptr_t FindWorldViaObjects(pid_t pid,
+							  uintptr_t libUE4,
+							  uintptr_t moduleEnd,
+							  uintptr_t uobjectArrayOffset,
+							  char *detail,
+							  size_t detailSize)
+{
+	if (driver == nullptr || pid <= 0 || libUE4 == 0 || uobjectArrayOffset == 0)
+	{
+		std::snprintf(detail, detailSize, "invalid args");
+		return 0;
+	}
+
+	std::vector<Region> regions;
+	if (!ParseMaps(pid, regions) || regions.empty())
+	{
+		std::snprintf(detail, detailSize, "read /proc/%d/maps failed", pid);
+		return 0;
+	}
+
+	if (moduleEnd <= libUE4)
+		moduleEnd = libUE4 + 0x40000000ULL;
+
+	ObjectsArray array{};
+	if (!OpenObjectsArray(pid, libUE4, moduleEnd, uobjectArrayOffset, regions,
+						  array, detail, detailSize))
+		return 0;
+	const uintptr_t objectsAddress = array.objectsAddress;
+	const int32_t numElements = array.numElements;
+	const int32_t numChunks = array.numChunks;
+	const uint64_t *chunkPointers = array.chunkPointers;
 
 	std::vector<uint8_t> block(256 * 0x18);
 	uint64_t scanned = 0;
@@ -750,6 +791,16 @@ uintptr_t FindWorldViaObjects(pid_t pid,
 	int bestScore = -1;
 	int foundMode = -1;
 	int32_t foundActors = 0;
+	struct ScanCandidate
+	{
+		uintptr_t world = 0;
+		uintptr_t level = 0;
+		int32_t actors = 0;
+		int mode = -1;
+		int score = 0;
+	};
+	ScanCandidate candidates[8]{};
+	int candidateCount = 0;
 	const time_t started = ::time(nullptr);
 
 	for (int32_t chunk = 0; chunk < numChunks; ++chunk)
@@ -847,6 +898,15 @@ uintptr_t FindWorldViaObjects(pid_t pid,
 							 static_cast<unsigned long long>(foundLevel),
 							 foundActors, LevelActorModeName(foundMode), score);
 				}
+				if (candidateCount < 8)
+				{
+					ScanCandidate &slot = candidates[candidateCount++];
+					slot.world = object;
+					slot.level = static_cast<uintptr_t>(levelRaw);
+					slot.actors = probe.count;
+					slot.mode = probe.mode;
+					slot.score = score;
+				}
 			}
 			if ((scanned % 65536) < 256)
 			{
@@ -858,6 +918,27 @@ uintptr_t FindWorldViaObjects(pid_t pid,
 			}
 		}
 	}
+
+	for (int i = 0; i < candidateCount; ++i)
+	{
+		EMU_LOGI("objects-scan cand[%d]: world=0x%llX level=0x%llX actors=%d "
+				 "chain=%s score=%d",
+				 i,
+				 static_cast<unsigned long long>(candidates[i].world),
+				 static_cast<unsigned long long>(candidates[i].level),
+				 candidates[i].actors,
+				 LevelActorModeName(candidates[i].mode),
+				 candidates[i].score);
+	}
+	EMU_LOGI("objects-scan summary: structural=%llu live=%d dead=%llu "
+			 "scanned=%llu heap=%llu level=%llu total=%d",
+			 static_cast<unsigned long long>(structuralHits),
+			 candidateCount,
+			 static_cast<unsigned long long>(deadHits),
+			 static_cast<unsigned long long>(scanned),
+			 static_cast<unsigned long long>(heapObjects),
+			 static_cast<unsigned long long>(levelHits),
+			 numElements);
 
 	if (found == 0)
 	{
@@ -895,5 +976,169 @@ uintptr_t FindWorldViaObjects(pid_t pid,
 				  static_cast<unsigned long long>(levelHits),
 				  numElements);
 	return found;
+}
+
+// v13: World 反查。枚举 FUObjectArray：UObject::OuterPrivate(0x10) 是 ULevel，
+// ULevel::OwningWorld(0xA8) 拿回 UWorld，再用 UWorld::PersistentLevel(0xF8) 回指
+// 和活 Actor 链验活。isCandidate 只用于优先命中（类名），最终以结构 + Actor 链为准；
+// 结构验活成功但类名不匹配的候选记为 loose，作为兜底仍可用。
+uintptr_t FindWorldViaActorOuter(pid_t pid,
+								 uintptr_t libUE4,
+								 uintptr_t moduleEnd,
+								 uintptr_t uobjectArrayOffset,
+								 bool (*isCandidate)(uintptr_t object, void *ctx),
+								 void *ctx,
+								 char *detail,
+								 size_t detailSize)
+{
+	if (driver == nullptr || pid <= 0 || libUE4 == 0 || uobjectArrayOffset == 0)
+	{
+		std::snprintf(detail, detailSize, "world-recover invalid args");
+		return 0;
+	}
+
+	std::vector<Region> regions;
+	if (!ParseMaps(pid, regions) || regions.empty())
+	{
+		std::snprintf(detail, detailSize, "read /proc/%d/maps failed", pid);
+		return 0;
+	}
+
+	if (moduleEnd <= libUE4)
+		moduleEnd = libUE4 + 0x40000000ULL;
+
+	ObjectsArray array{};
+	if (!OpenObjectsArray(pid, libUE4, moduleEnd, uobjectArrayOffset, regions,
+						  array, detail, detailSize))
+		return 0;
+
+	std::vector<uint8_t> block(256 * 0x18);
+	uint64_t scanned = 0;
+	uint64_t structural = 0;
+	uint64_t named = 0;
+	int rejected = 0;
+	uintptr_t looseWorld = 0;
+	uintptr_t looseLevel = 0;
+	const time_t started = ::time(nullptr);
+
+	for (int32_t chunk = 0; chunk < array.numChunks; ++chunk)
+	{
+		const uintptr_t chunkBase =
+			static_cast<uintptr_t>(array.chunkPointers[chunk]);
+		if (!LooksHeapPointer(regions, chunkBase))
+			continue;
+		const int32_t remaining = array.numElements - chunk * 0x10000;
+		const int32_t items = remaining > 0x10000 ? 0x10000 : remaining;
+		for (int32_t offset = 0; offset < items; offset += 256)
+		{
+			if (::time(nullptr) - started > 600)
+			{
+				std::snprintf(detail, detailSize,
+							  "world-recover timeout scanned=%llu structural=%llu",
+							  static_cast<unsigned long long>(scanned),
+							  static_cast<unsigned long long>(structural));
+				return 0;
+			}
+			const int32_t n = items - offset > 256 ? 256 : items - offset;
+			if (!ReadMem(pid, chunkBase + static_cast<uintptr_t>(offset) * 0x18,
+						 block.data(), static_cast<size_t>(n) * 0x18))
+			{
+				scanned += n;
+				continue;
+			}
+			for (int32_t k = 0; k < n; ++k)
+			{
+				uint64_t objectRaw = 0;
+				std::memcpy(&objectRaw, block.data() + static_cast<size_t>(k) * 0x18,
+							sizeof(objectRaw));
+				++scanned;
+				const uintptr_t object = static_cast<uintptr_t>(objectRaw);
+				if (!LooksObjectPointer(object, libUE4, moduleEnd))
+					continue;
+
+				uint8_t header[0x100]{};
+				if (!ReadMem(pid, object, header, sizeof(header)))
+					continue;
+				uint64_t vtable = 0;
+				std::memcpy(&vtable, header, sizeof(vtable));
+				if (vtable < libUE4 || vtable >= moduleEnd || (vtable & 3) != 0)
+					continue;
+
+				// AActor 的 Outer 是它所在的 ULevel（关卡内 Actor 都这样）。
+				uint64_t outer = 0;
+				std::memcpy(&outer, header + 0x10, sizeof(outer));
+				if (outer < kHeapLow || outer >= kHeapHigh || (outer & 7) != 0)
+					continue;
+				uint64_t world = 0;
+				if (!ReadU64(pid, static_cast<uintptr_t>(outer) + 0xA8, world) ||
+					world < kHeapLow || world >= kHeapHigh || (world & 0xF) != 0)
+					continue;
+				uint64_t levelBack = 0;
+				if (!ReadU64(pid, static_cast<uintptr_t>(world) + 0xF8, levelBack) ||
+					levelBack != outer)
+					continue;
+				++structural;
+
+				LevelActorProbe probe{};
+				if (!ProbeLevelActors(pid, static_cast<uintptr_t>(outer), libUE4,
+									  moduleEnd, probe))
+				{
+					++rejected;
+					if (rejected <= 3)
+					{
+						EMU_LOGW("world-recover reject: world=0x%llX level=0x%llX "
+								 "actor chain empty",
+								 static_cast<unsigned long long>(world),
+								 static_cast<unsigned long long>(outer));
+					}
+					continue;
+				}
+				if (looseWorld == 0)
+				{
+					looseWorld = static_cast<uintptr_t>(world);
+					looseLevel = static_cast<uintptr_t>(outer);
+				}
+				if (isCandidate != nullptr && isCandidate(object, ctx))
+				{
+					++named;
+					std::snprintf(detail, detailSize,
+								  "world-recover HIT: world=0x%llX level=0x%llX "
+								  "via=0x%llX actors=%d chain=%s structural=%llu "
+								  "scanned=%llu",
+								  static_cast<unsigned long long>(world),
+								  static_cast<unsigned long long>(outer),
+								  static_cast<unsigned long long>(object),
+								  probe.count,
+								  LevelActorModeName(probe.mode),
+								  static_cast<unsigned long long>(structural),
+								  static_cast<unsigned long long>(scanned));
+					return static_cast<uintptr_t>(world);
+				}
+			}
+		}
+	}
+
+	if (looseWorld != 0)
+	{
+		std::snprintf(detail, detailSize,
+					  "world-recover HIT(loose): world=0x%llX level=0x%llX "
+					  "structural=%llu named=%llu scanned=%llu",
+					  static_cast<unsigned long long>(looseWorld),
+					  static_cast<unsigned long long>(looseLevel),
+					  static_cast<unsigned long long>(structural),
+					  static_cast<unsigned long long>(named),
+					  static_cast<unsigned long long>(scanned));
+		return looseWorld;
+	}
+
+	std::snprintf(detail, detailSize,
+				  "world-recover MISS: no actor-derived world "
+				  "(structural=%llu named=%llu rejected=%d scanned=%llu total=%d)",
+				  static_cast<unsigned long long>(structural),
+				  static_cast<unsigned long long>(named),
+				  rejected,
+				  static_cast<unsigned long long>(scanned),
+				  array.numElements);
+	return 0;
 }
 }

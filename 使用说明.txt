@@ -1,62 +1,46 @@
-JoJo 内核 · v12（world 定位修复：拒绝空/假 UWorld）
-==========================================
-构建: 2026-12-12 23:32
-文件: JoJo_emu_20261212_2332
-大小: 11593232 字节
-SHA256: 2EEB8A491EBD53E0DB983BDEE70E6E3EE6FC5B6C9C2C6B6054D6340CABCC8764
+JoJo 内核 · v13（无 World 兜底 + 扫描日志细化 + 指针范围对齐）
+=========================================================
+构建: 2026-12-13 00:18
+文件: JoJo_emu_20261213_0018
+大小: 11598384 字节
+SHA256: 3aa34bcc6008c90eb73e8386c945e2b0406d4306751ff4c9d064680a7ea14c1e
 
-v11 那次为什么更拉（日志实锤）
-------------------------------
-  objects-scan HIT: world=0x788E571800 level=0x78374A8680
-      gameState=0x40000000000(0) ... 校验通过
-  ULevel 数组链未命中 level=0x78374A8680
-      cluster=0x5000063FD a98=0x0/-1565566192 a1f0=0x0/0
-  Frame失败: LocalPlayer/Actors actors=0 controllers=0 sample=none
-
-旧扫描只要 world+0xF8 能读出一个 level、且 level+0xA8 回指 world，就判“校验通过”。
-23:20 这次命中的就是一个结构自洽但没有 Actor 的 World（还在加载/重复实例），
-于是 actors=0，后面整条 LocalPlayer/绘制链全部报废。
-
-v12 改了什么
+v13 改了什么
 ------------
-1. 新增 ProbeLevelActors 活 World 判定（三条链任一成立才算）：
-   - ActorCluster: level+0xC8 -> +0x28 Data / +0x30 Count
-   - Legacy:       level+0x98 Data / +0xA0 Count
-   - Internal:     level+0x1F0 Data / +0x1F8 Count
-   要求 count 在 1..10000，且数组首元素是合法 UObject 指针。
-2. GObjects 扫描不再“第一个命中就停”：
-   - 结构命中但 Actor 链为空 -> reject，继续扫下一个候选；
-   - 所有活候选里选 Actor 数量最多的那个；
-   - 一个活候选都没有 -> world=0，不写入半成品，4 秒后自动重扫。
-3. ValidateWorld 同样要求 Actor 链非空：
-   缓存 world / 模块槽里的假 World 会被判失效并重新定位；
-   换图/重开后 game_world 失效会自动触发后台重扫，不用手点“刷新进程”。
-4. 日志（tag JoJoEmu）：
-   - objects-scan reject: ... owner ok but actors empty (map still loading?)
-       -> 已排除一个假 World
-   - objects-scan candidate: ... actors=N chain=...
-       -> 发现活候选
-   - objects-scan HIT(live): ... actors=N chain=Legacy(0x98) ...
-       -> 最终采用
-   - objects-scan MISS: no live world ...
-       -> 地图还没加载完，4 秒后重试
-   - world=... actors=%d chain=%s 校验通过（周期校验里能看到 Actor 数）
+1. 无 World 兜底（新主链：Actor.Outer）
+   world_locator 新增 FindWorldViaActorOuter：
+   GObjects 枚举 -> UObject::OuterPrivate(0x10) 当 ULevel -> ULevel::OwningWorld(0xA8)
+   拿回 UWorld -> UWorld::PersistentLevel(0xF8) 必须回指该 Level -> Actor 链必须非空。
+   优先挑类名含 PlayerController / Character_ / Pawn 的对象；类名没命中但结构验活
+   成功的候选记为 loose 兜底采用。
+   game_runtime 的 GObjects 后台线程：FindWorldViaObjects 失败后先跑这次反查，
+   命中写回 world（set_game_world）并重置冷却；仍失败才退回模块全局槽扫描。
 
-v11 功能保留
+2. 扫描日志细化
+   - objects-scan summary: structural=N live=M dead=K scanned/heap/level/total
+   - objects-scan cand[i]: world/level/actors/chain/score（最多 8 条）
+   - world-recover HIT / HIT(loose) / reject / MISS
+   - RefreshActors: world/levels/actors/chain/n/ms，每个 level 一行 level[i]=... chain=... n=...
+   一次日志就能看出：结构候选几个、活 World 几个、每个候选多少 Actor。
+
+3. 指针范围对齐
+   对象指针改用运行时 IsObject 同口径：>0x10000000、<0x10000000000、4 字节对齐；
+   ULevel / ULevelActorContainer / TArray Data 这些堆结构仍用 64GB..512GB（kHeapLow/High）。
+   这样 Actor 落在 64GB 以下时不会被活 World 判定误拒。
+
+v11/v12 保留
 ------------
-- 不过滤，全量 Actor 进绘制（能画就画）；
-- 「类名过滤」开关 + 逗号分隔类名输入框（不开启不过滤）；
-- 「类名日志」开关：ActorClassDump 每 5 秒输出 class/count/mesh/state/health 和候选玩家类名；
-- PreparePlayer 1 秒列表缓存，防止全量 Actor 拖帧。
+- 全量 Actor 进绘制（不过滤），类名过滤开关 + 逗号分隔输入框，ActorClassDump 类名日志；
+- PreparePlayer 1 秒缓存；
+- 活 World 判定（count 1..10000 + 首元素合法指针）；
+- game_world 失效自动重扫（4000ms）。
 
 进图怎么验
 ----------
-1) 覆盖安装 v12，进图等 3~10 秒（地图没加载完时会看到 MISS / reject，属正常）。
-2) 看到 objects-scan HIT(live) ... actors=几百/几千 后再看 loop 行：
-   actors 应同步变成几百/几千，Frame OK，而不是 actors=0。
-3) 若一直 MISS：
-   - 把 objects-scan reject / MISS 那几行 + 一行 loop 发我；
-   - 说明真实 World 在扫描时 Actor 也是空的，需要按你的日志再加判定条件。
+1) 覆盖安装，进图等 3~10 秒。
+2) 正常：objects-scan HIT(live) ... actors=几百/几千，或 objects-scan HIT(recover)；
+   loop 行 actors 同步变大，Frame OK。
+3) 若一直失败：把 objects-scan summary / cand[i] / world-recover 三类行 + 一行 loop 发我，
+   能直接判断是“没有活 World”还是“World 有但 Actor 链读不到”。
 
-默认仍不解密：解密只由你在「解密」页开启。
-日志 /sdcard/JoJo_emu.log，tag JoJoEmu。
+默认仍不解密：解密只由你在「解密」页开启。日志 /sdcard/JoJo_emu.log，tag JoJoEmu。

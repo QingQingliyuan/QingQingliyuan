@@ -666,6 +666,25 @@ namespace
         return false;
     }
 
+    // v13：类名解析（定义在本文件后段），以及“无 World 兜底”的候选判定。
+    std::string ObjectClassName(uintptr_t object);
+
+    bool IsPlayerLikeObject(uintptr_t object, void *ctx)
+    {
+        (void)ctx;
+        static const char *const kHints[] = {"PlayerController", "Character_",
+                                             "Pawn", "BP_Character"};
+        const std::string name = ObjectClassName(object);
+        if (name.empty())
+            return false;
+        for (const char *hint : kHints)
+        {
+            if (name.find(hint) != std::string::npos)
+                return true;
+        }
+        return false;
+    }
+
     bool BuildFrame(DFMEspRuntime::FrameContext &frame)
     {
         using DFMEspRuntime::IsPointer;
@@ -1293,7 +1312,9 @@ namespace
         // （旧链 0x98 / 0x1F0 自动兜底）。
         int activeActorMode = -1;
         int32_t activeActorCount = 0;
+        int levelIndex = 0;
         for (uintptr_t level : levels) {
+                const int thisLevel = levelIndex++;
                 if (scannedActorPointers >= kMaxScannedActorPointers ||
                     g_actorCache.actors.size() >= kMaxCachedActorRecords)
                     break;
@@ -1303,8 +1324,9 @@ namespace
                 if (!ResolveLevelActors(level, actorAddress, actorCount,
                                         actorMode))
                 {
-                    EMU_LOGW("ULevel 数组链未命中 level=0x%llX cluster=0x%llX "
+                    EMU_LOGW("ULevel 数组链未命中 level[%d]=0x%llX cluster=0x%llX "
                              "a98=0x%llX/%d a1f0=0x%llX/%d",
+                             thisLevel,
                              static_cast<unsigned long long>(level),
                              static_cast<unsigned long long>(driver->read<uintptr_t>(
                                  level + Offset::Level::ActorCluster)),
@@ -1317,6 +1339,9 @@ namespace
                     continue;
                 }
                 activeActorMode = actorMode;
+                EMU_LOGI("level[%d]=0x%llX chain=%s n=%d", thisLevel,
+                         static_cast<unsigned long long>(level),
+                         kLevelActorModeNames[actorMode], actorCount);
                 activeActorCount += actorCount;
                 for (int i = 0;
                      i < actorCount &&
@@ -1347,6 +1372,12 @@ namespace
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - refreshStarted)
                 .count();
+        EMU_LOGI("RefreshActors: world=0x%llX levels=%zu actors=%zu chain=%s "
+                 "n=%d ms=%lld",
+                 static_cast<unsigned long long>(world), levels.size(),
+                 g_actorCache.actors.size(),
+                 activeActorMode >= 0 ? kLevelActorModeNames[activeActorMode] : "none",
+                 activeActorCount, elapsedMs);
         if (elapsedMs > 200)
         {
             EMU_LOGW("RefreshActors 慢: %lld ms actors=%zu chain=%s n=%d",
@@ -1768,6 +1799,19 @@ namespace DFMEspRuntime
             RefreshActors(world);
         }
         return g_actorCache.actors;
+    }
+
+    uintptr_t RecoverWorldViaObjects(char *detail, size_t detailSize)
+    {
+        if (game_pid <= 0 || libUE4 == 0 || Offset::Module::GUObject == 0)
+        {
+            if (detail != nullptr && detailSize > 0)
+                std::snprintf(detail, detailSize, "world-recover 未就绪");
+            return 0;
+        }
+        return jojo::FindWorldViaActorOuter(
+            game_pid, libUE4, libUE4 + 0x40000000ULL, Offset::Module::GUObject,
+            IsPlayerLikeObject, nullptr, detail, detailSize);
     }
 
     void Reset()

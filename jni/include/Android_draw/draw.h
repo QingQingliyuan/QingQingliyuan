@@ -25,6 +25,7 @@ extern uintptr_t libtersafe;
 extern uintptr_t GName;
 // 本赛季 UWorld*：GObjects 枚举/槽扫描定位后由运行时维护（0 = 尚未就绪）
 uintptr_t game_world();
+void set_game_world(uintptr_t world);
 
 void screen_config();
 bool drawBegin();

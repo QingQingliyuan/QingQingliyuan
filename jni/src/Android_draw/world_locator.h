@@ -52,4 +52,16 @@ bool ValidateGNames(pid_t pid,
 					uintptr_t gnamesAddress,
 					char *detail,
 					size_t detailSize);
+
+// v13：World 反查。枚举 FUObjectArray，把 UObject::OuterPrivate(0x10) 当 ULevel，
+// 经 ULevel::OwningWorld(0xA8) 拿回 UWorld，并要求 UWorld::PersistentLevel(0xF8)
+// 回指该 level、Actor 链非空。isCandidate 只用于优先命中（类名可为空）。
+uintptr_t FindWorldViaActorOuter(pid_t pid,
+								 uintptr_t libUE4,
+								 uintptr_t moduleEnd,
+								 uintptr_t uobjectArrayOffset,
+								 bool (*isCandidate)(uintptr_t object, void *ctx),
+								 void *ctx,
+								 char *detail,
+								 size_t detailSize);
 }

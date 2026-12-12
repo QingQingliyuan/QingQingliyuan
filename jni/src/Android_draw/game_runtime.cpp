@@ -309,8 +309,26 @@ void StartObjectsScan(pid_t pid, uintptr_t ue4)
                          static_cast<unsigned long long>(world), check);
             else
                 EMU_LOGW("objects-scan MISS: %s", detail);
-            // GObjects 失败 -> 退到模块全局槽扫描（不依赖任何静态偏移）
-            StartWorldScan(pid, ue4);
+            // v13：GObjects 没找到活 World 时，用 Actor.Outer 反查一次。
+            char recoverDetail[256]{};
+            const uintptr_t recovered =
+                DFMEspRuntime::RecoverWorldViaObjects(recoverDetail,
+                                                      sizeof(recoverDetail));
+            char recoverCheck[192]{};
+            if (recovered != 0 &&
+                jojo::ValidateWorld(pid, recovered, ue4, ue4 + 0x40000000ULL,
+                                    recoverCheck, sizeof(recoverCheck)))
+            {
+                EMU_LOGI("objects-scan HIT(recover): %s | %s",
+                         recoverDetail, recoverCheck);
+                set_game_world(recovered);
+            }
+            else
+            {
+                EMU_LOGW("objects-scan recover MISS: %s", recoverDetail);
+                // GObjects 失败 -> 退到模块全局槽扫描（不依赖任何静态偏移）
+                StartWorldScan(pid, ue4);
+            }
         }
         g_objectsScanLastMs.store(SteadyNowMs());
         g_objectsScanRunning.store(false);
@@ -350,6 +368,16 @@ uintptr_t game_world()
     }
     g_worldValidateMs.store(now);
     return world;
+}
+
+// v13：后台反查（GObjects -> Actor.Outer -> ULevel -> OwningWorld）命中后写回，
+// 并重置冷却计时，避免同一个 World 立刻再触发一次扫描。
+void set_game_world(uintptr_t world)
+{
+    g_worldDirect.store(world);
+    g_worldValidateMs.store(SteadyNowMs());
+    g_objectsScanLastMs.store(SteadyNowMs());
+    g_worldSlotFailStreak.store(0);
 }
 
 void init_game()
