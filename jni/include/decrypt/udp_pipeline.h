@@ -94,8 +94,11 @@ class Pipeline
 {
 public:
     // 每帧调一次；开启时返回 true。thread-safe。
-    // backend: 0=自动(TwT→DFM), 1=仅 TwT, 2=仅 DFM
-    bool Tick(std::int32_t game_pid, int backend = 0);
+    // backend: 0=自动(有 DFM fd 就用 DFM，不再隐式走 TwT),
+    //          1=仅 TwT, 2=仅 DFM
+    // kernel_allowed=false 时完全不碰内核 ioctl / reboot syscall：
+    // 部分环境下这些调用会触发游戏自保护把进程直接重启。
+    bool Tick(std::int32_t game_pid, int backend = 0, bool kernel_allowed = true);
 
     void Stop();
     bool Running() const;

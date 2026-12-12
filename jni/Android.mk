@@ -55,7 +55,11 @@ LOCAL_C_INCLUDES := $(LOCAL_PATH)/src/emu/third_party/capstone \
 # v14: capstone 的 ARM64 后端默认不参与编译（cs.c / arch/AArch64 全部被
 # CAPSTONE_HAS_ARM64 包住）。缺这个宏时 cs_open(CS_ARCH_ARM64) 返回
 # CS_ERR_ARCH，FindDec.set 直接失败 —— 外部模拟解密 12 个候选全被拒的根因。
-LOCAL_CFLAGS := -O2 -fPIC -Wno-unused-function -Wno-unused-variable -DCAPSTONE_HAS_ARM64
+# v15: CAPSTONE_USE_SYS_DYN_MEM 也是必须的：缺它时 cs_mem_malloc/calloc/...
+# 全是 NULL，cs_open 返回 CS_ERR_MEMSETUP，日志表现同样是
+# "Failed to open capstone / FindDec.set FAIL"，但根因完全不同。
+LOCAL_CFLAGS := -O2 -fPIC -Wno-unused-function -Wno-unused-variable \
+    -DCAPSTONE_HAS_ARM64 -DCAPSTONE_USE_SYS_DYN_MEM
 include $(BUILD_STATIC_LIBRARY)
 
 include $(CLEAR_VARS)

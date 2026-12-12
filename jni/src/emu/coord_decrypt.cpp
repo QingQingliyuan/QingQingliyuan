@@ -77,6 +77,12 @@ coord_dec::FindDec g_findDec;
 std::unordered_map<uint64_t, DecryptSlot> g_slots;
 std::mutex g_mutex;
 
+// v15: 12 个桥候选的 entry 只相差几百字节，64KB 对齐后落在同一个分析窗口。
+// 窗口字节只读一次、反汇编只跑一次，避免每次探测把渲染线程卡十几秒。
+uint64_t g_cachedShellcodeBase = 0;
+uint64_t g_cachedShellcodeSize = 0;
+std::vector<uint8_t> g_cachedShellcode;
+
 uint64_t Untag(uint64_t value)
 {
 	return value & 0x00FFFFFFFFFFFFFFULL;
@@ -107,6 +113,9 @@ void CloseDecryptLocked()
 	g_findDec.~FindDec();
 	new (&g_findDec) coord_dec::FindDec();
 	g_slots.clear();
+	g_cachedShellcodeBase = 0;
+	g_cachedShellcodeSize = 0;
+	std::vector<uint8_t>().swap(g_cachedShellcode);
 }
 
 bool ParseContextLegacy(uint64_t libUE4, uint64_t &context, uint64_t &entry)
@@ -181,20 +190,29 @@ bool LoadShellcode(uint64_t entry, uint64_t &base, std::vector<uint8_t> &data)
 			// v14: 无论段多大都只取入口附近的窗口。旧逻辑只对 >128MB 的段
 			// 截窗口，876KB/4.8MB/119MB 这几个候选仍然整段反汇编，119MB
 			// 那条会 OOM（也解释了为什么修好 capstone 后必须同时改这里）。
+			// 64KB 对齐：多个候选函数（相邻 ~0x500）共用同一个窗口，
+			// 这样下面的缓存能命中 11/12 次。
 			uint64_t windowStart = entry > kAnalysisWindowBack
 									   ? entry - kAnalysisWindowBack
 									   : region.first;
-			windowStart &= ~0xFFFULL;
+			windowStart &= ~0xFFFFULL;
 			if (windowStart < region.first)
 				windowStart = region.first;
 			uint64_t windowEnd = entry + kAnalysisWindowForward;
-			windowEnd = (windowEnd + 0xFFF) & ~0xFFFULL;
+			windowEnd = (windowEnd + 0xFFFF) & ~0xFFFFULL;
 			if (windowEnd > region.second)
 				windowEnd = region.second;
 			base = windowStart;
 			const uint64_t windowSize = windowEnd - windowStart;
 			if (windowSize == 0 || windowSize > kMaxShellcodeLoadSize)
 				return false;
+			if (g_cachedShellcodeBase == base &&
+				g_cachedShellcodeSize == windowSize &&
+				g_cachedShellcode.size() == windowSize)
+			{
+				data = g_cachedShellcode;
+				return true;
+			}
 			data.assign(static_cast<size_t>(windowSize), 0);
 			for (uint64_t offset = 0; offset < windowSize; offset += 4096)
 			{
@@ -203,6 +221,9 @@ bool LoadShellcode(uint64_t entry, uint64_t &base, std::vector<uint8_t> &data)
 				if (!ReadMemory(base + offset, data.data() + offset, chunk))
 					return false;
 			}
+			g_cachedShellcodeBase = base;
+			g_cachedShellcodeSize = windowSize;
+			g_cachedShellcode = data;
 			return true;
 		}
 	}

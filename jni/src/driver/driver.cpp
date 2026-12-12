@@ -637,8 +637,10 @@ bool paradise_driver::udp_capture_init(pid_t target_pid, uint32_t queue_bytes,
     if (target_pid <= 0)
         return false;
 
-    // ---- 1) TwT ----
-    if (backend == 1 || backend == 0)
+    // ---- 1) TwT（只在用户显式选「仅 TwT」时走） ----
+    // auto 模式不再隐式尝试 TwT：它的 fd 安装通道是 reboot 号 syscall，
+    // 部分环境下会被游戏自保护当成异常调用，表现为一开 UDP 就重启进程。
+    if (backend == 1)
     {
         if (twt_udp_enabled_ && twt_udp_pid_ == target_pid &&
             twt_udp_.GetStats().running)
@@ -659,8 +661,13 @@ bool paradise_driver::udp_capture_init(pid_t target_pid, uint32_t queue_bytes,
         }
         DRIVER_LOGE("TwT UDP capture enable failed: pid=%d backend=%d",
                     target_pid, backend);
-        if (backend == 1)
-            return false;
+        return false;
+    }
+    if (backend == 0 && fd < 0)
+    {
+        // auto 且没有 DFM 主 fd：直接放弃，不调用 reboot syscall。
+        DRIVER_LOGE("UDP capture auto: no DFM fd, skip (TwT 需显式选择)");
+        return false;
     }
 
     // ---- 2) DFM 主 fd ----

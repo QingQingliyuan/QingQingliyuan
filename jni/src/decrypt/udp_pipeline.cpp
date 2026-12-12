@@ -57,7 +57,7 @@ const char *StateName(PipelineState state) noexcept
     return "未知";
 }
 
-bool Pipeline::Tick(std::int32_t game_pid, int backend)
+bool Pipeline::Tick(std::int32_t game_pid, int backend, bool kernel_allowed)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     ++stats_.ticks;
@@ -76,6 +76,21 @@ bool Pipeline::Tick(std::int32_t game_pid, int backend)
             running_ = false;
             active_pid_ = 0;
         }
+        return false;
+    }
+
+    // v15：内核抓包显式授权。默认配置下这一步直接返回，一个 ioctl 都不发。
+    if (!kernel_allowed)
+    {
+        if (running_)
+        {
+            driver->udp_capture_release();
+            running_ = false;
+            active_pid_ = 0;
+        }
+        stats_.state = PipelineState::NoDriver;
+        std::snprintf(stats_.last_error, sizeof(stats_.last_error),
+                      "未授权内核抓包：请勾选「允许内核抓包」（可能重启游戏）");
         return false;
     }
 
@@ -116,6 +131,17 @@ bool Pipeline::Tick(std::int32_t game_pid, int backend)
         samples_.clear();
         harvest_tried_ = false;
         key_ready_ = keys_.HasKey();
+        if (!driver->is_kernel_driver_connected())
+        {
+            // 纯 proc-mem 模式下抓包只能靠 syscall/ioctl，部分环境会被
+            // 游戏自保护直接重启；这里提前停用，不碰任何内核接口。
+            init_disabled_ = true;
+            stats_.state = PipelineState::NoDriver;
+            std::snprintf(stats_.last_error, sizeof(stats_.last_error),
+                          "内核驱动未连接（纯 proc-mem 模式）：已跳过抓包，未调用内核接口");
+            UDP_LOGW("UDP capture skipped: kernel driver not connected");
+            return false;
+        }
         if (!driver->udp_capture_init(game_pid, 0x08000010u, backend_mode_))
         {
             ++init_failures_;

@@ -247,14 +247,20 @@ void Layout_tick_UI()
             {
                 ImGui::TextDisabled("UDP解密：TwT 抓包 + RC4 + 33 进制校验");
                 static const char *const kUdpBackends[] = {
-                    "自动 (TwT→DFM)", "仅 TwT", "仅 DFM"};
+                    "自动 (优先 DFM)", "仅 TwT", "仅 DFM"};
                 ImGui::Combo("抓包后端##udpbackend",
                              &config.udp_backend,
                              kUdpBackends, 3);
                 if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("驱动不兼容时先换「仅 TwT」；\n"
+                    ImGui::SetTooltip("自动 = 有 DFM 主 fd 就只用 DFM，不再隐式走 TwT；\n"
+                                      "驱动不兼容时再显式选「仅 TwT」；\n"
                                       "连续 3 次初始化失败会自动停用，\n"
                                       "切一次解密方式即可重试。");
+                ImGui::Checkbox("允许内核抓包（可能重启游戏）", &config.udp_kernel_allow);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("默认关：一个内核 ioctl / reboot syscall 都不发。\n"
+                                      "勾选后才初始化抓包；部分环境会被游戏自保护\n"
+                                      "或错误的 reboot 通道直接重启进程，风险自担。");
             }
             else
             {

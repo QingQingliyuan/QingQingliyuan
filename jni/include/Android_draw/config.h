@@ -105,6 +105,9 @@ struct Config {
     bool manual_fallback = false;       // 手动回退
     bool coordinate_decrypt = false;    // 坐标解密（默认关，用户自己在解密页选择）
     bool udp_decrypt = false;           // UDP解密
+    // v15: 内核抓包必须显式授权。默认关时管线不碰任何内核 ioctl/syscall，
+    // 避免部分环境一开 UDP 就被游戏自保护直接重启。
+    bool udp_kernel_allow = false;      // 允许内核抓包（可能触发游戏重启）
     bool software_flash_guard = false;  // 软件防闪
     bool decrypt_debug = false;         // 解密调试
 
@@ -279,6 +282,7 @@ private:
         BIND_BOOL(class_log_dump);
         BIND_BOOL(class_filter_unknown);
         BIND_INT(udp_backend);
+    BIND_BOOL(udp_kernel_allow);
     }
 
     void EnsureDirectoryExists() {

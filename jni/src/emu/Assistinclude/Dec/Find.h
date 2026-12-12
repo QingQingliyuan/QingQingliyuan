@@ -892,6 +892,17 @@
         }
 
         int parse(uint64_t base, void* data, uint32_t size) {
+            // 12 个桥候选通常落在同一个 1.5MB 分析窗口里（base/size 相同，
+            // 只有 entry 不同）。每换一个候选就重新 cs_disasm 一遍 1.5MB，
+            // 会把渲染线程卡住几十秒；窗口内容没变时直接复用上次的 cs_insn，
+            // 只清掉按方法缓存的分析结果。
+            if (insn != nullptr && data_ != nullptr &&
+                base == start_address && size == size_ &&
+                std::memcmp(data_.get(), data, size) == 0) {
+                methods.clear();
+                return 0;
+            }
+
             reset();
 
             start_address = base;
@@ -900,8 +911,11 @@
             memcpy(data_.get(), data, size);
 
             csh handle;
-            if (cs_open(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN, &handle) != CS_ERR_OK) {
-                std::cerr << "Failed to open capstone\n";
+            const cs_err openError = cs_open(CS_ARCH_ARM64, CS_MODE_LITTLE_ENDIAN, &handle);
+            if (openError != CS_ERR_OK) {
+                // err=2 CS_ERR_ARCH（缺 CAPSTONE_HAS_ARM64）
+                // err=3 CS_ERR_MEMSETUP（缺 CAPSTONE_USE_SYS_DYN_MEM）
+                std::cerr << "Failed to open capstone err=" << static_cast<int>(openError) << "\n";
                 return -1;
             }
 
