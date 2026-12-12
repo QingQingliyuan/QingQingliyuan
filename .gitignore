@@ -5,4 +5,4 @@ libs/arm64-v8a/JoJo
 *.bak-*
 *.bak_*
 __pycache__/
-.DS_Store
+.DS_Storelibs/arm64-v8a/JoJo.sh
