@@ -339,6 +339,13 @@ uintptr_t game_world()
     {
         EMU_LOGW("game_world 校验失败，作废指针: %s", detail);
         g_worldDirect.store(0);
+		// v12: 缓存 world 失效（换图/重开）后自动后台重扫，不用手点“刷新进程”。
+		if (!g_objectsScanRunning.load() &&
+			now - g_objectsScanLastMs.load() >= 4000)
+		{
+			EMU_LOGW("game_world 失效，触发后台重扫");
+			StartObjectsScan(game_pid, libUE4);
+		}
         return 0;
     }
     g_worldValidateMs.store(now);

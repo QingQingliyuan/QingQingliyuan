@@ -1,9 +1,9 @@
 JoJo 内核 · v12（world 定位修复：拒绝空/假 UWorld）
 ==========================================
-构建: 2026-12-12 23:28
-文件: JoJo_emu_20261212_2329
-大小: 11589024 字节
-SHA256: 1184A6B15FD40947B97AC87B46745836D894069549232785FD8A1A566E710A39
+构建: 2026-12-12 23:32
+文件: JoJo_emu_20261212_2332
+大小: 11593232 字节
+SHA256: 2EEB8A491EBD53E0DB983BDEE70E6E3EE6FC5B6C9C2C6B6054D6340CABCC8764
 
 v11 那次为什么更拉（日志实锤）
 ------------------------------
@@ -29,7 +29,8 @@ v12 改了什么
    - 所有活候选里选 Actor 数量最多的那个；
    - 一个活候选都没有 -> world=0，不写入半成品，4 秒后自动重扫。
 3. ValidateWorld 同样要求 Actor 链非空：
-   缓存 world / 模块槽里的假 World 会被判失效并重新定位。
+   缓存 world / 模块槽里的假 World 会被判失效并重新定位；
+   换图/重开后 game_world 失效会自动触发后台重扫，不用手点“刷新进程”。
 4. 日志（tag JoJoEmu）：
    - objects-scan reject: ... owner ok but actors empty (map still loading?)
        -> 已排除一个假 World
