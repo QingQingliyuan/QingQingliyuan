@@ -1,3 +1,60 @@
+JoJo 内核 · v17（候选验证收紧 + 方法内 madd 计数 + 代码段兜底）
+=========================================================
+构建: 2026-12-13 03:03
+文件: JoJo_emu_v17_20261213（ELF）
+大小: 12742416 字节
+SHA256: 250D354A8BBCD5213FBB082C4CF29097D446A1198361CA51AD4787F01A273D34
+
+v17 改了什么
+------------
+1) P0 候选验证（BridgeLocator.cpp）
+   - self == pointer（Untag 后比较）才接受，桥对象必须自回指；
+   - ctx 必须 8 字节对齐，且 ctx-8 起 0x200 字节可读；
+   - entry 必须在 /proc/<pid>/maps 的可执行区间；
+   - [entry, entry+0x800) 内至少一条 MADD/SMADDL，否则丢弃；
+   - 每个被拒候选打印 [bridge] reject slot=... reason=self|align|read|exec|no-madd；
+   - [scan] 行追加 reject 分布：reject=N[self=.. align=.. read=.. exec=.. madd=..]。
+
+2) P1 madd 计数
+   - analyzed_madd_count() 只数方法体内（start_i..end_i）；
+   - 失败行变成 find_dec entry=... end=... size=0x... insns=... madd=...，
+     madd=0 size=0x14 一眼看出是方法体太小，而不是窗口里没 hash。
+
+3) P2 代码段兜底（ScanCodeFallback）
+   - 桥候选全被拒时，扫可执行段找 SMADDL + 紧随其后的 STP/STR [sp]；
+   - 从命中点回溯函数头，用 ctx-8 指针表反查 *(p+0xA0) == head；
+   - 结果仍交给 find_dec 裁判，不看分数。
+
+4) P3 参数段
+   - keyOffset 候选按 component 实际内容动态生成（指针表槽位优先），旧 0x210 系列兜底；
+   - PrepareParameters 失败打印 stage=environment|execute|resolve + 返回码 + 首个失败 param；
+   - ResolveMemoryParam 失败打印断在第几级（root-not-pointer / hop-read / hop-not-pointer /
+     leaf-read / size / chain-end）+ 地址 + 根指针。
+
+5) 只读约束
+   - emu/ 下 process_vm_writev / pwrite64 / driver->write / PTRACE_POKE 全为 0；
+   - 删掉 ExecuteDec.cpp 里从未注册的死代码 handle_ioctl / hook_intr，ELF 内已无 ioctl；
+   - UDP 解密仍默认关。
+
+启动器（通用 ELF 执行器）
+------------------------
+每次构建都会生成 libs\arm64-v8a\JoJo.sh。它不内嵌任何版本的 ELF，只负责在同目录
+找一个可执行 ELF 并 exec，所以换掉 ELF 就等于换版本：
+
+  sh JoJo.sh                                     // 同目录最新修改的 ELF
+  sh JoJo.sh --list                              // 列出同目录可用 ELF
+  sh JoJo.sh --elf /data/local/tmp/JoJo_v17      // 指定 ELF
+  JOJO_ELF=/data/local/tmp/JoJo_v17 sh JoJo.sh   // 同上，走环境变量
+
+进图怎么验（v17）
+-----------------
+1) 覆盖安装，进图等 3~10 秒。
+2) 正常：[bridge] accepted slot=... 且 init OK 行 ringOff != 0；
+   面板 坐标成功 > 0、Probe 成功。
+3) 失败：把 [scan] reject 分布 + [bridge] reject 行 + find_dec 失败行一起发我，
+   能直接判断是候选形状被拒、方法体太小，还是参数段断链。
+
+默认仍不解密：解密只由你在「解密」页开启。日志 /sdcard/JoJo_emu.log，tag JoJoEmu。
 JoJo 内核 · v13（无 World 兜底 + 扫描日志细化 + 指针范围对齐）
 =========================================================
 构建: 2026-12-13 00:18

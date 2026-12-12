@@ -300,7 +300,16 @@ namespace coord_dec {
 			}, indexes);
 
 		if (indexes.empty()) {
-			std::cout << "found hash_func all madd failed" << std::endl;
+			// v17 P1: 同时打印方法体大小与方法内 MADD 数（analyzed_madd_count
+			// 已改成只数 start_i..end_i），避免再被窗口计数误导。
+			const uint64_t method_size = entry ? (entry->end_address() - entry->start_address()) : 0;
+			const uint32_t method_insns = entry ? (entry->end_i() - entry->start_i()) : 0;
+			std::cout << "found hash_func all madd failed method_size=0x"
+				<< dfm_dec_format::Format("{:x}", method_size)
+				<< " insns=" << method_insns
+				<< " start=0x" << dfm_dec_format::Format("{:x}", entry ? entry->start_address() : 0)
+				<< " end=0x" << dfm_dec_format::Format("{:x}", entry ? entry->end_address() : 0)
+				<< std::endl;
 			return false;
 		}
 

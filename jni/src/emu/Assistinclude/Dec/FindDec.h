@@ -65,19 +65,40 @@ namespace coord_dec {
             return entry ? entry->end_address() : 0;
         }
 
+        // v17 P1: 只数方法体内（start_i..end_i）的 MADD/SMADDL。
+        // 旧实现数到整个分析窗口（256KB + 1280KB）的末尾，日志里的
+        // madd=890 其实是窗口里别的函数贡献的，会把人带偏。
         uint32_t analyzed_madd_count() {
             if (!entry) {
                 return 0;
             }
-            const uint32_t stop = binary_.insn_count();
+            const uint32_t start = entry->start_i();
+            const uint32_t stop = entry->end_i();
             uint32_t count = 0;
-            for (uint32_t i = entry->start_i(); i < stop; ++i) {
+            for (uint32_t i = start; i < stop; ++i) {
                 const int id = binary_.id_at(i);
                 if (id == ARM64_INS_MADD || id == ARM64_INS_SMADDL) {
                     ++count;
                 }
             }
             return count;
+        }
+
+        // 方法体字节数（end_address - start_address），失败行一起打印。
+        uint64_t analyzed_method_size() {
+            if (!entry) {
+                return 0;
+            }
+            const uint64_t start = entry->start_address();
+            const uint64_t end = entry->end_address();
+            return end > start ? end - start : 0;
+        }
+
+        uint32_t analyzed_insn_count() {
+            if (!entry) {
+                return 0;
+            }
+            return entry->end_i() - entry->start_i();
         }
 
         void dump_entry_text(FILE* out, uint64_t address, uint32_t max_count) {

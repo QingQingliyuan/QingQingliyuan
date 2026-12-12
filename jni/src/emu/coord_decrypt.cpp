@@ -14,6 +14,7 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <iterator>
 #include <mutex>
 #include <new>
 #include <sstream>
@@ -32,9 +33,16 @@ constexpr uint64_t kDecryptKeyOffset = 0x210;
 // kDecryptKeyOffset is a struct field of the component, not a constant of the
 // algorithm. Probe a small set around the old value and keep the first one
 // whose all_params emulation succeeds.
+// v17 P3: 0x210 这一批是上一版盲猜的偏移；component dump 里
+// +0x1E0..+0x240 基本全 0，读出来必然是 0。现在优先按 component
+// 实际内容动态挑（8 字节对齐、值是指针、目标可读），这里只保留
+// 一组旧的候选做兜底，顺序也按 dump 里“像指针表”的槽位重排。
 constexpr uint64_t kKeyOffsetCandidates[] = {
-	0x210, 0x208, 0x218, 0x200, 0x220, 0x1F8, 0x1E0, 0x240,
+	0x00, 0x08, 0x10, 0x28, 0x30, 0x50, 0xE8, 0xF0,
+	0x240, 0x248, 0x268, 0x270, 0x210, 0x208, 0x218, 0x200,
 };
+constexpr uint64_t kKeyOffsetScanSpan = 0x300;
+constexpr size_t kMaxKeyOffsetCandidates = 24;
 constexpr uint64_t kEntryStride = 48;
 constexpr uint64_t kPoolHeadSkip = 16;
 constexpr uint64_t kRefreshFrames = 60;
@@ -194,18 +202,41 @@ std::vector<coord_dec::BridgeCandidate> LocateCandidates(uint64_t libUE4, std::s
 		return result;
 	}
 
-	const auto scan = coord_dec::Scan(libUE4, 12);
-	detail = scan.message;
-	char buffer[192]{};
+	coord_dec::BridgeScanResult scan = coord_dec::Scan(libUE4, 12);
+	char buffer[512]{};
 	std::snprintf(buffer, sizeof(buffer),
-				  "%s segments=%llu bytes=%llu slots=%llu ptrLike=%llu cand=%zu",
+				  "%s segments=%llu bytes=%llu slots=%llu ptrLike=%llu cand=%zu "
+				  "reject=%llu[self=%llu align=%llu read=%llu exec=%llu madd=%llu]",
 				  scan.message,
 				  static_cast<unsigned long long>(scan.segments),
 				  static_cast<unsigned long long>(scan.bytesScanned),
 				  static_cast<unsigned long long>(scan.slotsTested),
 				  static_cast<unsigned long long>(scan.pointerLike),
-				  scan.candidates.size());
+				  scan.candidates.size(),
+				  static_cast<unsigned long long>(scan.rejected),
+				  static_cast<unsigned long long>(scan.rejectSelf),
+				  static_cast<unsigned long long>(scan.rejectAlign),
+				  static_cast<unsigned long long>(scan.rejectRead),
+				  static_cast<unsigned long long>(scan.rejectExec),
+				  static_cast<unsigned long long>(scan.rejectNoMadd));
 	detail = buffer;
+
+	if (scan.candidates.empty())
+	{
+		// P2: 桥候选全被拒 → 扫 SMADDL + STP/STR [sp]，回溯函数头，
+		// 再用 ctx-8 指针表反查；最终仍由 find_dec 裁判。
+		const auto fallback = coord_dec::ScanCodeFallback(libUE4, 8);
+		std::printf("[bridge] fallback: %s heads=%llu cand=%zu\n",
+					fallback.message,
+					static_cast<unsigned long long>(fallback.fallbackHeads),
+					fallback.candidates.size());
+		if (!fallback.candidates.empty())
+		{
+			detail += " | ";
+			detail += fallback.message;
+			return fallback.candidates;
+		}
+	}
 	result = scan.candidates;
 	return result;
 }
@@ -392,16 +423,36 @@ void WriteHexDump(
 	}
 }
 
-bool ResolveMemoryParam(coord_dec::param &param)
+// v17 P3: 失败时给出断在哪一级（param.offset[i] 的下标）、哪一步
+// （root 不是指针 / 读失败 / 中间指针无效），不再只回一个 false。
+bool ResolveMemoryParam(coord_dec::param &param, std::string *detail)
 {
-	if (param.size == 0 || param.size > sizeof(param.value))
+	auto fail = [&](const char *stage, size_t level, uint64_t address) {
+		if (detail)
+		{
+			char buffer[192]{};
+			std::snprintf(buffer, sizeof(buffer),
+						  "%s level=%zu addr=0x%llX root=0x%llX size=%u disp=%d chain=%zu",
+						  stage,
+						  level,
+						  static_cast<unsigned long long>(address),
+						  static_cast<unsigned long long>(param.value),
+						  param.size,
+						  param.disp,
+						  param.offset.size());
+			*detail = buffer;
+		}
 		return false;
+	};
+
+	if (param.size == 0 || param.size > sizeof(param.value))
+		return fail("size", 0, param.value);
 	if (param.offset.empty())
 		return true;
 
 	uint64_t pointer = Untag(param.value);
 	if (!IsPointer(pointer))
-		return false;
+		return fail("root-not-pointer", 0, pointer);
 
 	for (size_t i = 0; i < param.offset.size(); ++i)
 	{
@@ -410,40 +461,80 @@ bool ResolveMemoryParam(coord_dec::param &param)
 		{
 			uint64_t value = 0;
 			if (!ReadMemory(address, &value, param.size))
-				return false;
+				return fail("leaf-read", i, address);
 			param.value = value;
 			return true;
 		}
 
 		uint64_t next = 0;
 		if (!ReadMemory(address, &next, sizeof(next)))
-			return false;
+			return fail("hop-read", i, address);
 		pointer = Untag(next);
 		if (!IsPointer(pointer))
-			return false;
+			return fail("hop-not-pointer", i, address);
 	}
-	return false;
+	return fail("chain-end", param.offset.size(), pointer);
 }
 
 bool PrepareParameters(uint64_t component, uint64_t keyOffset)
 {
 	CoordDriverBridge::Environment environment{};
 	if (!CoordDriverBridge::GetGameThreadEnvironment(environment))
+	{
+		std::printf("[bridge] params FAIL keyOff=0x%llX stage=environment\n",
+					static_cast<unsigned long long>(keyOffset));
 		return false;
+	}
 
-	if (coord_dec::execute_all_params(g_context.decryptCtx,
-										component + keyOffset,
-										environment.tls,
-										g_findDec.analyze.varParams,
-										g_findDec.mem_param_list,
-										environment.pacgaLo,
-										environment.pacgaHi) != 0)
+	const int execResult = coord_dec::execute_all_params(g_context.decryptCtx,
+														component + keyOffset,
+														environment.tls,
+														g_findDec.analyze.varParams,
+														g_findDec.mem_param_list,
+														environment.pacgaLo,
+														environment.pacgaHi);
+	if (execResult != 0)
+	{
+		// v17 P3: execute_all_params 的返回码 + 第一个失败 param 的
+		// name/offset/size，配合 ResolveMemoryParam 的 level 一起看。
+		const coord_dec::param *first = g_findDec.mem_param_list.empty()
+											? nullptr
+											: &g_findDec.mem_param_list.front();
+		if (first)
+		{
+			std::printf("[bridge] params FAIL keyOff=0x%llX stage=execute ret=%d "
+						"param=%s size=%u disp=%d chain=%zu varParams=%zu memParams=%zu\n",
+						static_cast<unsigned long long>(keyOffset),
+						execResult,
+						first->name.c_str(),
+						first->size,
+						first->disp,
+						first->offset.size(),
+						g_findDec.analyze.varParams.size(),
+						g_findDec.mem_param_list.size());
+		}
+		else
+		{
+			std::printf("[bridge] params FAIL keyOff=0x%llX stage=execute ret=%d "
+						"varParams=%zu memParams=0\n",
+						static_cast<unsigned long long>(keyOffset),
+						execResult,
+						g_findDec.analyze.varParams.size());
+		}
 		return false;
+	}
 
 	for (auto &param : g_findDec.mem_param_list)
 	{
-		if (!ResolveMemoryParam(param))
+		std::string detail;
+		if (!ResolveMemoryParam(param, &detail))
+		{
+			std::printf("[bridge] params FAIL keyOff=0x%llX stage=resolve param=%s %s\n",
+						static_cast<unsigned long long>(keyOffset),
+						param.name.c_str(),
+						detail.c_str());
 			return false;
+		}
 	}
 
 	g_findDec.setup_param();
@@ -451,6 +542,58 @@ bool PrepareParameters(uint64_t component, uint64_t keyOffset)
 	g_context.keyOffset = keyOffset;
 	g_context.paramsReady = true;
 	return true;
+}
+
+// v17 P3: 按 component 实际内容生成 keyOffset 候选。
+// 只收 8 字节对齐、值落在指针区间、目标可读的槽位；带指针表的
+// 槽位（目标前 8 字节又是指针）排在前面。
+std::vector<uint64_t> BuildKeyOffsetCandidates(uint64_t component)
+{
+	std::vector<uint64_t> ordered;
+	std::vector<uint64_t> plain;
+	if (!IsPointer(component))
+	{
+		ordered.assign(std::begin(kKeyOffsetCandidates), std::end(kKeyOffsetCandidates));
+		return ordered;
+	}
+
+	uint8_t buffer[kKeyOffsetScanSpan] = {};
+	const size_t readable = ReadMemory(component, buffer, sizeof(buffer))
+								? sizeof(buffer)
+								: 0;
+	for (size_t offset = 0; offset + 8 <= readable; offset += 8)
+	{
+		uint64_t raw = 0;
+		std::memcpy(&raw, buffer + offset, sizeof(raw));
+		const uint64_t pointer = Untag(raw);
+		if (!IsPointer(pointer))
+			continue;
+		uint64_t head = 0;
+		const bool tableLike = ReadMemory(pointer, &head, sizeof(head)) && IsPointer(Untag(head));
+		(tableLike ? ordered : plain).push_back(offset);
+		if (ordered.size() + plain.size() >= kMaxKeyOffsetCandidates)
+			break;
+	}
+
+	std::vector<uint64_t> result;
+	result.reserve(kMaxKeyOffsetCandidates);
+	for (uint64_t offset : ordered)
+		result.push_back(offset);
+	for (uint64_t offset : plain)
+	{
+		if (result.size() >= kMaxKeyOffsetCandidates)
+			break;
+		result.push_back(offset);
+	}
+	// 兜底：动态挑不到就退回旧候选表。
+	for (uint64_t offset : kKeyOffsetCandidates)
+	{
+		if (result.size() >= kMaxKeyOffsetCandidates)
+			break;
+		if (std::find(result.begin(), result.end(), offset) == result.end())
+			result.push_back(offset);
+	}
+	return result;
 }
 
 bool TryInitFromBridge(uint64_t context, uint64_t entry, uint64_t component)
@@ -482,9 +625,15 @@ bool TryInitFromBridge(uint64_t context, uint64_t entry, uint64_t component)
 	{
 		const uint64_t methodEnd = g_findDec.analyzed_end_address();
 		const uint32_t maddCount = g_findDec.analyzed_madd_count();
-		std::printf("[bridge] FAIL: find_dec entry=0x%llX end=0x%llX madd=%u\n",
+		const uint64_t methodSize = g_findDec.analyzed_method_size();
+		const uint32_t methodInsns = g_findDec.analyzed_insn_count();
+		// v17 P1: madd 现在是方法内计数；size/insns 同时打印，
+		// madd=0 size=0x14 这种一眼就能看出是方法体太小。
+		std::printf("[bridge] FAIL: find_dec entry=0x%llX end=0x%llX size=0x%llX insns=%u madd=%u\n",
 					static_cast<unsigned long long>(analysisEntry),
 					static_cast<unsigned long long>(methodEnd),
+					static_cast<unsigned long long>(methodSize),
+					methodInsns,
 					maddCount);
 		if (g_evidenceCandidates < 6)
 		{
@@ -530,7 +679,13 @@ bool TryInitFromBridge(uint64_t context, uint64_t entry, uint64_t component)
 	g_context.decryptV87 = coord_dec::execute_v87_compute(context);
 	if (g_findDec.pool_ptr_offset != 0 && g_context.decryptV87 == 0)
 		return false;
-	for (const uint64_t keyOffset : kKeyOffsetCandidates)
+	// v17 P3: 候选按 component 实际内容动态生成（指针表槽位优先），
+	// 旧的 0x210 系列只做兜底。
+	const std::vector<uint64_t> keyOffsets = BuildKeyOffsetCandidates(component);
+	std::printf("[bridge] key offset candidates: %zu (first=0x%llX)\n",
+				keyOffsets.size(),
+				static_cast<unsigned long long>(keyOffsets.empty() ? 0 : keyOffsets.front()));
+	for (const uint64_t keyOffset : keyOffsets)
 	{
 		if (PrepareParameters(component, keyOffset))
 			return true;

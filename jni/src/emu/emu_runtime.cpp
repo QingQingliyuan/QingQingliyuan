@@ -331,30 +331,50 @@ void RunDiscovery()
 		return;
 	}
 	++g_probeAttempts;
-	const auto scan = coord_dec::Scan(g_base, 12);
-	g_candidates = static_cast<int>(scan.candidates.size());
+	coord_dec::BridgeScanResult scan = coord_dec::Scan(g_base, 12);
 	const uint64_t now = NowMs();
 	const bool changed = (now - g_lastScanLogMs) >= 5000;
 	g_lastScanLogMs = now;
 
 	if (changed)
 	{
-		EMU_LOGI("[scan] %s | segments=%llu bytes=%llu slots=%llu ptrLike=%llu candidates=%zu",
+		// v17 P0: 把拒绝原因分布打出来，一眼能看出是 self/align/read/exec/no-madd
+		// 哪一类把候选筛掉了。
+		EMU_LOGI("[scan] %s | segments=%llu bytes=%llu slots=%llu ptrLike=%llu candidates=%zu "
+				 "reject=%llu[self=%llu align=%llu read=%llu exec=%llu madd=%llu]",
 				 scan.message,
 				 static_cast<unsigned long long>(scan.segments),
 				 static_cast<unsigned long long>(scan.bytesScanned),
 				 static_cast<unsigned long long>(scan.slotsTested),
 				 static_cast<unsigned long long>(scan.pointerLike),
-				 scan.candidates.size());
+				 scan.candidates.size(),
+				 static_cast<unsigned long long>(scan.rejected),
+				 static_cast<unsigned long long>(scan.rejectSelf),
+				 static_cast<unsigned long long>(scan.rejectAlign),
+				 static_cast<unsigned long long>(scan.rejectRead),
+				 static_cast<unsigned long long>(scan.rejectExec),
+				 static_cast<unsigned long long>(scan.rejectNoMadd));
 	}
 
 	if (scan.candidates.empty())
 	{
-		emu::SetLastError("scan: no bridge candidates (%s)", scan.message);
-		if (changed)
-			EMU_LOGW("scan FAIL: 没有候选（%s）", scan.message);
-		return;
+		// P2: 桥形状全被拒 → 代码段兜底（SMADDL + STP/STR [sp] → 函数头 →
+		// ctx 表反查），仍然交给 find_dec 裁判。
+		const auto fallback = coord_dec::ScanCodeFallback(g_base, 8);
+		EMU_LOGW("scan bridge empty, fallback: %s heads=%llu cand=%zu",
+				 fallback.message,
+				 static_cast<unsigned long long>(fallback.fallbackHeads),
+				 fallback.candidates.size());
+		if (fallback.candidates.empty())
+		{
+			g_candidates = 0;
+			emu::SetLastError("scan: no bridge candidates (%s)", scan.message);
+			return;
+		}
+		scan = fallback;
 	}
+
+	g_candidates = static_cast<int>(scan.candidates.size());
 
 	size_t index = 0;
 	for (const auto &candidate : scan.candidates)
