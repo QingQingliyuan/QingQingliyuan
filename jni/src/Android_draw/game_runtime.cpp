@@ -503,7 +503,7 @@ void init_game()
 
         const long long now = SteadyNowMs();
         if (!g_objectsScanRunning.load() &&
-            now - g_objectsScanLastMs.load() >= 10000)
+            now - g_objectsScanLastMs.load() >= 4000)
         {
             StartObjectsScan(pid, ue4);
         }

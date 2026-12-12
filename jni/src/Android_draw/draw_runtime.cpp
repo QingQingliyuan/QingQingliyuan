@@ -531,6 +531,18 @@ void Layout_tick_UI()
             ImGui::Checkbox("隐藏已开容器", &config.hide_opened_container);
             ImGui::SameLine();
             ImGui::Checkbox("隐藏已开盒子", &config.hide_opened_box);
+            ImGui::Separator();
+            ImGui::Checkbox("类名过滤", &config.class_filter_enable);
+            ImGui::SameLine();
+            ImGui::Checkbox("类名日志", &config.class_log_dump);
+            char classFilterBuf[96]{};
+            std::snprintf(classFilterBuf, sizeof(classFilterBuf), "%s",
+                          config.class_filter.c_str());
+            if (ImGui::InputText("类名(逗号分隔)", classFilterBuf,
+                                 sizeof(classFilterBuf)))
+            {
+                config.class_filter = classFilterBuf;
+            }
             ImGui::EndTabItem();
         }
 

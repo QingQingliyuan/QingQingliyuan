@@ -115,6 +115,102 @@ bool LooksHeapPointer(const std::vector<Region> &regions, uint64_t value)
 	return Readable(regions, static_cast<uintptr_t>(value));
 }
 
+constexpr int32_t kMaxLevelActors = 10000;
+
+bool LooksObjectPointerValue(uint64_t value, uintptr_t libUE4, uintptr_t moduleEnd)
+{
+	if (value < kHeapLow || value >= kHeapHigh || (value & 7) != 0)
+		return false;
+	if (libUE4 != 0 && moduleEnd > libUE4 &&
+		value >= libUE4 && value < moduleEnd)
+		return false;
+	return true;
+}
+
+struct LevelActorProbe
+{
+	int mode = -1; // 0=ActorCluster 1=Legacy 2=Internal
+	int32_t count = 0;
+	uintptr_t array = 0;
+};
+
+const char *LevelActorModeName(int mode)
+{
+	switch (mode)
+	{
+	case 0:
+		return "ActorCluster(0xC8)";
+	case 1:
+		return "Legacy(0x98)";
+	case 2:
+		return "Internal(0x1F0)";
+	default:
+		return "none";
+	}
+}
+
+// A ULevel is only "live" when at least one of its actor arrays has a sane
+// count and a first element that looks like a real UObject. This is what
+// rejects the fake/empty UWorld that broke the v11 build (actors=0).
+bool ProbeLevelActors(pid_t pid,
+					  uintptr_t level,
+					  uintptr_t libUE4,
+					  uintptr_t moduleEnd,
+					  LevelActorProbe &probe)
+{
+	probe = LevelActorProbe{};
+	if (level < kHeapLow || level >= kHeapHigh || (level & 7) != 0)
+		return false;
+
+	for (int mode = 0; mode < 3; ++mode)
+	{
+		uint64_t data = 0;
+		uint32_t rawCount = 0;
+		if (mode == 0)
+		{
+			uint64_t cluster = 0;
+			if (!ReadU64(pid, level + 0xC8, cluster))
+				continue;
+			if (cluster < kHeapLow || cluster >= kHeapHigh ||
+				(cluster & 7) != 0 || cluster == level)
+				continue;
+			if (!ReadU64(pid, static_cast<uintptr_t>(cluster) + 0x28, data) ||
+				!ReadMem(pid, static_cast<uintptr_t>(cluster) + 0x30,
+						 &rawCount, sizeof(rawCount)))
+				continue;
+		}
+		else if (mode == 1)
+		{
+			if (!ReadU64(pid, level + 0x98, data) ||
+				!ReadMem(pid, level + 0xA0, &rawCount, sizeof(rawCount)))
+				continue;
+		}
+		else
+		{
+			if (!ReadU64(pid, level + 0x1F0, data) ||
+				!ReadMem(pid, level + 0x1F8, &rawCount, sizeof(rawCount)))
+				continue;
+		}
+
+		const int32_t count = static_cast<int32_t>(rawCount);
+		if (count <= 0 || count > kMaxLevelActors)
+			continue;
+		if (data < kHeapLow || data >= kHeapHigh || (data & 7) != 0)
+			continue;
+		uint64_t first = 0;
+		if (!ReadU64(pid, static_cast<uintptr_t>(data), first))
+			continue;
+		if (!LooksObjectPointerValue(first, libUE4, moduleEnd))
+			continue;
+
+		probe.mode = mode;
+		probe.count = count;
+		probe.array = static_cast<uintptr_t>(data);
+		return true;
+	}
+	return false;
+}
+
 struct Candidate
 {
 	uintptr_t slot = 0;
@@ -475,11 +571,26 @@ bool ValidateWorld(pid_t pid,
 		return false;
 	}
 
+	LevelActorProbe probe{};
+	if (!ProbeLevelActors(pid, static_cast<uintptr_t>(levelRaw), libUE4,
+						  moduleEnd, probe))
+	{
+		std::snprintf(detail, detailSize,
+					  "world=0x%llX level=0x%llX Actor chain empty/unreadable "
+					  "(map not ready or fake world)",
+					  static_cast<unsigned long long>(world),
+					  static_cast<unsigned long long>(levelRaw));
+		return false;
+	}
+
 	std::snprintf(detail, detailSize,
-				  "world=0x%llX vtable=0x%llX level=0x%llX 校验通过",
+				  "world=0x%llX vtable=0x%llX level=0x%llX actors=%d "
+				  "chain=%s 校验通过",
 				  static_cast<unsigned long long>(world),
 				  static_cast<unsigned long long>(vtable),
-				  static_cast<unsigned long long>(levelRaw));
+				  static_cast<unsigned long long>(levelRaw),
+				  probe.count,
+				  LevelActorModeName(probe.mode));
 	return true;
 }
 
@@ -634,9 +745,14 @@ uintptr_t FindWorldViaObjects(pid_t pid,
 	uint64_t levelHits = 0;
 	uintptr_t found = 0;
 	uintptr_t foundLevel = 0;
+	uint64_t structuralHits = 0;
+	uint64_t deadHits = 0;
+	int bestScore = -1;
+	int foundMode = -1;
+	int32_t foundActors = 0;
 	const time_t started = ::time(nullptr);
 
-	for (int32_t chunk = 0; chunk < numChunks && found == 0; ++chunk)
+	for (int32_t chunk = 0; chunk < numChunks; ++chunk)
 	{
 		const uintptr_t chunkBase =
 			static_cast<uintptr_t>(chunkPointers[chunk]);
@@ -644,7 +760,7 @@ uintptr_t FindWorldViaObjects(pid_t pid,
 			continue;
 		const int32_t remaining = numElements - chunk * 0x10000;
 		const int32_t items = remaining > 0x10000 ? 0x10000 : remaining;
-		for (int32_t offset = 0; offset < items && found == 0; offset += 256)
+		for (int32_t offset = 0; offset < items; offset += 256)
 		{
 			if (::time(nullptr) - started > 600)
 			{
@@ -688,14 +804,48 @@ uintptr_t FindWorldViaObjects(pid_t pid,
 					continue;
 				uint64_t owner = 0;
 				if (!ReadU64(pid, static_cast<uintptr_t>(levelRaw) + 0xA8,
-							 owner))
+						 owner))
 					continue;
 				++levelHits;
-				if (owner == object)
+				if (owner != object)
+					continue;
+				++structuralHits;
+
+				LevelActorProbe probe{};
+				if (!ProbeLevelActors(pid, static_cast<uintptr_t>(levelRaw),
+									  libUE4, moduleEnd, probe))
 				{
+					++deadHits;
+					if (deadHits <= 3)
+					{
+						EMU_LOGW("objects-scan reject: world=0x%llX "
+								 "level=0x%llX owner ok but actors empty "
+								 "(map still loading?)",
+								 static_cast<unsigned long long>(object),
+								 static_cast<unsigned long long>(levelRaw));
+					}
+					continue;
+				}
+
+				int score = 100 + probe.count;
+				if (score > 2000)
+					score = 2000;
+				uint64_t gameStateProbe = 0;
+				if (ReadU64(pid, object + 0x140, gameStateProbe) &&
+					LooksObjectPointerValue(gameStateProbe, libUE4, moduleEnd))
+					score += 50;
+				if (score > bestScore)
+				{
+					bestScore = score;
 					found = object;
 					foundLevel = static_cast<uintptr_t>(levelRaw);
-					break;
+					foundMode = probe.mode;
+					foundActors = probe.count;
+					EMU_LOGI("objects-scan candidate: world=0x%llX "
+							 "level=0x%llX actors=%d chain=%s score=%d",
+							 static_cast<unsigned long long>(found),
+							 static_cast<unsigned long long>(foundLevel),
+							 foundActors, LevelActorModeName(foundMode), score);
 				}
 			}
 			if ((scanned % 65536) < 256)
@@ -712,7 +862,10 @@ uintptr_t FindWorldViaObjects(pid_t pid,
 	if (found == 0)
 	{
 		std::snprintf(detail, detailSize,
-					  "objects-scan 未命中 scanned=%llu heap=%llu level=%llu total=%d",
+					  "objects-scan MISS: no live world (structural=%llu "
+					  "dead=%llu) scanned=%llu heap=%llu level=%llu total=%d",
+					  static_cast<unsigned long long>(structuralHits),
+					  static_cast<unsigned long long>(deadHits),
 					  static_cast<unsigned long long>(scanned),
 					  static_cast<unsigned long long>(heapObjects),
 					  static_cast<unsigned long long>(levelHits),
@@ -726,12 +879,17 @@ uintptr_t FindWorldViaObjects(pid_t pid,
 		ReadU64(pid, found + 0x140, gameState) &&
 		LooksHeapPointer(regions, gameState);
 	std::snprintf(detail, detailSize,
-				  "HIT world=0x%llX level=0x%llX gameState=0x%llX(%d) scanned=%llu "
-				  "heap=%llu level=%llu total=%d",
+				  "HIT(live) world=0x%llX level=0x%llX actors=%d "
+				  "chain=%s gameState=0x%llX(%d) structural=%llu dead=%llu "
+				  "scanned=%llu heap=%llu level=%llu total=%d",
 				  static_cast<unsigned long long>(found),
 				  static_cast<unsigned long long>(foundLevel),
+				  foundActors,
+				  LevelActorModeName(foundMode),
 				  static_cast<unsigned long long>(gameState),
 				  hasGameState ? 1 : 0,
+				  static_cast<unsigned long long>(structuralHits),
+				  static_cast<unsigned long long>(deadHits),
 				  static_cast<unsigned long long>(scanned),
 				  static_cast<unsigned long long>(heapObjects),
 				  static_cast<unsigned long long>(levelHits),

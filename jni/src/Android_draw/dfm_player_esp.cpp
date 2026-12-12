@@ -1292,6 +1292,40 @@ namespace
             return false;
         }
 
+        // v11：自定义类名过滤（逗号分隔，子串匹配）；默认关闭 = 全画。
+        if (config.class_filter_enable && !config.class_filter.empty())
+        {
+            bool matched = false;
+            const std::string &filter = config.class_filter;
+            size_t begin = 0;
+            while (begin <= filter.size())
+            {
+                const size_t comma = filter.find(',', begin);
+                std::string token = filter.substr(
+                    begin,
+                    comma == std::string::npos
+                        ? std::string::npos
+                        : comma - begin);
+                const size_t first = token.find_first_not_of(" \t\r\n");
+                const size_t last = token.find_last_not_of(" \t\r\n");
+                if (first != std::string::npos)
+                    token = token.substr(first, last - first + 1);
+                else
+                    token.clear();
+                if (!token.empty() &&
+                    actorRecord.className.find(token) != std::string::npos)
+                {
+                    matched = true;
+                    break;
+                }
+                if (comma == std::string::npos)
+                    break;
+                begin = comma + 1;
+            }
+            if (!matched)
+                return false;
+        }
+
         player.actor = actor;
         player.mesh =
             driver->read<uintptr_t>(
@@ -2270,17 +2304,29 @@ namespace DFMPlayerEsp
         if (drawBigMap)
             DrawBigMapLocal(draw, frame, bigMapInfo);
 
-        std::vector<PlayerData> players;
-        players.reserve(actors.size());
-        for (const ActorRecord &record : actors)
+        // v11：PreparePlayer 内部有多次驱动读，全量 Actor 下每帧重跑会拖死帧率。
+        // 静态属性列表缓存 1 秒，位置/骨骼仍每帧刷新。
+        static std::vector<PlayerData> s_preparedPlayers;
+        static long long s_preparedStamp = -1;
+        static uintptr_t s_preparedWorld = 0;
+        const long long prepareNow =
+            static_cast<long long>(std::time(nullptr));
+        if (prepareNow != s_preparedStamp || frame.world != s_preparedWorld)
         {
-            PlayerData player{};
-            if (PreparePlayer(record, frame, player))
+            s_preparedStamp = prepareNow;
+            s_preparedWorld = frame.world;
+            s_preparedPlayers.clear();
+            s_preparedPlayers.reserve(actors.size());
+            for (const ActorRecord &record : actors)
             {
-                ++g_espStats.preparedPlayers;
-                players.push_back(std::move(player));
+                PlayerData player{};
+                if (PreparePlayer(record, frame, player))
+                    s_preparedPlayers.push_back(std::move(player));
             }
         }
+        g_espStats.preparedPlayers =
+            static_cast<int>(s_preparedPlayers.size());
+        std::vector<PlayerData> &players = s_preparedPlayers;
 
         for (PlayerData &player : players)
         {

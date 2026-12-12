@@ -141,6 +141,11 @@ struct Config {
     bool emu_decrypt = false;        // 总开关：开启后自动扫描桥对象并仿真
     bool emu_dump_shellcode = true;  // 首次定位成功后 dump 16MiB 窗口
     int config_revision = 0;         // 配置布局版本：<1 的旧 ini 首次加载强制解密关
+
+    // ---- v11 类名过滤 / 类名日志（追加在末尾，保证旧 ini 偏移不变）----
+    bool class_filter_enable = false;   // 自定义类名过滤开关（默认关 = 全画）
+    std::string class_filter;           // 类名关键字，逗号分隔（子串匹配）
+    bool class_log_dump = true;         // 每 5 秒把 Actor 类名清单输出到日志
 };
 
 extern struct Config config;
@@ -150,6 +155,7 @@ private:
     std::unordered_map<std::string, bool*> bools;
     std::unordered_map<std::string, int*> ints;
     std::unordered_map<std::string, float*> floats;
+    std::unordered_map<std::string, std::string*> strings;
     std::string baseDir;
     std::string configPath;
     mutable std::mutex configMutex;
@@ -157,6 +163,7 @@ private:
     #define BIND_BOOL(v) bools[#v] = &config.v
     #define BIND_INT(v) ints[#v] = &config.v
     #define BIND_FLOAT(v) floats[#v] = &config.v
+    #define BIND_STRING(v) strings[#v] = &config.v
 
     void BindAll() {
         BIND_INT(renderTargetFps);
@@ -260,6 +267,9 @@ private:
         BIND_BOOL(emu_decrypt);
         BIND_BOOL(emu_dump_shellcode);
     BIND_INT(config_revision);
+        BIND_BOOL(class_filter_enable);
+        BIND_STRING(class_filter);
+        BIND_BOOL(class_log_dump);
     }
 
     void EnsureDirectoryExists() {
@@ -308,6 +318,7 @@ public:
         for (auto& kv : bools) out << kv.first << "=" << (*kv.second ? "1" : "0") << "\n";
         for (auto& kv : ints) out << kv.first << "=" << *kv.second << "\n";
         for (auto& kv : floats) out << kv.first << "=" << *kv.second << "\n";
+        for (auto& kv : strings) out << kv.first << "=" << *kv.second << "\n";
         out.close();
 
         if (out.fail()) {
@@ -377,6 +388,11 @@ public:
             if (key == "emu_decrypt")
                 emuInFile = true;
                 }
+                continue;
+            }
+            auto sit = strings.find(key);
+            if (sit != strings.end()) {
+                *sit->second = val;
                 continue;
             }
             auto fit = floats.find(key);

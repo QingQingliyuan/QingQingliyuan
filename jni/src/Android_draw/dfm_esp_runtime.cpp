@@ -1,6 +1,7 @@
 #include "dfm_esp_runtime.h"
 
 #include "Offsets.h"
+#include "config.h"
 #include "draw.h"
 #include "emu/emu_log.h"
 #include "world_locator.h"
@@ -1065,6 +1066,60 @@ namespace
     // 本赛季 ULevel 已把 Actors 搬进 ULevelActorContainer（ActorCluster）：
     //   ULevel::ActorCluster(0xC8) -> ULevelActorContainer::Actors(0x28 Data / 0x30 Num)
     // 同时保留旧赛季两条链作为兜底，命中的模式缓存下来。
+    struct ClassStats
+    {
+        int count = 0;
+        int mesh = 0;
+        int state = 0;
+        int health = 0;
+    };
+
+    std::unordered_map<std::string, ClassStats> g_classStats;
+
+    // v11：每 5 秒把 Actor 类名清单输出到日志，用户据此挑可用类名。
+    void DumpActorClasses()
+    {
+        static long long lastDump = -100;
+        const long long now = static_cast<long long>(std::time(nullptr));
+        if (now - lastDump < 5)
+            return;
+        lastDump = now;
+        if (!config.class_log_dump || g_classStats.empty())
+            return;
+        std::vector<std::pair<std::string, ClassStats>> sorted(
+            g_classStats.begin(), g_classStats.end());
+        std::sort(sorted.begin(), sorted.end(),
+                  [](const std::pair<std::string, ClassStats> &a,
+                     const std::pair<std::string, ClassStats> &b) {
+                      return a.second.count > b.second.count;
+                  });
+        EMU_LOGI("ActorClassDump: classes=%zu", sorted.size());
+        std::size_t shown = 0;
+        for (const auto &entry : sorted)
+        {
+            if (shown >= 48)
+                break;
+            EMU_LOGI("  class=%s count=%d mesh=%d state=%d health=%d",
+                     entry.first.empty() ? "(none)" : entry.first.c_str(),
+                     entry.second.count, entry.second.mesh,
+                     entry.second.state, entry.second.health);
+            ++shown;
+        }
+        std::string candidates;
+        for (const auto &entry : sorted)
+        {
+            if (entry.second.mesh > 0 && entry.second.state > 0 &&
+                entry.second.health > 0 && !entry.first.empty())
+            {
+                if (!candidates.empty())
+                    candidates += ",";
+                candidates += entry.first;
+            }
+        }
+        if (!candidates.empty())
+            EMU_LOGI("ActorClassDump: 候选玩家类名=%s", candidates.c_str());
+    }
+
     std::atomic<int> g_levelActorMode{-1};
     const char *const kLevelActorModeNames[3] = {
         "ActorCluster(0xC8)+0x28", "Legacy(0x98)", "Internal(0x1F0)"};
@@ -1137,6 +1192,7 @@ namespace
     {
         const auto refreshStarted = std::chrono::steady_clock::now();
         g_actorCache.actors.clear();
+        g_classStats.clear();
 
         std::vector<uintptr_t> levels;
         levels.reserve(32);
@@ -1190,33 +1246,26 @@ namespace
                 loot = category == kContainerCategory ||
                        category == kComputerCategory;
             }
-            // v10：未命中人物/物资白名单时，排除明显非角色类名，
-            // 其余对象交给 PreparePlayer 用 RootComponent 位置兜底绘制。
+            // v11：不再按类名排除，全部进入绘制尝试；
+            // 类名清单由 DumpActorClasses() 输出，用户挑出可用类名后
+            // 填进 config.class_filter 做自定义过滤。
             if (!player && !loot)
-            {
-                static const char *const kNonActorHints[] = {
-                    "Controller", "Volume", "Trigger", "Projectile", "Weapon",
-                    "Pickup", "Interactor", "GameState", "PlayerState", "HUD",
-                    "Component", "Manager", "Settings", "World", "Level",
-                    "Camera", "Sound", "Emitter", "Light", "Sky", "Fog",
-                    "Landscape", "StaticMesh", "SkeletalMesh", "Blueprint",
-                    "Function", "Class", "Struct", "Enum", "Package",
-                    "Property", "Subsystem", "Asset", "Material", "Texture"};
-                bool excluded = false;
-                for (const char *hint : kNonActorHints)
-                {
-                    if (className.find(hint) != std::string::npos)
-                    {
-                        excluded = true;
-                        break;
-                    }
-                }
-                player = !excluded;
-            }
+                player = true;
             if (IsObject(actor)) {
-                if (driver->read<uintptr_t>(actor + Offset::Actor::Mesh)) ++meshActors;
-                if (driver->read<uintptr_t>(actor + Offset::Actor::PlayerState)) ++stateActors;
-                if (driver->read<uintptr_t>(actor + Offset::Actor::HealthMgrComponent)) ++healthActors;
+                const bool hasMesh =
+                    driver->read<uintptr_t>(actor + Offset::Actor::Mesh) != 0;
+                const bool hasState =
+                    driver->read<uintptr_t>(actor + Offset::Actor::PlayerState) != 0;
+                const bool hasHealth =
+                    driver->read<uintptr_t>(actor + Offset::Actor::HealthMgrComponent) != 0;
+                if (hasMesh) ++meshActors;
+                if (hasState) ++stateActors;
+                if (hasHealth) ++healthActors;
+                ClassStats &stat = g_classStats[className];
+                ++stat.count;
+                if (hasMesh) ++stat.mesh;
+                if (hasState) ++stat.state;
+                if (hasHealth) ++stat.health;
             }
             if (player || loot) {
                 DFMEspRuntime::ActorRecord record{};
@@ -1293,6 +1342,7 @@ namespace
             activeActorMode >= 0 ? kLevelActorModeNames[activeActorMode] : "none",
             activeActorCount);
         SetRuntimeStatus(status);
+        DumpActorClasses();
         const long long elapsedMs =
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - refreshStarted)
