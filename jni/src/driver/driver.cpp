@@ -630,33 +630,40 @@ constexpr uint32_t kDfmUdpMaxPayload = 0x800; // 2048，KO 上限
 constexpr uint32_t kDfmUdpReadMax = 0x20;     // read 命令 count 上限
 } // namespace
 
-bool paradise_driver::udp_capture_init(pid_t target_pid, uint32_t queue_bytes)
+bool paradise_driver::udp_capture_init(pid_t target_pid, uint32_t queue_bytes,
+                                       int backend)
 {
     (void)queue_bytes; // 环形 buffer 尺寸由驱动侧决定，用户态只给项数/单包上限
     if (target_pid <= 0)
         return false;
 
-    // ---- 1) TwT 优先 ----
-    if (twt_udp_enabled_ && twt_udp_pid_ == target_pid &&
-        twt_udp_.GetStats().running)
-        return true;
-
-    if (twt_udp_enabled_ && twt_udp_pid_ != target_pid)
+    // ---- 1) TwT ----
+    if (backend == 1 || backend == 0)
     {
-        twt_udp_.Stop();
-        twt_udp_enabled_ = false;
+        if (twt_udp_enabled_ && twt_udp_pid_ == target_pid &&
+            twt_udp_.GetStats().running)
+            return true;
+
+        if (twt_udp_enabled_ && twt_udp_pid_ != target_pid)
+        {
+            twt_udp_.Stop();
+            twt_udp_enabled_ = false;
+        }
+
+        if (twt_udp_.Enable(target_pid))
+        {
+            twt_udp_pid_ = target_pid;
+            twt_udp_enabled_ = true;
+            DRIVER_LOGI("TwT UDP capture enabled: pid=%d", target_pid);
+            return true;
+        }
+        DRIVER_LOGE("TwT UDP capture enable failed: pid=%d backend=%d",
+                    target_pid, backend);
+        if (backend == 1)
+            return false;
     }
 
-    if (twt_udp_.Enable(target_pid))
-    {
-        twt_udp_pid_ = target_pid;
-        twt_udp_enabled_ = true;
-        DRIVER_LOGI("TwT UDP capture enabled: pid=%d", target_pid);
-        return true;
-    }
-    DRIVER_LOGE("TwT UDP capture enable failed: pid=%d, trying DFM", target_pid);
-
-    // ---- 2) DFM 主 fd 兜底 ----
+    // ---- 2) DFM 主 fd ----
     if (fd < 0)
     {
         DRIVER_LOGE("DFM UDP capture unavailable: no driver fd");

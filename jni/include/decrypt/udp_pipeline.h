@@ -74,6 +74,8 @@ struct PipelineStats
     bool capture_twt = false;           // 抓包后端：true=TwT，false=DFM 主 fd
     bool capture_bound = false;         // 是否 bind 到具体 socket
     std::int32_t capture_fd = -1;       // 绑定的游戏 UDP socket fd（-1=没找到）
+    // v14：初始化失败原因（UI 直接显示；不再每帧重试驱动 ioctl）
+    char last_error[96] = {};
 };
 
 // 一条已解出的消息（保留完整明文，坐标解析要用记录体，不能只留头部）
@@ -92,7 +94,8 @@ class Pipeline
 {
 public:
     // 每帧调一次；开启时返回 true。thread-safe。
-    bool Tick(std::int32_t game_pid);
+    // backend: 0=自动(TwT→DFM), 1=仅 TwT, 2=仅 DFM
+    bool Tick(std::int32_t game_pid, int backend = 0);
 
     void Stop();
     bool Running() const;
@@ -128,6 +131,12 @@ private:
     std::uint64_t last_harvest_tick_ = 0;
     std::uint64_t last_bind_tick_ = 0;
     bool bind_ok_ = false;
+    // v14：驱动初始化退避。失败后不再每帧重试（旧逻辑 60 次/秒调
+    // TwT reboot syscall + DFM 0x4010441A，正是「点 UDP 直接闪退」的来源）。
+    int backend_mode_ = 0;
+    int init_failures_ = 0;
+    std::uint64_t next_init_tick_ = 0;
+    bool init_disabled_ = false;
     std::vector<jojo::twt::UdpCapPacket> read_buffer_;
 };
 

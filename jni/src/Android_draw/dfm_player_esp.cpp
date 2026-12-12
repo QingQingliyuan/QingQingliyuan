@@ -974,8 +974,14 @@ namespace
         }
         if (!meshBasisOk)
             meshTransformOk = false;
-        const bool meshPositionOk = meshTransformOk && IsWorldVector(component.Translation);
+        // v14：世界坐标只看平移是否合理。四元数/缩放被改写时 basis 会失败，
+        // 但 Translation 仍然是引擎算好的世界坐标，不该跟着一起丢。
+        const bool meshTranslationOk =
+            meshReadOk && IsWorldVector(component.Translation);
+        const bool meshPositionOk = meshTransformOk && meshTranslationOk;
         g_coordinateDiagnostics.mesh.valid += meshPositionOk;
+        if (meshTranslationOk)
+            ++g_espStats.coordMeshValid;
 
         if (!meshTransformOk)
         {
@@ -998,10 +1004,14 @@ namespace
             rootReadOk &&
             IsFiniteTransformBasis(rootTransform);
 
+        const bool rootTranslationOk =
+            rootReadOk && IsWorldVector(rootTransform.Translation);
         const bool rootTransformPositionOk =
             rootTransformBasisOk &&
-            IsWorldVector(rootTransform.Translation);
+            rootTranslationOk;
         g_coordinateDiagnostics.root.valid += rootTransformPositionOk;
+        if (rootTranslationOk)
+            ++g_espStats.coordRootValid;
 
         const auto mode = static_cast<JoJoCoordinates::Mode>(
             std::clamp(config.coordinate_mode, 0, 4));
@@ -1022,8 +1032,9 @@ namespace
             jojo::babao::IsValidCoordinate(
                 {snapshot.candidateA.x, snapshot.candidateA.y, snapshot.candidateA.z});
         g_coordinateDiagnostics.candidateA.valid += candidateAValid;
-        if (rootPointerValid && readB &&
-            (mode == JoJoCoordinates::Mode::CandidateB || !candidateAValid))
+        // v14：Automatic 也总是读 B。B 是世界坐标，A 只是相对坐标；
+        // 只读 A 会拿到「合法但偏移」的值，方框就会整体偏。
+        if (rootPointerValid && readB)
         {
             ++g_coordinateDiagnostics.candidateB.attempted;
             snapshot.candidateBRead = driver->read(
@@ -1031,16 +1042,31 @@ namespace
                 &snapshot.candidateB, sizeof(snapshot.candidateB));
             g_coordinateDiagnostics.candidateB.readOk += snapshot.candidateBRead;
         }
-        g_coordinateDiagnostics.candidateB.valid += snapshot.candidateBRead &&
+        const bool candidateBValid = snapshot.candidateBRead &&
             jojo::babao::IsValidCoordinate(snapshot.candidateB);
+        g_coordinateDiagnostics.candidateB.valid += candidateBValid;
+        // A/B 都读到且差值 >1m：说明 A 确实被改写/加密。只统计，不参与选择。
+        if (candidateAValid && candidateBValid)
+        {
+            const float dx = snapshot.candidateA.x - snapshot.candidateB.x;
+            const float dy = snapshot.candidateA.y - snapshot.candidateB.y;
+            const float dz = snapshot.candidateA.z - snapshot.candidateB.z;
+            const float deltaCm = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (deltaCm > 100.0f)
+            {
+                ++g_espStats.coordAbMismatch;
+                if (deltaCm > g_espStats.coordAbMaxCm)
+                    g_espStats.coordAbMaxCm = deltaCm;
+            }
+        }
 
         JoJoCoordinates::SelectionInput input{};
         input.snapshot = snapshot;
         input.observer = {observer.x, observer.y, observer.z};
         input.meshPosition = {component.Translation.x, component.Translation.y, component.Translation.z};
         input.rootPosition = {rootTransform.Translation.x, rootTransform.Translation.y, rootTransform.Translation.z};
-        input.meshValid = meshPositionOk;
-        input.rootValid = rootTransformPositionOk;
+        input.meshValid = meshTranslationOk;
+        input.rootValid = rootTranslationOk;
         // Original mode preserves the legacy relative-location fallback.
         if (mode == JoJoCoordinates::Mode::Original && !input.rootValid && rootPointerValid)
         {

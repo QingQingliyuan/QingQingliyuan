@@ -57,7 +57,7 @@ const char *StateName(PipelineState state) noexcept
     return "未知";
 }
 
-bool Pipeline::Tick(std::int32_t game_pid)
+bool Pipeline::Tick(std::int32_t game_pid, int backend)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     ++stats_.ticks;
@@ -79,22 +79,72 @@ bool Pipeline::Tick(std::int32_t game_pid)
         return false;
     }
 
+    // 切换后端：释放旧后端，清掉退避状态，下一帧重新初始化。
+    if (backend_mode_ != backend)
+    {
+        if (running_)
+        {
+            driver->udp_capture_release();
+            running_ = false;
+            active_pid_ = 0;
+        }
+        backend_mode_ = backend;
+        init_failures_ = 0;
+        init_disabled_ = false;
+        next_init_tick_ = 0;
+        bind_ok_ = false;
+        samples_.clear();
+        harvest_tried_ = false;
+    }
+
     // 首次 / 换进程：开抓包
     if (!running_ || active_pid_ != game_pid)
     {
         if (running_)
             driver->udp_capture_release();
+        if (init_disabled_)
+        {
+            stats_.state = PipelineState::NoDriver;
+            return false;
+        }
+        if (stats_.ticks < next_init_tick_)
+        {
+            // 退避窗口内：不再碰驱动 ioctl，等下一轮。
+            stats_.state = PipelineState::NoDriver;
+            return false;
+        }
         samples_.clear();
         harvest_tried_ = false;
         key_ready_ = keys_.HasKey();
-        if (!driver->udp_capture_init(game_pid))
+        if (!driver->udp_capture_init(game_pid, 0x08000010u, backend_mode_))
         {
+            ++init_failures_;
             stats_.state = PipelineState::NoDriver;
             stats_.capture = driver->udp_capture_stats();
-            UDP_LOGW("UDP capture init failed for pid=%d (TwT + DFM both rejected)",
-                     game_pid);
+            const char *backendName = backend_mode_ == 1
+                                          ? "仅TwT"
+                                          : backend_mode_ == 2 ? "仅DFM" : "自动";
+            if (init_failures_ >= 3)
+            {
+                init_disabled_ = true;
+                std::snprintf(stats_.last_error, sizeof(stats_.last_error),
+                              "抓包初始化连续失败 %d 次（%s），已停用；切一次解密方式可重试",
+                              init_failures_, backendName);
+            }
+            else
+            {
+                next_init_tick_ = stats_.ticks + 300; // ~5 s @60fps
+                std::snprintf(stats_.last_error, sizeof(stats_.last_error),
+                              "抓包初始化失败（%s，第 %d 次，5 秒后重试）",
+                              backendName, init_failures_);
+            }
+            UDP_LOGW("UDP capture init failed for pid=%d backend=%s failures=%d",
+                     game_pid, backendName, init_failures_);
             return false;
         }
+        init_failures_ = 0;
+        next_init_tick_ = 0;
+        stats_.last_error[0] = '\0';
         running_ = true;
         active_pid_ = game_pid;
         bind_ok_ = false;
@@ -136,7 +186,8 @@ bool Pipeline::Tick(std::int32_t game_pid)
     stats_.capture_bound = stats_.capture.exact_bound;
 
     // 读一批
-    read_buffer_.resize(kReadBatch);
+    if (read_buffer_.size() != kReadBatch)
+        read_buffer_.resize(kReadBatch);
     std::uint32_t got = 0;
     if (!driver->udp_capture_read(read_buffer_.data(), kReadBatch, &got))
     {
@@ -298,6 +349,10 @@ void Pipeline::Stop()
         driver->udp_capture_release();
     running_ = false;
     active_pid_ = 0;
+    init_failures_ = 0;
+    init_disabled_ = false;
+    next_init_tick_ = 0;
+    stats_.last_error[0] = '\0';
     stats_.state = PipelineState::Idle;
 }
 
@@ -357,6 +412,9 @@ void Pipeline::ResetCounters()
     messages_.clear();
     samples_.clear();
     last_harvest_tick_ = 0;
+    init_failures_ = 0;
+    init_disabled_ = false;
+    next_init_tick_ = 0;
     Shared().ResetStats();
 }
 

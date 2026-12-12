@@ -62,7 +62,18 @@ Result Decode(const EntitySnapshot &snapshot, const Vector3 &observer) noexcept
 
     Vector3 selected{};
     SourceType selectedSource = SourceType::Invalid;
-    if (snapshot.candidateARead &&
+    // v14：B 是 USceneComponent::ComponentToWorld.Translation（引擎算好的
+    // 世界坐标），A 是 RelativeLocation（本作里会被写坏/加密，直读值看着
+    // 合法但整体偏移）。默认先 B，B 不可用才退回 A。
+    if (snapshot.candidateBRead &&
+        IsValidCoordinate(snapshot.candidateB))
+    {
+        selected = snapshot.candidateB;
+        selectedSource = SourceType::CandidateB;
+    }
+
+    if (selectedSource == SourceType::Invalid &&
+        snapshot.candidateARead &&
         IsCandidateAStatusValid(snapshot.candidateA))
     {
         const Vector3 candidate{
@@ -74,14 +85,6 @@ Result Decode(const EntitySnapshot &snapshot, const Vector3 &observer) noexcept
             selected = candidate;
             selectedSource = SourceType::CandidateA;
         }
-    }
-
-    if (selectedSource == SourceType::Invalid &&
-        snapshot.candidateBRead &&
-        IsValidCoordinate(snapshot.candidateB))
-    {
-        selected = snapshot.candidateB;
-        selectedSource = SourceType::CandidateB;
     }
 
     if (selectedSource == SourceType::Invalid)

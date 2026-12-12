@@ -146,6 +146,13 @@ struct Config {
     bool class_filter_enable = false;   // 自定义类名过滤开关（默认关 = 全画）
     std::string class_filter;           // 类名关键字，逗号分隔（子串匹配）
     bool class_log_dump = true;         // 每 5 秒把 Actor 类名清单输出到日志
+
+    // ---- v14：内置类名过滤兜底 / UDP 抓包后端 ----
+    // 内置过滤默认只画 Character / Pawn / PlayerController；
+    // 打开这个开关后，未识别的类名也照旧全部进入绘制（v11 行为）。
+    bool class_filter_unknown = false;
+    // 0 = 自动（TwT 优先，失败后 DFM）, 1 = 仅 TwT, 2 = 仅 DFM
+    int udp_backend = 0;
 };
 
 extern struct Config config;
@@ -270,6 +277,8 @@ private:
         BIND_BOOL(class_filter_enable);
         BIND_STRING(class_filter);
         BIND_BOOL(class_log_dump);
+        BIND_BOOL(class_filter_unknown);
+        BIND_INT(udp_backend);
     }
 
     void EnsureDirectoryExists() {

@@ -40,6 +40,11 @@ constexpr uint64_t kPoolHeadSkip = 16;
 constexpr uint64_t kRefreshFrames = 60;
 constexpr uint64_t kMaxShellcodeLoadSize = 128ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kMaxShellcodeDumpSize = 128ULL * 1024ULL * 1024ULL;
+// v14: capstone 的 cs_disasm(count=0) 会把整段都反汇编成 cs_insn（每条
+// ~240B + detail），119MB 的 .text 会直接 OOM。find_dec 只需要入口函数
+// 前后的一小段（create_method 上限 20000 条 ≈ 80KB），所以固定取窗口。
+constexpr uint64_t kAnalysisWindowBack = 256ULL * 1024ULL;
+constexpr uint64_t kAnalysisWindowForward = 1280ULL * 1024ULL;
 constexpr size_t kDumpPageSize = 4096;
 
 using CoordDecrypt::Coordinate;
@@ -173,40 +178,28 @@ bool LoadShellcode(uint64_t entry, uint64_t &base, std::vector<uint8_t> &data)
 			if (regionSize == 0)
 				return false;
 
-			// New build: the entry may live in libUE4's 300MB+ .text.
-			// Load a window around the entry instead of the whole segment.
-			constexpr uint64_t kWindowBack = 8ULL * 1024 * 1024;
-			constexpr uint64_t kWindowForward = 24ULL * 1024 * 1024;
-			if (regionSize > kMaxShellcodeLoadSize)
+			// v14: 无论段多大都只取入口附近的窗口。旧逻辑只对 >128MB 的段
+			// 截窗口，876KB/4.8MB/119MB 这几个候选仍然整段反汇编，119MB
+			// 那条会 OOM（也解释了为什么修好 capstone 后必须同时改这里）。
+			uint64_t windowStart = entry > kAnalysisWindowBack
+									   ? entry - kAnalysisWindowBack
+									   : region.first;
+			windowStart &= ~0xFFFULL;
+			if (windowStart < region.first)
+				windowStart = region.first;
+			uint64_t windowEnd = entry + kAnalysisWindowForward;
+			windowEnd = (windowEnd + 0xFFF) & ~0xFFFULL;
+			if (windowEnd > region.second)
+				windowEnd = region.second;
+			base = windowStart;
+			const uint64_t windowSize = windowEnd - windowStart;
+			if (windowSize == 0 || windowSize > kMaxShellcodeLoadSize)
+				return false;
+			data.assign(static_cast<size_t>(windowSize), 0);
+			for (uint64_t offset = 0; offset < windowSize; offset += 4096)
 			{
-				uint64_t windowStart = entry > kWindowBack ? entry - kWindowBack : region.first;
-				windowStart &= ~0xFFFULL;
-				if (windowStart < region.first)
-					windowStart = region.first;
-				uint64_t windowEnd = entry + kWindowForward;
-				windowEnd = (windowEnd + 0xFFF) & ~0xFFFULL;
-				if (windowEnd > region.second)
-					windowEnd = region.second;
-				base = windowStart;
-				const uint64_t windowSize = windowEnd - windowStart;
-				if (windowSize == 0 || windowSize > kMaxShellcodeLoadSize)
-					return false;
-				data.assign(static_cast<size_t>(windowSize), 0);
-				for (uint64_t offset = 0; offset < windowSize; offset += 4096)
-				{
-					const size_t chunk = static_cast<size_t>(std::min<uint64_t>(4096, windowSize - offset));
-					if (!ReadMemory(base + offset, data.data() + offset, chunk))
-						return false;
-				}
-				return true;
-			}
-
-			base = region.first;
-			const uint64_t size = regionSize;
-			data.assign(static_cast<size_t>(size), 0);
-			for (uint64_t offset = 0; offset < size; offset += 4096)
-			{
-				const size_t chunk = static_cast<size_t>(std::min<uint64_t>(4096, size - offset));
+				const size_t chunk = static_cast<size_t>(
+					std::min<uint64_t>(4096, windowSize - offset));
 				if (!ReadMemory(base + offset, data.data() + offset, chunk))
 					return false;
 			}

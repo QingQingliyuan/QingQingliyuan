@@ -466,7 +466,10 @@ public:
     //   read   → 读一批 twt_udp_cap_packet（2088 B/条），buffer 必须是
     //            至少 max_records*2088 字节的可写区；返回条数
     //   release→ UDP_CAP_STOP
-    bool udp_capture_init(pid_t target_pid, uint32_t queue_bytes = 0x08000010u);
+    // backend: 0=自动（TwT→DFM）, 1=仅 TwT, 2=仅 DFM
+    bool udp_capture_init(pid_t target_pid,
+                          uint32_t queue_bytes = 0x08000010u,
+                          int backend = 0);
     bool udp_capture_read(void *buffer, uint32_t max_records, uint32_t *records_read);
     bool udp_capture_release();
     long udp_capture_syscall_number() const;

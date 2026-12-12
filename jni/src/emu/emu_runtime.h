@@ -33,6 +33,8 @@ struct Status
 // Called every frame from main(); throttles internally.
 void Tick(pid_t pid, uintptr_t libUE4);
 void Reset();
+// 手动重试：清掉扫描退避与缓存，下一次 Tick 立即重新 BridgeLocator + Probe。
+void RetryNow();
 Status GetStatus();
 void SetLastError(const char *format, ...);
 // 玩家 Actor 的 RootComponent：第一次拿到有效指针时自动作为解密入口，

@@ -64,6 +64,66 @@ namespace
     };
     constexpr float kContainerCategory = 10.0f;
     constexpr float kComputerCategory = 30.0f;
+
+    // v14：人物路径的默认类名过滤。日志里 1114 个类绝大多数是场景/系统
+    // Actor（PlayerStart / DFMWorldSettings / LevelBounds / Volume /
+    // AcousticPortal / POIResident / BigPhysicsProxy / BigMeshGroup /
+    // Terrain / TeamStart / Collision / CutScene / WeaponModular ...）。
+    // 这些不再进人物绘制；掉落物仍走独立的 loot 判定。
+    constexpr const char *kNoiseClassKeywords[] = {
+        "PlayerStart",
+        "WorldSettings",
+        "LevelBounds",
+        "Volume",
+        "AcousticPortal",
+        "SpatialAudio",
+        "OpenWorldBuiltActor",
+        "POIResident",
+        "BigPhysicsProxy",
+        "BigMeshGroup",
+        "Terrain",
+        "TeamStart",
+        "Collision",
+        "CutScene",
+        "WeaponModular",
+        "PhysicsBullet",
+        "IKEndEffector",
+        "SplinePath",
+        "HelicopterMovePath",
+        "SOLTrain",
+        "DefaultCards",
+        "StaticMeshActor",
+        "NavMesh",
+        "Landscape",
+        "Fog",
+        "PostProcess",
+        "Decal",
+        "Sky",
+        "Light",
+        "Camera",
+        "Trigger",
+        "BlockingVolume",
+        "ContainerVolume",
+        "DesReplicationActor",
+        "EmptyHand",
+    };
+
+    bool IsCharacterClassName(const std::string &name)
+    {
+        return name.find("Character") != std::string::npos ||
+               name.find("Pawn") != std::string::npos ||
+               name.find("PlayerController") != std::string::npos;
+    }
+
+    bool IsNoiseClassName(const std::string &name)
+    {
+        for (const char *keyword : kNoiseClassKeywords)
+        {
+            if (name.find(keyword) != std::string::npos)
+                return true;
+        }
+        return false;
+    }
     constexpr std::chrono::milliseconds kActorRefreshInterval(900);
     constexpr std::size_t kMaxScannedActorPointers = 200000;
     constexpr std::size_t kMaxCachedActorRecords = 65536;
@@ -1095,12 +1155,13 @@ namespace
 
     std::unordered_map<std::string, ClassStats> g_classStats;
 
-    // v11：每 5 秒把 Actor 类名清单输出到日志，用户据此挑可用类名。
+    // v11：把 Actor 类名清单输出到日志，用户据此挑可用类名。
+    // v14：30 秒一次、只列前 20，避免每轮刷新都刷 1000+ 行。
     void DumpActorClasses()
     {
         static long long lastDump = -100;
         const long long now = static_cast<long long>(std::time(nullptr));
-        if (now - lastDump < 5)
+        if (now - lastDump < 30)
             return;
         lastDump = now;
         if (!config.class_log_dump || g_classStats.empty())
@@ -1116,7 +1177,7 @@ namespace
         std::size_t shown = 0;
         for (const auto &entry : sorted)
         {
-            if (shown >= 48)
+            if (shown >= 20)
                 break;
             EMU_LOGI("  class=%s count=%d mesh=%d state=%d health=%d",
                      entry.first.empty() ? "(none)" : entry.first.c_str(),
@@ -1251,8 +1312,10 @@ namespace
                 actor + Offset::Actor::ActorID);
             std::string className =
                 DFMEspRuntime::NameByIndex(nameIndex);
-            bool player =
-                className.find("Character_") != std::string::npos;
+            // v14：人物只认 Character / Pawn / PlayerController，
+            // 并排除同名的场景类；不再「未知类名一律当玩家」。
+            bool player = IsCharacterClassName(className) &&
+                !IsNoiseClassName(className);
             bool loot =
                 className.find("InventoryPickup") != std::string::npos ||
                 className.find("BP_Interactor_CodedLock") != std::string::npos ||
@@ -1265,11 +1328,6 @@ namespace
                 loot = category == kContainerCategory ||
                        category == kComputerCategory;
             }
-            // v11：不再按类名排除，全部进入绘制尝试；
-            // 类名清单由 DumpActorClasses() 输出，用户挑出可用类名后
-            // 填进 config.class_filter 做自定义过滤。
-            if (!player && !loot)
-                player = true;
             if (IsObject(actor)) {
                 const bool hasMesh =
                     driver->read<uintptr_t>(actor + Offset::Actor::Mesh) != 0;
@@ -1286,6 +1344,10 @@ namespace
                 if (hasState) ++stat.state;
                 if (hasHealth) ++stat.health;
             }
+            // 场景/系统类直接丢弃；未知类名默认也丢，想全画可在「过滤」页
+            // 打开「未知类名也画」。
+            if (!player && !loot && !config.class_filter_unknown)
+                return;
             if (player || loot) {
                 DFMEspRuntime::ActorRecord record{};
                 record.actor = actor;
@@ -1313,10 +1375,10 @@ namespace
         int activeActorMode = -1;
         int32_t activeActorCount = 0;
         int levelIndex = 0;
-        // v13: 每个 level 一行日志，5 秒一次，避免 RefreshActors(900ms) 刷屏。
+        // v13: 每个 level 一行日志；v14 改为 30 秒一次，避免刷屏。
         static long long s_lastLevelLogSec = -100;
         const long long levelLogNow = static_cast<long long>(std::time(nullptr));
-        const bool verboseLevelLog = levelLogNow - s_lastLevelLogSec >= 5;
+        const bool verboseLevelLog = levelLogNow - s_lastLevelLogSec >= 30;
         if (verboseLevelLog)
             s_lastLevelLogSec = levelLogNow;
         for (uintptr_t level : levels) {

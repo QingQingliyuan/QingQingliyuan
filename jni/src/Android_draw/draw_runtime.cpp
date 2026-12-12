@@ -201,6 +201,11 @@ void Layout_tick_UI()
                         espStats.coordRoot,
                         espStats.coordUdp,
                         espStats.coordEmu);
+            ImGui::Text("世界坐标候选: 根 %d / 网格 %d | A/B 偏差 %d 个（最大 %.0f cm）",
+                        espStats.coordRootValid,
+                        espStats.coordMeshValid,
+                        espStats.coordAbMismatch,
+                        static_cast<double>(espStats.coordAbMaxCm));
             if (espStats.coordSuspect > 0)
                 ImGui::TextColored(
                     ImVec4(1.0f, 0.45f, 0.45f, 1.0f),
@@ -239,11 +244,25 @@ void Layout_tick_UI()
             else if (config.decrypt_method == 1)
                 ImGui::TextDisabled("坐标解密：A/B 候选矩阵 + 状态位放宽 + 帧间连续");
             else if (config.decrypt_method == 2)
+            {
                 ImGui::TextDisabled("UDP解密：TwT 抓包 + RC4 + 33 进制校验");
+                static const char *const kUdpBackends[] = {
+                    "自动 (TwT→DFM)", "仅 TwT", "仅 DFM"};
+                ImGui::Combo("抓包后端##udpbackend",
+                             &config.udp_backend,
+                             kUdpBackends, 3);
+                if (ImGui::IsItemHovered())
+                    ImGui::SetTooltip("驱动不兼容时先换「仅 TwT」；\n"
+                                      "连续 3 次初始化失败会自动停用，\n"
+                                      "切一次解密方式即可重试。");
+            }
             else
             {
                 ImGui::TextDisabled("外部模拟解密：Unicorn 仿真，失败看状态行");
                 ImGui::Checkbox("首次定位后 Dump Shellcode", &config.emu_dump_shellcode);
+                ImGui::SameLine();
+                if (ImGui::Button("重新探测##emuret"))
+                    emu::RetryNow();
 
                 const emu::Status es = emu::GetStatus();
                 ImGui::Text("外部模拟：%s | 桥 %s | 候选 %d | Probe %s",
@@ -302,6 +321,9 @@ void Layout_tick_UI()
                             jojo::udp::StateName(udp.state),
                             udp.capture_twt ? "TwT" : "DFM",
                             udp.capture_bound ? "已绑定 socket" : "未绑定 socket");
+                if (udp.last_error[0] != '\0')
+                    ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.35f, 1.0f),
+                                       "抓包：%s", udp.last_error);
                 ImGui::Text(
                     "抓包 %llu | 魔数 %llu | 解出 %llu (A %llu / B %llu)",
                     static_cast<unsigned long long>(udp.packets_seen),
@@ -535,6 +557,10 @@ void Layout_tick_UI()
             ImGui::Checkbox("类名过滤", &config.class_filter_enable);
             ImGui::SameLine();
             ImGui::Checkbox("类名日志", &config.class_log_dump);
+            ImGui::Checkbox("未知类名也画", &config.class_filter_unknown);
+            if (ImGui::IsItemHovered())
+                ImGui::SetTooltip("默认只画 Character / Pawn / PlayerController；\n"
+                                  "打开后未识别类名也进入绘制（v11 全画行为）。");
             char classFilterBuf[96]{};
             std::snprintf(classFilterBuf, sizeof(classFilterBuf), "%s",
                           config.class_filter.c_str());

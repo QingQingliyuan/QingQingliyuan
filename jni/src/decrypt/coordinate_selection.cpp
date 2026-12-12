@@ -13,6 +13,18 @@ SelectionResult Select(const SelectionInput &input, Mode mode) noexcept
         return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) &&
             !(v.x == 0 && v.y == 0 && v.z == 0);
     };
+
+    // v14：自动模式先吃「世界坐标」——RootComponent / Mesh 的
+    // ComponentToWorld.Translation 是引擎自己算出来的，不受 RelativeLocation
+    // 被改写的影响。A/B 候选放到后面兜底，避免直读值合法但整体偏移。
+    if (mode == Mode::Automatic)
+    {
+        if (input.rootValid && legacyValid(input.rootPosition))
+            return {true, input.rootPosition, Source::Root};
+        if (input.meshValid && legacyValid(input.meshPosition))
+            return {true, input.meshPosition, Source::Mesh};
+    }
+
     if (mode == Mode::CandidateA || mode == Mode::CandidateB || mode == Mode::Automatic)
     {
         auto snapshot = input.snapshot;

@@ -512,7 +512,10 @@ void Tick(pid_t pid, uintptr_t libUE4)
 
 	const uint64_t now = NowMs();
 	// 桥扫描要读几十 MB + 逐个跑 Unicorn，失败重试拉长到 10 s，避免卡渲染线程。
-	const uint64_t interval = g_probeOk ? 8000 : 10000;
+	// v14：连续失败 3 次后拉长到 30 s；用户可在解密页点「重新探测」立即重试。
+	const uint64_t interval = g_probeOk
+								  ? 8000
+								  : (g_probeAttempts >= 3 ? 30000 : 10000);
 	if (now - g_lastDiscoveryMs >= interval)
 	{
 		g_lastDiscoveryMs = now;
@@ -539,6 +542,20 @@ void Reset()
 	g_pacgaOk = 0;
 	g_pacgaFail = 0;
 	std::snprintf(g_lastError, sizeof(g_lastError), "%s", "-");
+}
+
+void RetryNow()
+{
+	CoordDecrypt::Reset();
+	g_lastDiscoveryMs = 0;
+	g_lastScanLogMs = 0;
+	g_lastWaitLogMs = 0;
+	g_candidates = 0;
+	g_probeOk = false;
+	g_unicornReady = false;
+	g_paramsReady = false;
+	SetLastError("手动重试：重新扫描桥对象");
+	EMU_LOGI("emu manual retry requested");
 }
 
 Status GetStatus()

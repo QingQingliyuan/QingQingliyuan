@@ -621,7 +621,7 @@ void DrawPlayer(ImDrawList *draw)
     {
         jojo::udp::Pipeline &udp = jojo::udp::SharedPipeline();
         if (config.udp_decrypt)
-            udp.Tick(game_pid);
+            udp.Tick(game_pid, config.udp_backend);
         else if (udp.Running())
             udp.Stop();
     }

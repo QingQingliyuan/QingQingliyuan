@@ -52,7 +52,10 @@ LOCAL_SRC_FILES := \
     src/emu/third_party/capstone/arch/AArch64/AArch64Module.c
 LOCAL_C_INCLUDES := $(LOCAL_PATH)/src/emu/third_party/capstone \
     $(LOCAL_PATH)/src/emu/third_party/capstone/include
-LOCAL_CFLAGS := -O2 -fPIC -Wno-unused-function -Wno-unused-variable
+# v14: capstone 的 ARM64 后端默认不参与编译（cs.c / arch/AArch64 全部被
+# CAPSTONE_HAS_ARM64 包住）。缺这个宏时 cs_open(CS_ARCH_ARM64) 返回
+# CS_ERR_ARCH，FindDec.set 直接失败 —— 外部模拟解密 12 个候选全被拒的根因。
+LOCAL_CFLAGS := -O2 -fPIC -Wno-unused-function -Wno-unused-variable -DCAPSTONE_HAS_ARM64
 include $(BUILD_STATIC_LIBRARY)
 
 include $(CLEAR_VARS)
