@@ -3,10 +3,11 @@
 - Remote: https://github.com/QingQingliyuan/jojo-enen-20261212-2121
 - Default branch: main
 - Visibility: private
-- Last backup: 2026-12-13 01:05 (v14 capstone ARM64 + B-first coords + class filter + UDP backoff)
+- Last backup: 2026-12-13 01:55 (v15 capstone MEMSETUP + disasm cache + UDP kernel gate)
 - v10 source commit: 16eb61a
 - v14 source commit: 38fbe5d
-- Releases: v9-20261212 / v10-20261212 / v12-20261212 / v13-20261213 / v14-20261213
+- v15 source commit: 3e4e269
+- Releases: v9-20261212 / v10-20261212 / v12-20261212 / v13-20261213 / v14-20261213 / v15-20261213
 
 Update流程: 直接 `git add -A && git commit && git push origin main`。
 构建: `.\build.ps1 -NdkRoot "E:\dsh\tools\android-ndk\android-ndk-r27d"` → `libs\arm64-v8a\JoJo`。
