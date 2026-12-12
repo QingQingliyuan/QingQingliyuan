@@ -1,4 +1,4 @@
-# JoJo Android Kernel (DFM ESP)
+# QingQingliyuan Android Kernel (DFM ESP)
 
 Android arm64 user-mode overlay kernel for `com.tencent.tmgp.dfm`, built with the
 Android NDK. UI: ImGui (SurfaceFlinger overlay). Data path: external driver
@@ -24,7 +24,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 `
   -NdkRoot "E:\dsh\tools\android-ndk\android-ndk-r27d"
 ```
 
-Output: `libs/arm64-v8a/JoJo` (arm64-v8a executable).
+Output: `libs/arm64-v8a/QingQingliyuan` (arm64-v8a executable).
 
 ## Season 2026-12 SDK calibration (v4)
 
@@ -53,7 +53,7 @@ Runtime behavior:
 
 ## Logs
 
-`/sdcard/JoJo_emu.log`, logcat tag `JoJoEmu`.
+`/sdcard/QingQingliyuan_emu.log`, logcat tag `QingQingliyuanEmu`.
 
 Key lines: `objects-scan HIT/MISS`, `ULevel 数组链命中`,
 `GWorld 槽命中`, `init_game OK`, `globals: GNames(...) OK/BAD`.

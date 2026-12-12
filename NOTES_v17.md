@@ -1,4 +1,4 @@
-# JoJo v17 (2026-12-13) — 候选验证收紧 + 方法内 madd 计数 + 代码段兜底
+# QingQingliyuan v17 (2026-12-13) — 候选验证收紧 + 方法内 madd 计数 + 代码段兜底
 
 ## 根因（v16 结论，本轮落地）
 12 个桥候选全是假候选：ctx 里出现 0x200000001E / 0x7500000065 / 未对齐的 0x754D07D35E；
@@ -42,8 +42,8 @@ MADD/SMADDL → `found hash_func all madd failed`；Unicorn 与参数两段根�
 - UDP 解密默认关不变。
 
 ## 产物
-- `JoJo-v17-20261213-arm64-v8a-release` — 12742416 字节
-- `JoJo-v17-20261213-arm64-v8a-release.sh` — 2,560 字节（通用 ELF 执行器）
+- `QingQingliyuan-v17-20261213-arm64-v8a-release` — 12742416 字节
+- `QingQingliyuan-v17-20261213-arm64-v8a-release.sh` — 2,560 字节（通用 ELF 执行器）
 
 SHA256:
 - ELF: `250D354A8BBCD5213FBB082C4CF29097D446A1198361CA51AD4787F01A273D34`

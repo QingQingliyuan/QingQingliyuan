@@ -27,7 +27,7 @@
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "QingQingliyuanTwT", __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "QingQingliyuanTwT", __VA_ARGS__)
 
-namespace jojo::twt
+namespace qingqingliyuan::twt
 {
 namespace
 {
@@ -308,4 +308,4 @@ UdpCapture &Shared()
     return instance;
 }
 
-} // namespace jojo::twt
+} // namespace qingqingliyuan::twt

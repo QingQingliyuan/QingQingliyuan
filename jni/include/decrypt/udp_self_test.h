@@ -21,7 +21,7 @@
 
 #include <cstdint>
 
-namespace jojo::udp
+namespace qingqingliyuan::udp
 {
 
 struct SelfTestReport
@@ -47,4 +47,4 @@ SelfTestReport RunDecoderSelfTest();
 // 还没跑过时返回提示语。
 const char *LastSelfTestReport();
 
-} // namespace jojo::udp
+} // namespace qingqingliyuan::udp

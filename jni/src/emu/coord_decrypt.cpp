@@ -843,7 +843,7 @@ bool TryInitFromBridge(uint64_t context, uint64_t entry, uint64_t component)
 							kEvidenceDisasmPath, g_evidenceCandidates);
 				if (g_evidenceCandidates <= 3)
 				{
-					// 日志里也留一份前 400 条：只要重新导出 JoJo_emu.log
+					// 日志里也留一份前 400 条：只要重新导出 QingQingliyuan_emu.log
 					// 就能直接看到失败候选的反汇编，不用再单独取文件。
 					std::printf("--- cand %d disasm @0x%llX (first 400) ---\n",
 								g_evidenceCandidates,

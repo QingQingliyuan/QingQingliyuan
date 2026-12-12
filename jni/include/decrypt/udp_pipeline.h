@@ -32,7 +32,7 @@
 #include <mutex>
 #include <vector>
 
-namespace jojo::udp
+namespace qingqingliyuan::udp
 {
 
 enum class PipelineState
@@ -71,7 +71,7 @@ struct PipelineStats
     std::uint32_t last_stream = 0;
     std::uint32_t last_records = 0;
     KeySource key_source = KeySource::None;
-    jojo::twt::Stats capture{};
+    qingqingliyuan::twt::Stats capture{};
     bool capture_twt = false;           // 抓包后端：true=TwT，false=DFM 主 fd
     bool capture_userspace = false;     // v20: AF_PACKET 用户态后端（不碰 ioctl）
     bool capture_bound = false;         // 是否 bind 到具体 socket
@@ -142,10 +142,10 @@ private:
     int init_failures_ = 0;
     std::uint64_t next_init_tick_ = 0;
     bool init_disabled_ = false;
-    std::vector<jojo::twt::UdpCapPacket> read_buffer_;
+    std::vector<qingqingliyuan::twt::UdpCapPacket> read_buffer_;
     // v20: 内核门被关 / 驱动缺失时的用户态后端（AF_PACKET），
     // 完全走 socket，不发任何 ioctl。
-    jojo::udp::AfPacketCapture userspace_;
+    qingqingliyuan::udp::AfPacketCapture userspace_;
     bool userspace_mode_ = false;
     std::size_t TickUserspace(std::int32_t game_pid);
     // 内核 / 用户态两条后端共用的批处理：魔数过滤 → 采样 → 解密 → 密钥收割。
@@ -154,4 +154,4 @@ private:
 
 Pipeline &SharedPipeline();
 
-} // namespace jojo::udp
+} // namespace qingqingliyuan::udp

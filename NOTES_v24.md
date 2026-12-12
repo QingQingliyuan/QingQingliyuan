@@ -47,6 +47,6 @@
 - `gyro_update` 空实现；`gyro.Write` 走 `/dev/uinput`（触摸，不碰游戏内存）
 
 ## 产物
-- `JoJo` 12,759,968 B
-- `JoJo.sh` 2,560 B
+- `QingQingliyuan` 12,759,968 B
+- `QingQingliyuan.sh` 2,560 B
 - sha256 见 `libs/arm64-v8a/*.sha256`

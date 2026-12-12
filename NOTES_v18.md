@@ -1,4 +1,4 @@
-# JoJo v18 (2026-12-13) — 回滚掉 v17 的掉帧，桥定位放宽
+# QingQingliyuan v18 (2026-12-13) — 回滚掉 v17 的掉帧，桥定位放宽
 
 v17 把 12 个候选全判死后，P2 兜底每轮扫 512MB 代码段，实测一轮烧 4.6s CPU，
 fps 从 ~100 掉到 12。v18 只修这个，不扩大改动面。
@@ -27,8 +27,8 @@ fps 从 ~100 掉到 12。v18 只修这个，不扩大改动面。
 - `PrepareParameters` 成功链路也打日志：`params ok keyOff=.. param=.. root=0x.. -> 0x..`。
 
 ## 产物
-- `JoJo-v18-20261213-arm64-v8a-release` — 12746216 字节
-- `JoJo-v18-20261213-arm64-v8a-release.sh` — 2,560 字节
+- `QingQingliyuan-v18-20261213-arm64-v8a-release` — 12746216 字节
+- `QingQingliyuan-v18-20261213-arm64-v8a-release.sh` — 2,560 字节
 
 SHA256:
 - ELF: `4CF099388C02CC05715C07E15F95192F88B7DBC6E4CB2EB71C4E25BF8C1FB6A8`

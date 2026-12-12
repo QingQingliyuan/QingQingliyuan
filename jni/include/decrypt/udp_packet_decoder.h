@@ -1,5 +1,5 @@
 // ============================================================================
-//  udp_packet_decoder.h —— 大肥鱼粥（4.9）UDP 解密方式，移植为 JoJo 的一种
+//  udp_packet_decoder.h —— 大肥鱼粥（4.9）UDP 解密方式，移植为 QingQingliyuan 的一种
 //  「解密方式」。与已有的坐标解密（内存直读 + 候选校验）并列，互不干扰。
 //
 //  来源：静态还原自 大肥鱼粥4.9.sh（ELF64 aarch64，38,250,760 B）中的
@@ -27,7 +27,7 @@
 #include <string>
 #include <vector>
 
-namespace jojo::udp
+namespace qingqingliyuan::udp
 {
 
 // 样本里的状态码（sub_4F9174 写 a6+5 的那一字节），语义逐条对齐
@@ -129,4 +129,4 @@ private:
 // 进程内单例：UI / 抓包管线 / 离线复算共用同一份密钥与统计
 Decoder &Shared();
 
-} // namespace jojo::udp
+} // namespace qingqingliyuan::udp

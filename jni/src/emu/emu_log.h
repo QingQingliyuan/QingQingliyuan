@@ -5,8 +5,8 @@
 namespace emu
 {
 // Redirects stdout/stderr to a log file (append) and keeps logcat output.
-// Paths tried in order: /sdcard/JoJo_emu.log, /data/local/tmp/JoJo_emu.log,
-// /data/adb/JoJo_emu.log.
+// Paths tried in order: /sdcard/QingQingliyuan_emu.log, /data/local/tmp/QingQingliyuan_emu.log,
+// /data/adb/QingQingliyuan_emu.log.
 void InitLog(const char *path = nullptr);
 const char *LogPath();
 

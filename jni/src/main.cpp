@@ -18,9 +18,9 @@
 #include <exception>
 #include <unwind.h>
 
-#define JOJO_LOGI(...) \
+#define QQLY_LOGI(...) \
     __android_log_print(ANDROID_LOG_INFO, "QingQingliyuan", __VA_ARGS__)
-#define JOJO_LOGE(...) \
+#define QQLY_LOGE(...) \
     __android_log_print(ANDROID_LOG_ERROR, "QingQingliyuan", __VA_ARGS__)
 
 // Android arm64 Bionic requires PT_TLS to advertise at least 64-byte
@@ -97,14 +97,14 @@ int main()
     screen_config();
     native_window_screen_x = abs_ScreenX;
     native_window_screen_y = abs_ScreenY;
-    JOJO_LOGI(
+    QQLY_LOGI(
         "display: %dx%d orientation=%d",
         native_window_screen_x,
         native_window_screen_y,
         displayInfo.orientation);
     if (native_window_screen_x <= 0 || native_window_screen_y <= 0)
     {
-        JOJO_LOGE(
+        QQLY_LOGE(
             "invalid display size: %dx%d",
             native_window_screen_x,
             native_window_screen_y);
@@ -127,11 +127,11 @@ int main()
                 static_cast<float>(native_window_screen_x),
                 static_cast<float>(native_window_screen_y)))
         {
-            JOJO_LOGI("graphics initialized");
+            QQLY_LOGI("graphics initialized");
             return true;
         }
 
-        JOJO_LOGE(
+        QQLY_LOGE(
             "%s graphics initialization failed",
             graphics ? graphics->RenderName : "unknown");
         if (window != nullptr)
@@ -144,7 +144,7 @@ int main()
     if (!initGraphics(GraphicsManager::VULKAN) &&
         !initGraphics(GraphicsManager::OPENGL))
     {
-        JOJO_LOGE("no graphics backend could create the overlay window");
+        QQLY_LOGE("no graphics backend could create the overlay window");
         return 1;
     }
 

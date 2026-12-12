@@ -5,7 +5,7 @@
 #include <cmath>
 #include <cstring>
 
-namespace jojo::udp
+namespace qingqingliyuan::udp
 {
 namespace
 {
@@ -584,4 +584,4 @@ CoordinateTable &SharedCoordinates()
     return instance;
 }
 
-} // namespace jojo::udp
+} // namespace qingqingliyuan::udp

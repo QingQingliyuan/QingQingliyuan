@@ -232,7 +232,7 @@ const uint32_t kLevelOffsets[] = {
 };
 }
 
-namespace jojo
+namespace qingqingliyuan
 {
 int FindGWorldSlots(pid_t pid,
 					uintptr_t libUE4,

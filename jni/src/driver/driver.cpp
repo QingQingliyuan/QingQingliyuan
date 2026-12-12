@@ -1,5 +1,5 @@
 // ============================================================================
-//  paradise_driver.cpp —— JoJo 驱动后端 DFM 实现草案
+//  paradise_driver.cpp —— QingQingliyuan 驱动后端 DFM 实现草案
 //
 //  对应头文件：paradise_driver.h（替换 jni/include/driver/driver.h）
 //  编译：与 paradise 版同一套 ndk-build 参数，仅需在 Android.mk 里换源文件。
@@ -243,10 +243,10 @@ void paradise_driver::ensure_connected()
     // DFM 版默认**先试内核**，失败静默回退纯 C。
     // v22: 默认 proc-mem。以前默认 choice=2（先试内核），而
     // install_dfm_fd() 内部是 syscall(142, 0x44464D50, ...) —— 真机一点就重启。
-    // 现在默认纯 proc-mem，只有显式 JOJO_DRIVER_MODE=kernel 才去
+    // 现在默认纯 proc-mem，只有显式 QQLY_DRIVER_MODE=kernel 才去
     // /proc/self/fd 找现成 fd（仍然不发 syscall）。
     int choice = 1;
-    const char *requestedMode = std::getenv("JOJO_DRIVER_MODE");
+    const char *requestedMode = std::getenv("QQLY_DRIVER_MODE");
     if (requestedMode != nullptr && *requestedMode != '\0')
     {
         const bool want_kernel =
@@ -771,7 +771,7 @@ bool paradise_driver::udp_capture_init(pid_t target_pid, uint32_t queue_bytes,
     }
 
     dfm_udp_scratch_.assign(
-        static_cast<size_t>(kDfmUdpReadMax) * sizeof(jojo::twt::UdpCapPacket), 0);
+        static_cast<size_t>(kDfmUdpReadMax) * sizeof(qingqingliyuan::twt::UdpCapPacket), 0);
     dfm_udp_enabled_ = true;
     dfm_udp_pid_ = target_pid;
     dfm_udp_bound_ = false;
@@ -793,12 +793,12 @@ bool paradise_driver::udp_capture_read(void *buffer, uint32_t max_records,
 
     if (twt_udp_enabled_)
     {
-        std::vector<jojo::twt::UdpCapPacket> packets;
+        std::vector<qingqingliyuan::twt::UdpCapPacket> packets;
         const size_t got = twt_udp_.Read(packets, max_records);
         if (got == 0)
             return true; // 空读不是错误：驱动这一拍没抓到包
         std::memcpy(buffer, packets.data(),
-                    got * sizeof(jojo::twt::UdpCapPacket));
+                    got * sizeof(qingqingliyuan::twt::UdpCapPacket));
         if (records_read)
             *records_read = static_cast<uint32_t>(got);
         return true;
@@ -907,12 +907,12 @@ bool paradise_driver::udp_capture_bind(pid_t target_pid, int target_fd)
     return true;
 }
 
-jojo::twt::Stats paradise_driver::udp_capture_stats() const
+qingqingliyuan::twt::Stats paradise_driver::udp_capture_stats() const
 {
     if (twt_udp_enabled_ || twt_udp_.GetStats().opened)
         return twt_udp_.GetStats();
 
-    jojo::twt::Stats stats{};
+    qingqingliyuan::twt::Stats stats{};
     stats.opened = dfm_udp_enabled_;
     stats.running = dfm_udp_enabled_;
     stats.exact_bound = dfm_udp_bound_;

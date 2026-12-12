@@ -16,7 +16,7 @@
 #define UDP_LOGW(...) \
     __android_log_print(ANDROID_LOG_WARN, "QingQingliyuanUdp", __VA_ARGS__)
 
-namespace jojo::udp
+namespace qingqingliyuan::udp
 {
 namespace
 {
@@ -25,7 +25,7 @@ constexpr std::size_t kMaxMessages = 32;
 constexpr std::size_t kMaxSamples = 8;
 constexpr std::size_t kMessageHeadBytes = 64;
 constexpr std::uint64_t kHarvestIntervalTicks = 600; // ~5 s @120fps
-constexpr std::uint32_t kReadBatch = jojo::twt::kUdpCapReadMax;
+constexpr std::uint32_t kReadBatch = qingqingliyuan::twt::kUdpCapReadMax;
 // v20: AF_PACKET 用户态后端每轮最多取这么多包。
 constexpr std::uint32_t kUserspaceBatch = 32;
 
@@ -215,7 +215,7 @@ bool Pipeline::Tick(std::int32_t game_pid, int backend, bool kernel_allowed)
          stats_.ticks - last_bind_tick_ >= kHarvestIntervalTicks))
     {
         last_bind_tick_ = stats_.ticks;
-        const int socket_fd = jojo::udp::PickGameUdpSocket(game_pid);
+        const int socket_fd = qingqingliyuan::udp::PickGameUdpSocket(game_pid);
         stats_.capture_fd = socket_fd;
         if (socket_fd >= 0)
         {
@@ -281,12 +281,12 @@ void Pipeline::ProcessBatch(std::uint32_t got, std::int32_t game_pid)
 {
     for (std::uint32_t i = 0; i < got; ++i)
     {
-        const jojo::twt::UdpCapPacket &packet = read_buffer_[i];
+        const qingqingliyuan::twt::UdpCapPacket &packet = read_buffer_[i];
         ++stats_.packets_seen;
         // payload_len 由内核填写，必须自己夹一次：超过 2048 就是驱动返回了坏记录，
         // 再往下走会越界读 struct 尾部之外的内存。
         if (packet.payload_len < kPacketHeaderSize ||
-            packet.payload_len > jojo::twt::kUdpCapMaxPayload)
+            packet.payload_len > qingqingliyuan::twt::kUdpCapMaxPayload)
             continue;
 
         const std::uint8_t *payload = packet.payload;
@@ -582,4 +582,4 @@ Pipeline &SharedPipeline()
     return instance;
 }
 
-} // namespace jojo::udp
+} // namespace qingqingliyuan::udp

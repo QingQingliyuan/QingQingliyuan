@@ -24,7 +24,7 @@
 #include <string>
 #include <vector>
 
-namespace jojo::udp
+namespace qingqingliyuan::udp
 {
 
 struct KeyCandidate
@@ -130,4 +130,4 @@ private:
     KeySource source_ = KeySource::None;
 };
 
-} // namespace jojo::udp
+} // namespace qingqingliyuan::udp

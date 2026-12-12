@@ -31,7 +31,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace jojo::udp
+namespace qingqingliyuan::udp
 {
 
 struct CoordSample
@@ -104,4 +104,4 @@ private:
 
 CoordinateTable &SharedCoordinates();
 
-} // namespace jojo::udp
+} // namespace qingqingliyuan::udp

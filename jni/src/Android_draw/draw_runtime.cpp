@@ -325,10 +325,10 @@ void Layout_tick_UI()
                 DFMPlayerEsp::ResetUnpackCounters();
 
             {
-                const jojo::udp::PipelineStats udp =
-                    jojo::udp::SharedPipeline().GetStats();
+                const qingqingliyuan::udp::PipelineStats udp =
+                    qingqingliyuan::udp::SharedPipeline().GetStats();
                 ImGui::Text("UDP 状态：%s | 后端 %s | %s",
-                            jojo::udp::StateName(udp.state),
+                            qingqingliyuan::udp::StateName(udp.state),
                             udp.capture_userspace ? "用户态 AF_PACKET"
                                                   : (udp.capture_twt ? "内核 TwT" : "内核 DFM"),
                             udp.capture_bound ? "已绑定端口" : "未绑定端口");
@@ -363,7 +363,7 @@ void Layout_tick_UI()
                     static_cast<unsigned long long>(udp.capture.truncated));
                 ImGui::Text(
                     "密钥：%s | 尝试 %llu | 解压 %llu",
-                    jojo::udp::KeySourceName(udp.key_source),
+                    qingqingliyuan::udp::KeySourceName(udp.key_source),
                     static_cast<unsigned long long>(udp.key_attempts),
                     static_cast<unsigned long long>(udp.inflate_hits));
                 ImGui::Text(
@@ -395,8 +395,8 @@ void Layout_tick_UI()
                     "坐标表 %llu 条 | 命中 %llu | 走表 %llu | 扫描 %llu",
                     tableSize, hits, walked, scanned);
                 {
-                    const jojo::udp::CoordinateStats coord =
-                        jojo::udp::SharedCoordinates().GetStats();
+                    const qingqingliyuan::udp::CoordinateStats coord =
+                        qingqingliyuan::udp::SharedCoordinates().GetStats();
                     ImGui::Text(
                         "绑定 %llu | 过期 %llu | 未命中 %llu | 丢弃 %llu",
                         static_cast<unsigned long long>(coord.associated),
@@ -405,15 +405,15 @@ void Layout_tick_UI()
                         static_cast<unsigned long long>(coord.rejected));
                 }
                 // 密钥未取到时允许手动填 32 位 hex（调试 / 复现）
-                if (udp.state == jojo::udp::PipelineState::NeedKey ||
-                    udp.key_source == jojo::udp::KeySource::None)
+                if (udp.state == qingqingliyuan::udp::PipelineState::NeedKey ||
+                    udp.key_source == qingqingliyuan::udp::KeySource::None)
                 {
                     static char keyHex[64] = {};
                     ImGui::InputText("手动密钥##udpkey", keyHex, sizeof(keyHex));
                     ImGui::SameLine();
                     if (ImGui::Button("应用密钥##udpkey"))
                     {
-                        if (jojo::udp::SharedPipeline().SetKeyHex(keyHex))
+                        if (qingqingliyuan::udp::SharedPipeline().SetKeyHex(keyHex))
                             std::snprintf(keyHex, sizeof(keyHex), "%s", "");
                     }
                     ImGui::TextDisabled(
@@ -422,21 +422,21 @@ void Layout_tick_UI()
                 }
                 // 解码链路自检：与抓包/密钥无关，单独验证 RC4+校验+走表+查表
                 if (ImGui::Button("解码自检##udpselftest"))
-                    jojo::udp::RunDecoderSelfTest();
+                    qingqingliyuan::udp::RunDecoderSelfTest();
                 ImGui::TextWrapped("%s",
-                                   jojo::udp::LastSelfTestReport());
+                                   qingqingliyuan::udp::LastSelfTestReport());
                 if (tableSize == 0 && udp.decoded > 0)
                     ImGui::TextDisabled(
                         "已解出包但未解析出坐标：记录体布局与预期不符。");
                 // 解密出来的坐标明细：id + xyz，直接确认「人到底在哪」
-                const std::vector<jojo::udp::CoordSample> udpSamples =
-                    jojo::udp::SharedCoordinates().Snapshot(8);
+                const std::vector<qingqingliyuan::udp::CoordSample> udpSamples =
+                    qingqingliyuan::udp::SharedCoordinates().Snapshot(8);
                 if (!udpSamples.empty())
                 {
                     ImGui::Separator();
                     ImGui::Text("解出坐标 %u 条（最近 8 条）",
                                 static_cast<unsigned int>(udpSamples.size()));
-                    for (const jojo::udp::CoordSample &sample : udpSamples)
+                    for (const qingqingliyuan::udp::CoordSample &sample : udpSamples)
                     {
                         ImGui::Text("id=%08X sub=%u  x=%.1f y=%.1f z=%.1f",
                                     static_cast<unsigned int>(sample.id),
@@ -448,8 +448,8 @@ void Layout_tick_UI()
 
             if (config.decrypt_debug)
             {
-                const JoJoCoordinates::Diagnostics debug =
-                    JoJoCoordinates::GetDiagnostics();
+                const QingQingliyuanCoordinates::Diagnostics debug =
+                    QingQingliyuanCoordinates::GetDiagnostics();
                 ImGui::Separator();
                 ImGui::Text(
                     "调试帧 #%llu | 采样 %u | 成功 %u | 失败 %u",
@@ -483,7 +483,7 @@ void Layout_tick_UI()
                     static_cast<unsigned int>(debug.root.selected));
                 ImGui::Text(
                     "最后来源 %s | XYZ %.2f / %.2f / %.2f",
-                    JoJoCoordinates::SourceName(debug.lastSource),
+                    QingQingliyuanCoordinates::SourceName(debug.lastSource),
                     debug.lastX, debug.lastY, debug.lastZ);
                 ImGui::TextDisabled(
                     "读命令：%s",

@@ -1,5 +1,5 @@
 // ============================================================================
-//  paradise_driver.h —— JoJo 驱动后端 DFM 版头文件（草案）
+//  paradise_driver.h —— QingQingliyuan 驱动后端 DFM 版头文件（草案）
 //
 //  定位：本文件是 jni/include/driver/driver.h 的**整体替换件**，沿用同一个
 //        include guard（PARADISE_API_H），因此不会与旧头文件重复定义。
@@ -375,11 +375,11 @@ class paradise_driver {
 private:
     pid_t pid;
     int   fd;                 // DFM 主 fd（drv_fops）
-    int   udp_fd;             // 保留字段（TwT 的 fd 由 jojo::twt::UdpCapture 持有）
+    int   udp_fd;             // 保留字段（TwT 的 fd 由 qingqingliyuan::twt::UdpCapture 持有）
     long  udp_syscall_number; // 保留字段（恒 -1）
 
     // TwT 驱动 UDP 抓包后端（kernel.h 的 ABI），独立 fd，与 DFM 主 fd 并存
-    jojo::twt::UdpCapture twt_udp_;
+    qingqingliyuan::twt::UdpCapture twt_udp_;
     bool twt_udp_enabled_ = false;
     pid_t twt_udp_pid_ = 0;
     // v21: auto 模式试过一次 TwT 后缓存结果，避免每帧 reboot syscall
@@ -483,7 +483,7 @@ public:
     // 把抓包绑定到目标进程的具体 socket fd（精确匹配，可选）
     bool udp_capture_bind(pid_t target_pid, int target_fd);
     // TwT 后端统计：captured/overflow/read_packets/truncated/exact_bound
-    jojo::twt::Stats udp_capture_stats() const;
+    qingqingliyuan::twt::Stats udp_capture_stats() const;
     bool udp_capture_available() const;
     // 当前抓包走的是哪条后端：true=TwT（独立 fd），false=DFM 主 fd
     bool udp_capture_twt_backend() const { return twt_udp_enabled_; }

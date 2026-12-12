@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
-namespace JoJoCoordinates
+namespace QingQingliyuanCoordinates
 {
 enum class Mode : int { Automatic = 0, Original = 1, CandidateA = 2, CandidateB = 3, Mesh = 4 };
 enum class Source : int

@@ -22,7 +22,7 @@
 #include <sys/types.h>
 #include <vector>
 
-namespace jojo::udp
+namespace qingqingliyuan::udp
 {
 
 struct SocketCandidate
@@ -40,4 +40,4 @@ std::vector<SocketCandidate> FindUdpSockets(pid_t pid);
 // 挑一个最像「游戏主通信 socket」的 fd；没有则返回 -1。
 int PickGameUdpSocket(pid_t pid);
 
-} // namespace jojo::udp
+} // namespace qingqingliyuan::udp

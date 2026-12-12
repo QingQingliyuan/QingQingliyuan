@@ -28,7 +28,7 @@
 #include <string>
 #include <vector>
 
-namespace jojo::udp
+namespace qingqingliyuan::udp
 {
 
 struct AfPacketStats
@@ -60,7 +60,7 @@ public:
     bool IsOpen() const;
 
     // 读一批，最多 max_packets 个；返回实际写入 out 的包数（端口命中的）。
-    std::size_t Read(std::vector<jojo::twt::UdpCapPacket> &out,
+    std::size_t Read(std::vector<qingqingliyuan::twt::UdpCapPacket> &out,
                      std::uint32_t max_packets);
 
     AfPacketStats GetStats() const;
@@ -78,4 +78,4 @@ private:
     std::vector<std::uint8_t> buffer_;
 };
 
-} // namespace jojo::udp
+} // namespace qingqingliyuan::udp

@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <type_traits>
 
-namespace jojo::babao
+namespace qingqingliyuan::babao
 {
 constexpr std::uint64_t kPointerTagMask = UINT64_C(0x00FFFFFFFFFFFFFF);
 constexpr std::uint64_t kMinimumComponent = UINT64_C(0x10000001);
@@ -83,4 +83,4 @@ bool IsCandidateAStatusValid(const CoordinateA &candidate) noexcept;
 // observer may be at the origin, but each component must be finite.
 Result Decode(const EntitySnapshot &snapshot, const Vector3 &observer) noexcept;
 const char *FailureName(Failure failure) noexcept;
-} // namespace jojo::babao
+} // namespace qingqingliyuan::babao

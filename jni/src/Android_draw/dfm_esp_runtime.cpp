@@ -862,7 +862,7 @@ namespace
                 {
                     s_lastAltScan = nowSec;
                     char scanDetail[256]{};
-                    const uintptr_t altWorld = jojo::FindWorldViaObjects(
+                    const uintptr_t altWorld = qingqingliyuan::FindWorldViaObjects(
                         game_pid,
                         libUE4,
                         libUE4 + 0x40000000ULL,
@@ -2135,7 +2135,7 @@ namespace DFMEspRuntime
                 std::snprintf(detail, detailSize, "world-recover 未就绪");
             return 0;
         }
-        return jojo::FindWorldViaActorOuter(
+        return qingqingliyuan::FindWorldViaActorOuter(
             game_pid, libUE4, libUE4 + 0x40000000ULL, Offset::Module::GUObject,
             IsPlayerLikeObject, nullptr, detail, detailSize);
     }

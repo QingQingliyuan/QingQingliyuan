@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <sys/types.h>
 
-namespace jojo
+namespace qingqingliyuan
 {
 struct WorldSlot
 {

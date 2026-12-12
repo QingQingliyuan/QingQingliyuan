@@ -23,7 +23,7 @@
 #define AF_LOGW(...) \
     __android_log_print(ANDROID_LOG_WARN, "QingQingliyuanUdp", __VA_ARGS__)
 
-namespace jojo::udp
+namespace qingqingliyuan::udp
 {
 namespace
 {
@@ -192,7 +192,7 @@ bool AfPacketCapture::Open(std::int32_t pid)
     return true;
 }
 
-std::size_t AfPacketCapture::Read(std::vector<jojo::twt::UdpCapPacket> &out,
+std::size_t AfPacketCapture::Read(std::vector<qingqingliyuan::twt::UdpCapPacket> &out,
                                   std::uint32_t max_packets)
 {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -288,7 +288,7 @@ std::size_t AfPacketCapture::Read(std::vector<jojo::twt::UdpCapPacket> &out,
             if (payload_len == 0)
                 continue;
 
-            jojo::twt::UdpCapPacket packet{};
+            qingqingliyuan::twt::UdpCapPacket packet{};
             packet.src_ip = 0;
             packet.dst_ip = 0;
             std::memcpy(&packet.src_ip, ip + 12, 4);
@@ -296,10 +296,10 @@ std::size_t AfPacketCapture::Read(std::vector<jojo::twt::UdpCapPacket> &out,
             packet.src_port = src_port;
             packet.dst_port = dst_port;
             packet.flags = 0;
-            if (payload_len > jojo::twt::kUdpCapMaxPayload)
+            if (payload_len > qingqingliyuan::twt::kUdpCapMaxPayload)
             {
-                payload_len = jojo::twt::kUdpCapMaxPayload;
-                packet.flags |= jojo::twt::kUdpCapFlagTrunc;
+                payload_len = qingqingliyuan::twt::kUdpCapMaxPayload;
+                packet.flags |= qingqingliyuan::twt::kUdpCapFlagTrunc;
                 ++stats_.truncated;
             }
             packet.payload_len = static_cast<std::uint16_t>(payload_len);
@@ -315,4 +315,4 @@ std::size_t AfPacketCapture::Read(std::vector<jojo::twt::UdpCapPacket> &out,
     return produced;
 }
 
-} // namespace jojo::udp
+} // namespace qingqingliyuan::udp

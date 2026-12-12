@@ -19,7 +19,7 @@
 #define ST_LOGW(...) \
     __android_log_print(ANDROID_LOG_WARN, "QingQingliyuanUdp", __VA_ARGS__)
 
-namespace jojo::udp
+namespace qingqingliyuan::udp
 {
 namespace
 {
@@ -389,4 +389,4 @@ const char *LastSelfTestReport()
     return g_report;
 }
 
-} // namespace jojo::udp
+} // namespace qingqingliyuan::udp

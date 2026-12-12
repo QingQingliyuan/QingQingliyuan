@@ -1,7 +1,7 @@
-JoJo 内核 · v17（候选验证收紧 + 方法内 madd 计数 + 代码段兜底）
+QingQingliyuan 内核 · v17（候选验证收紧 + 方法内 madd 计数 + 代码段兜底）
 =========================================================
 构建: 2026-12-13 03:03
-文件: JoJo_emu_v17_20261213（ELF）
+文件: QingQingliyuan_emu_v17_20261213（ELF）
 大小: 12742416 字节
 SHA256: 250D354A8BBCD5213FBB082C4CF29097D446A1198361CA51AD4787F01A273D34
 
@@ -38,13 +38,13 @@ v17 改了什么
 
 启动器（通用 ELF 执行器）
 ------------------------
-每次构建都会生成 libs\arm64-v8a\JoJo.sh。它不内嵌任何版本的 ELF，只负责在同目录
+每次构建都会生成 libs\arm64-v8a\QingQingliyuan.sh。它不内嵌任何版本的 ELF，只负责在同目录
 找一个可执行 ELF 并 exec，所以换掉 ELF 就等于换版本：
 
-  sh JoJo.sh                                     // 同目录最新修改的 ELF
-  sh JoJo.sh --list                              // 列出同目录可用 ELF
-  sh JoJo.sh --elf /data/local/tmp/JoJo_v17      // 指定 ELF
-  JOJO_ELF=/data/local/tmp/JoJo_v17 sh JoJo.sh   // 同上，走环境变量
+  sh QingQingliyuan.sh                                     // 同目录最新修改的 ELF
+  sh QingQingliyuan.sh --list                              // 列出同目录可用 ELF
+  sh QingQingliyuan.sh --elf /data/local/tmp/QingQingliyuan_v17      // 指定 ELF
+  QQLY_ELF=/data/local/tmp/QingQingliyuan_v17 sh QingQingliyuan.sh   // 同上，走环境变量
 
 进图怎么验（v17）
 -----------------
@@ -54,26 +54,26 @@ v17 改了什么
 3) 失败：把 [scan] reject 分布 + [bridge] reject 行 + find_dec 失败行一起发我，
    能直接判断是候选形状被拒、方法体太小，还是参数段断链。
 
-默认仍不解密：解密只由你在「解密」页开启。日志 /sdcard/JoJo_emu.log，tag JoJoEmu。
-JoJo 内核 · v13（无 World 兜底 + 扫描日志细化 + 指针范围对齐）
+默认仍不解密：解密只由你在「解密」页开启。日志 /sdcard/QingQingliyuan_emu.log，tag QingQingliyuanEmu。
+QingQingliyuan 内核 · v13（无 World 兜底 + 扫描日志细化 + 指针范围对齐）
 =========================================================
 构建: 2026-12-13 00:18
-文件: JoJo_emu_20261213_0021
+文件: QingQingliyuan_emu_20261213_0021
 大小: 11594408 字节
 SHA256: 68af15ba623f6dd07cddc8b4cf75bf1c65b938d7f45e3e6768f282178f5f7114
 
 启动器（通用 ELF 执行器）
 ------------------------
-每次构建都会生成 libs\arm64-v8a\JoJo.sh。它不内嵌任何版本的 ELF，只负责在同目录
+每次构建都会生成 libs\arm64-v8a\QingQingliyuan.sh。它不内嵌任何版本的 ELF，只负责在同目录
 找一个可执行 ELF 并 exec，所以换掉 ELF 就等于换版本：
 
-  sh JoJo.sh                                     // 同目录最新修改的 ELF
-  sh JoJo.sh --list                              // 列出同目录可用 ELF
-  sh JoJo.sh --elf /data/local/tmp/JoJo_v13      // 指定 ELF
-  JOJO_ELF=/data/local/tmp/JoJo_v13 sh JoJo.sh   // 同上，走环境变量
+  sh QingQingliyuan.sh                                     // 同目录最新修改的 ELF
+  sh QingQingliyuan.sh --list                              // 列出同目录可用 ELF
+  sh QingQingliyuan.sh --elf /data/local/tmp/QingQingliyuan_v13      // 指定 ELF
+  QQLY_ELF=/data/local/tmp/QingQingliyuan_v13 sh QingQingliyuan.sh   // 同上，走环境变量
 
-同名优先：脚本命名为 JoJo_emu_v13_20261212.sh 时，优先执行同目录去掉 .sh 的
-JoJo_emu_v13_20261212；没有同名文件才按“最新修改的 ELF”回退。
+同名优先：脚本命名为 QingQingliyuan_emu_v13_20261212.sh 时，优先执行同目录去掉 .sh 的
+QingQingliyuan_emu_v13_20261212；没有同名文件才按“最新修改的 ELF”回退。
 识别方式：文件头 4 字节 == 7f 45 4c 46（ELF 魔数），.sh/.txt/.log/.apk/.zip 等自动跳过。
 
 v13 改了什么
@@ -114,4 +114,4 @@ v11/v12 保留
 3) 若一直失败：把 objects-scan summary / cand[i] / world-recover 三类行 + 一行 loop 发我，
    能直接判断是“没有活 World”还是“World 有但 Actor 链读不到”。
 
-默认仍不解密：解密只由你在「解密」页开启。日志 /sdcard/JoJo_emu.log，tag JoJoEmu。
+默认仍不解密：解密只由你在「解密」页开启。日志 /sdcard/QingQingliyuan_emu.log，tag QingQingliyuanEmu。

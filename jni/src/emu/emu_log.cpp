@@ -78,9 +78,9 @@ void InitLog(const char *path)
 		if (!opened)
 		{
 			static const char *kCandidates[] = {
-				"/sdcard/JoJo_emu.log",
-				"/data/local/tmp/JoJo_emu.log",
-				"/data/adb/JoJo_emu.log",
+				"/sdcard/QingQingliyuan_emu.log",
+				"/data/local/tmp/QingQingliyuan_emu.log",
+				"/data/adb/QingQingliyuan_emu.log",
 			};
 			for (const char *candidate : kCandidates)
 			{

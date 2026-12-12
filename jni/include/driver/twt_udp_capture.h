@@ -23,7 +23,7 @@
 #include <sys/types.h>
 #include <vector>
 
-namespace jojo::twt
+namespace qingqingliyuan::twt
 {
 
 // ---------------------------------------------------------------------------
@@ -119,11 +119,11 @@ static_assert(offsetof(UdpCapPacket, payload) == 40, "payload 必须在 +0x28");
 
 // ioctl 命令：与 kernel.h 的 _IOW('T', n, T) 完全一致，用宏展开保证同值
 #define TWT_MARK 'T'
-#define TWT_UDP_CAP_ENABLE_CMD  _IOW(TWT_MARK, 60, jojo::twt::UdpCapInitReq)
-#define TWT_UDP_CAP_READ_CMD    _IOWR(TWT_MARK, 61, jojo::twt::UdpCapReadReq)
+#define TWT_UDP_CAP_ENABLE_CMD  _IOW(TWT_MARK, 60, qingqingliyuan::twt::UdpCapInitReq)
+#define TWT_UDP_CAP_READ_CMD    _IOWR(TWT_MARK, 61, qingqingliyuan::twt::UdpCapReadReq)
 #define TWT_UDP_CAP_STOP_CMD    _IO(TWT_MARK, 62)
-#define TWT_UDP_CAP_BIND_FD_CMD _IOWR(TWT_MARK, 63, jojo::twt::UdpCapBindReq)
-#define TWT_UDP_CAP_READ_V2_CMD _IOWR(TWT_MARK, 64, jojo::twt::UdpCapReadV2Req)
+#define TWT_UDP_CAP_BIND_FD_CMD _IOWR(TWT_MARK, 63, qingqingliyuan::twt::UdpCapBindReq)
+#define TWT_UDP_CAP_READ_V2_CMD _IOWR(TWT_MARK, 64, qingqingliyuan::twt::UdpCapReadV2Req)
 
 // ---------------------------------------------------------------------------
 //  统计
@@ -188,4 +188,4 @@ private:
 // 进程内单例（与 driver 全局对象解耦，UDP 链路可独立启停）
 UdpCapture &Shared();
 
-} // namespace jojo::twt
+} // namespace qingqingliyuan::twt
