@@ -11,8 +11,12 @@ struct SelectionInput
     jojo::babao::Vector3 observer{};
     jojo::babao::Vector3 meshPosition{};
     jojo::babao::Vector3 rootPosition{};
+    // v24: AActor::ReplicatedMovement(0x9C)->Location(0x18)。
+    // 远端真人玩家的权威坐标；ComponentToWorld 对远端不成立。
+    jojo::babao::Vector3 repMovement{};
     bool meshValid = false;
     bool rootValid = false;
+    bool repMovementValid = false;
 };
 struct SelectionResult
 {

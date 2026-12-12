@@ -367,6 +367,23 @@ namespace
         bool haveRotation = false;
         static const uint32_t kControlRotationOffsets[] = {
             0x3D8, 0x3E0, 0x3D0, 0x3E8};
+        // v23 P2: ControlRotation 帧间一致性。
+        // 真机日志：0x3D8 会间歇性读到垃圾（yaw 在 214.8 / 98.2 / 0 之间乱跳），
+        // yaw=0 的合成视角会把所有实体投到屏幕正前方 —— 这就是
+        // 「方框全挤在中间 / 一个都画不出来」的直接原因。
+        // 判据：单帧 yaw 跳 >60° 而 pitch 几乎没变 → 判垃圾，跳过该候选；
+        //       连续两帧都是同一个新 yaw（真的甩视角）才接受。
+        static FRotator s_lastCtrl{};
+        static bool s_hasLastCtrl = false;
+        static uintptr_t s_lastCtrlController = 0;
+        static float s_pendingYaw = 0.0f;
+        static int s_pendingCount = 0;
+        if (s_lastCtrlController != controller)
+        {
+            s_hasLastCtrl = false;
+            s_lastCtrlController = controller;
+            s_pendingCount = 0;
+        }
         for (uint32_t offset : kControlRotationOffsets)
         {
             FRotator probe{};
@@ -383,10 +400,40 @@ namespace
             if (probe.Pitch == 0.0f && probe.Yaw == 0.0f &&
                 probe.Roll == 0.0f)
                 continue;
+            if (s_hasLastCtrl)
+            {
+                float dYaw = std::fabs(probe.Yaw - s_lastCtrl.Yaw);
+                if (dYaw > 180.0f)
+                    dYaw = 360.0f - dYaw;
+                const float dPitch =
+                    std::fabs(probe.Pitch - s_lastCtrl.Pitch);
+                if (dYaw > 60.0f && dPitch < 30.0f)
+                {
+                    // 只跳 yaw 不跳 pitch：单帧垃圾，要求连续两帧同值。
+                    if (s_pendingCount > 0 &&
+                        std::fabs(probe.Yaw - s_pendingYaw) < 10.0f)
+                    {
+                        ++s_pendingCount;
+                    }
+                    else
+                    {
+                        s_pendingYaw = probe.Yaw;
+                        s_pendingCount = 1;
+                    }
+                    if (s_pendingCount < 2)
+                        continue;
+                }
+            }
+            s_pendingCount = 0;
             rotation = probe;
             source = "ctrl";
             haveRotation = true;
             break;
+        }
+        if (haveRotation)
+        {
+            s_lastCtrl = rotation;
+            s_hasLastCtrl = true;
         }
         if (!haveRotation)
         {
@@ -403,7 +450,17 @@ namespace
                 rotation.Roll = 0.0f;
                 source = "view";
                 haveRotation = true;
+                s_lastCtrl = rotation;
+                s_hasLastCtrl = true;
             }
+        }
+        // v23: 全部候选都失败时沿用上一帧的有效旋转，绝不拿 yaw=0 去投影。
+        // yaw=0 表示朝 +X 轴，屏幕上所有实体都会塌到正前方。
+        if (!haveRotation && s_hasLastCtrl)
+        {
+            rotation = s_lastCtrl;
+            source = "hold";
+            haveRotation = true;
         }
 
         view.Location = Vector3(location.x, location.y, location.z + eyeHeight);

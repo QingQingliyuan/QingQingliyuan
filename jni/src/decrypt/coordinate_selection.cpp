@@ -19,6 +19,11 @@ SelectionResult Select(const SelectionInput &input, Mode mode) noexcept
     // 被改写的影响。A/B 候选放到后面兜底，避免直读值合法但整体偏移。
     if (mode == Mode::Automatic)
     {
+        // v24: RepMovement 优先于 ComponentToWorld。
+        // 对远端真人玩家，后者是陈旧值或被写成密文；
+        // 前者是服务端下发并经 OnRep 应用的位置。
+        if (input.repMovementValid && legacyValid(input.repMovement))
+            return {true, input.repMovement, Source::RepMovement};
         if (input.rootValid && legacyValid(input.rootPosition))
             return {true, input.rootPosition, Source::Root};
         if (input.meshValid && legacyValid(input.meshPosition))
@@ -61,6 +66,7 @@ const char *SourceName(Source source) noexcept
     case Source::Root: return "Root transform";
     case Source::Udp: return "UDP decrypt";
     case Source::Emu: return "外部模拟解密";
+    case Source::RepMovement: return "RepMovement (+0xB4)";
     }
     return "Unknown";
 }

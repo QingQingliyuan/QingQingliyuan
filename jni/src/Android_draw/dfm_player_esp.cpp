@@ -174,6 +174,14 @@ namespace
     };
     std::unordered_map<uintptr_t, LastActorPosition> g_lastActorPositions;
 
+// v24: RepMovement 读取统计。这三个计数直接回答
+// “远端真人的坐标到底密不密”。
+uint64_t g_repAttempted = 0;
+uint64_t g_repReadOk = 0;
+uint64_t g_repEncrypted = 0;
+uint64_t g_repValid = 0;
+uint64_t g_repEncryptedSeen = 0;
+
     float CandidateDistance(const Vector3 &a, const Vector3 &b)
     {
         const float dx = a.x - b.x;
@@ -184,8 +192,26 @@ namespace
 
     bool IsPlausibleDecryptedPosition(const Vector3 &position)
     {
-        return jojo::babao::IsValidCoordinate(
-            {position.x, position.y, position.z});
+        if (!jojo::babao::IsValidCoordinate(
+                {position.x, position.y, position.z}))
+            return false;
+        // v24: 拒掉“单一标量被当三元组读”的坐标。
+        // 真机日志里三个不同 actor 落在同一条直线上：
+        //   (-299.47,  299.47, -1105.47)   y == -x, z - x == -806
+        //   (-437.13,  437.13, -1243.13)
+        //   (-313.96,  313.96, -1119.96)
+        // 世界坐标不可能这样。这是步长/偏移错读的特征，
+        // 当坐标用会把所有实体投到同一个点。
+        const float ax = std::fabs(position.x);
+        const float ay = std::fabs(position.y);
+        if (ax > 1.0f && ay > 1.0f)
+        {
+            const float sum = std::fabs(position.x + position.y);
+            const float scale = std::max(ax, ay);
+            if (sum <= scale * 0.002f)
+                return false;  // y ≈ -x
+        }
+        return true;
     }
 
     // 「坐标解密」= 候选矩阵挑选：
@@ -200,6 +226,8 @@ namespace
         const Vector3 &meshPosition,
         bool rootValid,
         const Vector3 &rootPosition,
+        bool repValid,
+        const Vector3 &repPosition,
         const Vector3 &observer,
         Vector3 &out,
         JoJoCoordinates::Source &source)
@@ -210,12 +238,12 @@ namespace
             JoJoCoordinates::Source source = JoJoCoordinates::Source::None;
             float penalty = 0.0f;
         };
-        Candidate candidates[4]{};
+        Candidate candidates[5]{};
         size_t count = 0;
         const auto addCandidate =
             [&](const Vector3 &position, JoJoCoordinates::Source kind, float penalty)
         {
-            if (count >= 4 || !IsPlausibleDecryptedPosition(position))
+            if (count >= 5 || !IsPlausibleDecryptedPosition(position))
                 return;
             candidates[count++] = {position, kind, penalty};
         };
@@ -228,6 +256,10 @@ namespace
                                  snapshot.candidateB.y,
                                  snapshot.candidateB.z},
                          JoJoCoordinates::Source::CandidateB, 0.0f);
+        // v24: RepMovement 是远端真人玩家的权威坐标来源，
+        // ComponentToWorld 对他们不成立。给最低惩罚（负值）。
+        if (repValid)
+            addCandidate(repPosition, JoJoCoordinates::Source::RepMovement, -1000.0f);
         if (meshValid)
             addCandidate(meshPosition, JoJoCoordinates::Source::Mesh, 5000.0f);
         if (rootValid)
@@ -1060,6 +1092,46 @@ namespace
             }
         }
 
+        // v24: 远端真人玩家的坐标在 AActor::ReplicatedMovement(0x9C) 里的
+        // FRepMovement::Location(0x18)，带自己的 FEncHandler(+0xC)。
+        // 旧代码从来没读过它，所以远端玩家只能靠 ComponentToWorld
+        // —— 而那一块对远端是陈旧值或密文，画出来就挤在地图中间。
+        Vector3 repPosition{};
+        bool repValid = false;
+        bool repEncrypted = false;
+        uint16_t repIndex = 0xFFFF;
+        if (IsPointer(actor))
+        {
+            const bool repIndexOk = driver->read(
+                actor + Offset::RepMovement::LocationHandlerAbs,
+                &repIndex, sizeof(repIndex));
+            const bool repPosOk = driver->read(
+                actor + Offset::RepMovement::LocationAbs,
+                &repPosition, sizeof(repPosition));
+            repEncrypted = repIndexOk && repIndex != 0xFFFF;
+            // 密文就不能当坐标用；交给后续解密链路。
+            repValid = repPosOk && !repEncrypted &&
+                IsWorldVector(repPosition);
+            ++g_repAttempted;
+            g_repReadOk += repPosOk;
+            g_repEncrypted += repEncrypted;
+            g_repValid += repValid;
+            if (repEncrypted)
+            {
+                // 这是关键事实：远端真人的 EncHandler 不是 0xFFFF。
+                ++g_repEncryptedSeen;
+                if (g_repEncryptedSeen <= 8 ||
+                    (g_repEncryptedSeen % 256) == 0)
+                {
+                    std::printf("[rep] actor=0x%llX Index=0x%04X "
+                                "raw=(%.1f,%.1f,%.1f) 密文\n",
+                                static_cast<unsigned long long>(actor),
+                                static_cast<unsigned>(repIndex),
+                                repPosition.x, repPosition.y, repPosition.z);
+                }
+            }
+        }
+
         JoJoCoordinates::SelectionInput input{};
         input.snapshot = snapshot;
         input.observer = {observer.x, observer.y, observer.z};
@@ -1067,6 +1139,10 @@ namespace
         input.rootPosition = {rootTransform.Translation.x, rootTransform.Translation.y, rootTransform.Translation.z};
         input.meshValid = meshTranslationOk;
         input.rootValid = rootTranslationOk;
+        // v24: 远端真人玩家的坐标走 RepMovement。
+        // repValid 已在上面按 EncHandler 过滤过密文。
+        input.repMovementValid = repValid;
+        input.repMovement = {repPosition.x, repPosition.y, repPosition.z};
         // Original mode preserves the legacy relative-location fallback.
         if (mode == JoJoCoordinates::Mode::Original && !input.rootValid && rootPointerValid)
         {
@@ -1095,6 +1171,8 @@ namespace
                     component.Translation,
                     rootTransformPositionOk,
                     rootTransform.Translation,
+                    repValid,
+                    repPosition,
                     observer,
                     decrypted,
                     decryptedSource))

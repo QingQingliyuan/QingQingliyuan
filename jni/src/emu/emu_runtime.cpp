@@ -37,6 +37,9 @@ uint64_t g_lastDiscoveryMs = 0;
 uint64_t g_lastCoordMs = 0;
 uint64_t g_lastWarnMs = 0;
 uint64_t g_lastScanLogMs = 0;
+// v24: 密文状态与 enc 日志节流。
+bool g_componentEncrypted = false;
+uint64_t g_lastEncLogMs = 0;
 uint64_t g_lastWaitLogMs = 0;
 
 int g_candidates = 0;
@@ -44,6 +47,13 @@ bool g_probeOk = false;
 // v20: 解密模式（1=明文直读 / 2=桥仿真），面板直接用，不再每帧取锁。
 int g_mode = 0;
 bool g_plainLogged = false;
+// v23: 明文直读一旦成立就锁死。以前 component 明文偶尔读失败一次，
+// 下一轮 RunDiscovery 就掉进 96MB 桥扫描（日志里 136 次 init FAIL），
+// 每轮 0.5~1 秒，直接把 fps 从 65 拉到 0.8。现在只有 component 指针
+// 变化（重生/换人）才允许重新探测。
+bool g_plainLocked = false;
+uint64_t g_plainLockedComponent = 0;
+int g_plainSwapStreak = 0;
 // v18: 桥扫描连续失败计数。兜底扫描很贵（要读几十 MB 代码段），
 // 连续失败到阈值就停手，不再定时重扫，只在用户点「重新探测」时重来。
 int g_scanFailStreak = 0;
@@ -346,6 +356,57 @@ void RunDiscovery()
 	}
 	++g_probeAttempts;
 
+	// v24: 先把“这份 component 到底是密文还是明文”弄清楚。
+	// 旧代码直接读 +0x220 当世界坐标，从来不看 FEncHandler.Index；
+	// 真人那份 Index != 0xFFFF 时，读到的就是密文，投影出来全挤在地图中间。
+	{
+		CoordDecrypt::EncInfo enc{};
+		const bool encOk = CoordDecrypt::ReadEncInfo(g_component, enc);
+		CoordDecrypt::PipelineInfo pipe{};
+		const bool pipeOk = CoordDecrypt::ReadPipelineInfo(g_base, pipe);
+		const uint64_t nowMs = NowMs();
+		if (nowMs - g_lastEncLogMs >= 10000)
+		{
+			g_lastEncLogMs = nowMs;
+			if (encOk)
+			{
+				EMU_LOGI("[enc] component=0x%llX site=+0x%llX Index=0x%04X bEnc=%d flags=0x%02X %s"
+						 " | pipeline mode=%u decryptFn=0x%llX auxFn=0x%llX%s",
+						 static_cast<unsigned long long>(g_component),
+						 static_cast<unsigned long long>(enc.sourceOffset),
+						 static_cast<unsigned>(enc.index),
+						 static_cast<int>(enc.bEncrypted),
+						 static_cast<unsigned>(enc.flags),
+						 enc.index == 0xFFFF ? "明文" : "密文",
+						 static_cast<unsigned>(pipe.mode),
+						 static_cast<unsigned long long>(pipe.decryptFn),
+						 static_cast<unsigned long long>(pipe.auxFn),
+						 pipeOk ? "" : " (管线槽不可读)");
+			}
+			else
+			{
+				EMU_LOGW("[enc] component=0x%llX 读不到 FEncHandler（+0x238/+0x154/+0x16C 全失败）",
+						 static_cast<unsigned long long>(g_component));
+			}
+		}
+		// 密文就不能走明文直读，必须进解密链路。
+		g_componentEncrypted = encOk && enc.index != 0xFFFF;
+	}
+
+	// v23 P0: 明文模式已锁死且 component 没变 —— 直接返回，不读内存、
+	// 不扫段、不反汇编。这是把外部模拟解密从 0.8 FPS 拉回 60+ 的关键。
+	if (g_plainLocked && g_plainLockedComponent == g_component &&
+		!g_componentEncrypted)
+	{
+		g_probeOk = true;
+		g_mode = 1;
+		g_unicornReady = false;
+		g_paramsReady = true;
+		g_candidates = 0;
+		emu::SetLastError("-");
+		return;
+	}
+
 	// v20: 明文直读优先。component 的 +0x220/+0x148 就是世界坐标，能读就算
 	// 成功，直接跳过桥扫描 —— 100MB 扫段 + 反汇编正是 v19 每隔 10 s 卡一下、
 	// 候选 0 命中的来源。
@@ -366,6 +427,10 @@ void RunDiscovery()
 			g_v87Supported = false;
 			g_scanFailStreak = 0;
 			g_scanGivenUp = false;
+			// v23: 锁死明文模式。
+			// v24: 只有 FEncHandler.Index==0xFFFF 的 component 才允许锁明文直读。
+			g_plainLocked = !g_componentEncrypted;
+			g_plainLockedComponent = g_component;
 			emu::SetLastError("-");
 			const uint64_t plainNow = NowMs();
 			if (!g_plainLogged || plainNow - g_lastScanLogMs >= 30000)
@@ -632,6 +697,9 @@ void Tick(pid_t pid, uintptr_t libUE4)
 		g_component = 0;
 		g_componentAuto = false;
 		g_probeAttempts = 0;
+		g_plainLocked = false;
+		g_plainLockedComponent = 0;
+		g_plainSwapStreak = 0;
 		g_coordOk = 0;
 		g_coordFail = 0;
 		g_pacgaOk = 0;
@@ -674,6 +742,11 @@ void Tick(pid_t pid, uintptr_t libUE4)
 	}
 
 	const uint64_t now = NowMs();
+	// v23 P0: 明文模式（g_mode==1）不需要任何周期重扫。component 指针变化
+	// 由 TryRead 失败后自然触发一次 Probe，不靠定时器。
+	if (g_plainLocked && g_plainLockedComponent == g_component &&
+		!g_componentEncrypted)
+		return;
 	// 桥扫描要读几十 MB + 逐个跑 Unicorn，失败重试拉长到 10 s，避免卡渲染线程。
 	// v14：连续失败 3 次后拉长到 30 s；用户可在解密页点「重新探测」立即重试。
 	const uint64_t interval = g_probeOk
@@ -706,6 +779,9 @@ void Reset()
 	g_probeOk = false;
 	g_mode = 0;
 	g_plainLogged = false;
+	g_plainLocked = false;
+	g_plainLockedComponent = 0;
+	g_plainSwapStreak = 0;
 	g_unicornReady = false;
 	g_paramsReady = false;
 	g_coordOk = 0;
@@ -788,9 +864,28 @@ bool TryReadCoordinate(uint64_t component, float &x, float &y, float &z)
 	CoordDecrypt::Coordinate coordinate{};
 	if (!CoordDecrypt::TryRead(component, coordinate))
 	{
+		// v23: 明文模式锁定的 component 读不到了（重生/换人），
+		// 换成当前 actor 的 component 并解除锁，下一轮 Tick 只重探明文，
+		// 不会掉进桥扫描。
+		if (g_plainLocked && component != g_plainLockedComponent)
+		{
+			++g_plainSwapStreak;
+			if (g_plainSwapStreak >= 3)
+			{
+				g_plainSwapStreak = 0;
+				g_plainLocked = false;
+				g_plainLockedComponent = 0;
+				g_component = component;
+				g_componentAuto = true;
+				g_lastDiscoveryMs = 0;
+				EMU_LOGW("emu plain component 切换: 0x%llX（旧组件已失效，只重探明文）",
+						 static_cast<unsigned long long>(component));
+			}
+		}
 		++g_coordFail;
 		return false;
 	}
+	g_plainSwapStreak = 0;
 	if (!std::isfinite(coordinate.x) || !std::isfinite(coordinate.y) ||
 		!std::isfinite(coordinate.z))
 	{

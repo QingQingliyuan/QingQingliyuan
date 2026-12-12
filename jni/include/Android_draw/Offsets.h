@@ -221,6 +221,32 @@ namespace Offset {
         constexpr uintptr_t EvacRefActor = 0x348;           // UDFMEvacRefMapIconViewController::EvacRefActor
     }
 
+    // v24: AActor::ReplicatedMovement（FRepMovement，Size 0x38）
+    // 远端玩家（真人）的权威坐标在这里，不在 ComponentToWorld —— 后者只对
+    // 本地模拟的 actor（自己/人机）成立。逆向确认：
+    //   OnRep_ReplicatedMovement @ 0x1043f744
+    //   0x1043f71c: add x0, x0, #0x9c ; ret     <- 访问器直接返回 actor+0x9C
+    //   0x1043f7d4: ldr w9,[x0,#8] / str w9,[x8,#0x114]
+    //   0x1043f7dc: add x11,x8,#0x10c  <- LinearVelocity(0xC) @ +0x0C, Location @ +0x18
+    // 布局（SDK_Structs.hpp FRepMovement）：
+    //   +0x00 LinearVelocity(FVector 0xC)
+    //   +0x0C AngularVelocity(FVector 0xC)
+    //   +0x18 Location(FEncVector 0x10)  <- X/Y/Z + EncHandler(+0xC)
+    //   +0x28 Rotation(FRotator 0xC)
+    //   +0x34 bSimulatedPhysicSleep / bRepPhysics / 量化枚举
+    namespace RepMovement {
+        constexpr uintptr_t Offset = 0x9C;                  // AActor::ReplicatedMovement
+        constexpr uintptr_t LinearVelocity = 0x00;          // FVector
+        constexpr uintptr_t AngularVelocity = 0x0C;         // FVector
+        constexpr uintptr_t Location = 0x18;                // FEncVector
+        constexpr uintptr_t LocationHandler = 0x24;         // FEncHandler (Location + 0xC)
+        constexpr uintptr_t Rotation = 0x28;                // FRotator
+        constexpr uintptr_t Flags = 0x34;                   // bRepPhysics bit1 等
+        // 常用绝对偏移，省一次加法
+        constexpr uintptr_t LocationAbs = 0xB4;             // 0x9C + 0x18
+        constexpr uintptr_t LocationHandlerAbs = 0xC0;      // 0x9C + 0x24
+    }
+
     namespace Connection {
         constexpr uintptr_t LocalPlayerState = 0x390;       // APawn::PlayerState (Class.cpp:1767)
         inline uintptr_t FireComponent = 0x1020;            // Pawn -> Blackboard

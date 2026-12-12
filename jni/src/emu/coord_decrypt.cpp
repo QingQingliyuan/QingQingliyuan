@@ -69,7 +69,30 @@ constexpr size_t kDumpPageSize = 4096;
 // 把 (1,1,1) 这类缩放/单位向量排除掉。
 // 以前没有任何一条链路自证，假候选跑通也能被当成成功；现在用明文坐标
 // 当裁判，容差 1.5% 或 64 单位（地图 800k 量级下已经很宽）。
-constexpr uint64_t kPlainPosOffsets[] = {0x220, 0x148};
+// v24: 坐标偏移必须和它的 FEncHandler 成对出现。
+//   ComponentToWorld(0x210) 是 FEncTransform(0x30)：
+//     +0x210 FQuat / +0x220 FVector translation / +0x22C FVector scale
+//     +0x238 FEncHandler
+//   FEncVector(0x10)：
+//     +0x000 X,Y,Z / +0x00C FEncHandler
+// 旧代码只读 +0x220/+0x148 就当世界坐标，完全没看 Index。
+// 真人那份 Index != 0xFFFF 时那三个 float 是密文，被直接丢进 W2S，
+// 画出来就是「方框存在但全挤在地图中间」。
+struct PlainSite
+{
+	uint64_t posOffset;
+	uint64_t handlerOffset;
+};
+constexpr PlainSite kPlainSites[] = {
+	{0x220, 0x238},
+	{0x148, 0x154},
+	// 部分 Actor 把 ComponentToWorld 副本放在 0x160（dump 里出现过第二份）
+	{0x160, 0x16C},
+};
+constexpr uint16_t kEncIndexPlain = 0xFFFF;
+// 同一 component 连续这么多次读到密文就不再刷日志。
+uint64_t g_encCipherComponent = 0;
+uint64_t g_encCipherHits = 0;
 constexpr float kPlainPosMinMagnitude = 1000.0f;
 constexpr float kPlainPosToleranceRatio = 0.015f;
 constexpr float kPlainPosToleranceAbs = 64.0f;
@@ -101,6 +124,15 @@ struct DecryptContext
 	uint64_t plainComponent = 0;
 	Coordinate lastPlain{};
 	uint64_t lastPlainFrame = 0;
+	// v23: 桥扫描（96MB 扫段 + 反汇编）只允许在后台 Probe 里跑。
+	// 渲染线程的 TryRead 一旦踩进去，就是日志里 136 次 init FAIL、
+	// 76 秒里每次 0.56 秒、fps 掉到 0.8 的根因。
+	bool heavyScanAllowed = false;
+	// v23: 同帧同 component 只读一次明文，避免 50 个 actor × 2 次 pread/帧。
+	uint64_t cacheComponent = 0;
+	uint64_t cacheFrame = 0;
+	Coordinate cacheCoord{};
+	bool cacheValid = false;
 };
 
 struct DecryptSlot
@@ -151,10 +183,29 @@ bool ReadPlainPosition(uint64_t component, Coordinate &out)
 {
 	if (!IsPointer(component))
 		return false;
-	for (uint64_t offset : kPlainPosOffsets)
+	for (const PlainSite &site : kPlainSites)
 	{
+		// v24: 先读 EncHandler.Index。!= 0xFFFF 说明这一份是密文，
+		// 那三个 float 不是世界坐标，直接跳过 —— 不能拿去投影。
+		uint16_t index = kEncIndexPlain;
+		if (!ReadMemory(component + site.handlerOffset, &index, sizeof(index)))
+			continue;
+		if (index != kEncIndexPlain)
+		{
+			++g_encCipherHits;
+			if (g_encCipherComponent != component ||
+				g_encCipherHits == 1 || (g_encCipherHits % 256) == 0)
+			{
+				g_encCipherComponent = component;
+				std::printf("[enc] component=0x%llX site=+0x%llX Index=0x%04X 密文，跳过明文直读\n",
+							static_cast<unsigned long long>(component),
+							static_cast<unsigned long long>(site.posOffset),
+							static_cast<unsigned>(index));
+			}
+			continue;
+		}
 		Coordinate value{};
-		if (!ReadMemory(component + offset, &value, sizeof(value)))
+		if (!ReadMemory(component + site.posOffset, &value, sizeof(value)))
 			continue;
 		if (!IsFiniteCoordinate(value))
 			continue;
@@ -855,6 +906,11 @@ bool EnsureInitialized(uint64_t component)
 	}
 	if (g_context.unicornReady && g_context.paramsReady)
 		return true;
+	// v23: 桥扫描是重活（96MB 扫段 + 1258 万 slot + 反汇编）。
+	// 只允许后台 Probe 触发；渲染线程的 TryRead 走到这里直接返回 false，
+	// 让本帧跳过这个 actor，而不是把渲染线程卡 0.5~1 秒。
+	if (!g_context.heavyScanAllowed)
+		return false;
 	if (!IsPointer(g_context.libUE4))
 	{
 		std::printf("[bridge] init FAIL: libUE4 invalid 0x%llX\n",
@@ -955,14 +1011,28 @@ bool TryRead(uint64_t component, Coordinate &out)
 	std::lock_guard<std::mutex> lock(g_mutex);
 	if (!g_context.enabled || !IsPointer(component))
 		return false;
+	// v23: 同帧同 component 的明文读结果直接复用。50 个 actor 每帧各读 2 次
+	// pread64 在 1 FPS 时是 100 次/秒，叠上桥扫描就是压死渲染线程的最后一根。
+	if (g_context.cacheValid &&
+		g_context.cacheComponent == component &&
+		g_context.cacheFrame == g_context.frame)
+	{
+		out = g_context.cacheCoord;
+		return true;
+	}
 	// v20: 明文快路径。v17/v18/v19 三轮里桥路径 0 命中（新版 libUE4 没有
 	// 「+0xA0 存解密入口」的桥对象），而 component 的 +0x220/+0x148 本来就是
 	// 明文世界坐标。先直读，读不到才退回仿真。
 	if (ReadPlainPositionTracked(component, out, g_context.frame))
 	{
 		g_context.plainReady = true;
+		g_context.cacheComponent = component;
+		g_context.cacheFrame = g_context.frame;
+		g_context.cacheCoord = out;
+		g_context.cacheValid = true;
 		return true;
 	}
+	g_context.cacheValid = false;
 	if (!g_context.paramsReady && !EnsureInitialized(component))
 		return false;
 
@@ -1294,6 +1364,9 @@ bool Probe(uint64_t libUE4, uint64_t component)
 	g_context.enabled = true;
 	g_context.libUE4 = libUE4;
 	++g_context.frame;
+	// v23: Probe 是后台线程的入口，只有这里放开桥扫描。
+	g_context.heavyScanAllowed = true;
+	g_context.cacheValid = false;
 	// v20: 明文可读就算 Probe 成功，不再跑 100MB 扫段 + 反汇编。
 	if (IsPointer(component))
 	{
@@ -1304,10 +1377,61 @@ bool Probe(uint64_t libUE4, uint64_t component)
 			g_context.plainComponent = component;
 			g_context.lastPlain = plain;
 			g_context.lastPlainFrame = g_context.frame;
+			// v23: 明文命中也要收回扫描权限，否则后续 TryRead 里
+			// EnsureInitialized 仍会走桥扫描。
+			g_context.heavyScanAllowed = false;
 			return true;
 		}
 	}
-	return EnsureInitialized(component);
+	const bool ready = EnsureInitialized(component);
+	// 扫描结束立刻收回权限：之后的 TryRead 永远只读明文/缓存。
+	g_context.heavyScanAllowed = false;
+	return ready;
+}
+
+// v24: 只读探针。不依赖 Unicorn / 桥链路，任何时候都能调。
+bool ReadEncInfo(uint64_t component, EncInfo &info)
+{
+	info = {};
+	if (!IsPointer(component))
+		return false;
+	for (const PlainSite &site : kPlainSites)
+	{
+		EncInfo probe{};
+		probe.sourceOffset = site.posOffset;
+		if (!ReadMemory(component + site.handlerOffset, &probe.index,
+						sizeof(probe.index)))
+			continue;
+		probe.readOk = true;
+		if (!ReadMemory(component + site.handlerOffset + 2, &probe.bEncrypted,
+						sizeof(probe.bEncrypted)))
+			probe.bEncrypted = 0;
+		if (!ReadMemory(component + site.handlerOffset + 3, &probe.flags,
+						sizeof(probe.flags)))
+			probe.flags = 0;
+		info = probe;
+		return true;
+	}
+	return false;
+}
+
+// v24: 读运行时解密管线全局槽。
+// libUE4 + 0x200beb68 = MODE，+0x200beb60 = 解密函数指针，
+// +0x200bebb8 = 另一个注册原语。
+// 这三个才是 DecVector(0x11cecb20) 真正依赖的东西。
+bool ReadPipelineInfo(uint64_t libUE4, PipelineInfo &info)
+{
+	info = {};
+	if (!IsPointer(libUE4))
+		return false;
+	if (!ReadMemory(libUE4 + 0x200beb68, &info.mode, sizeof(info.mode)))
+		return false;
+	if (!ReadMemory(libUE4 + 0x200beb60, &info.decryptFn, sizeof(info.decryptFn)))
+		info.decryptFn = 0;
+	if (!ReadMemory(libUE4 + 0x200bebb8, &info.auxFn, sizeof(info.auxFn)))
+		info.auxFn = 0;
+	info.readOk = true;
+	return true;
 }
 
 bool GetDebugInfo(DebugInfo &info)
