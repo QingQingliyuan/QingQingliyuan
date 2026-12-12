@@ -60,13 +60,17 @@ constexpr uint64_t kAnalysisWindowForward = 128ULL * 1024ULL;
 constexpr size_t kDumpPageSize = 4096;
 
 // v19: 闭环自证。
-// component dump 实测：+0x220 / +0x180 是 ComponentToWorld.Translation
-// （明文 -357k/+769k/+16797，与游戏世界坐标同量级），+0x148/+0x168 是
-// 同一对象的密文对。也就是说“解密结果”必须落在 ComponentToWorld 附近，
-// 否则这条链路（桥对象 + key offset + ring/index 表达式）一定是错的。
+// component dump 实测（0x745DC1CA00）：
+//   +0x148: 20 81 AE C8 / 00 F6 3B 49 / 00 3A 83 46 = (-357.4k, +769.4k, +16.8k)
+//   +0x220: 同一组三浮点（ComponentToWorld.Translation 的副本）
+//   +0x180: 00 00 80 3F ×3 = (1,1,1)，是 RelativeScale3D，不是坐标
+//   +0x168: 不是对齐的 12 字节三元组
+// 所以只认 +0x220 与 +0x148，并且要求至少一个分量 > 1000，
+// 把 (1,1,1) 这类缩放/单位向量排除掉。
 // 以前没有任何一条链路自证，假候选跑通也能被当成成功；现在用明文坐标
 // 当裁判，容差 1.5% 或 64 单位（地图 800k 量级下已经很宽）。
-constexpr uint64_t kPlainPosOffsets[] = {0x220, 0x180, 0x168, 0x148};
+constexpr uint64_t kPlainPosOffsets[] = {0x220, 0x148};
+constexpr float kPlainPosMinMagnitude = 1000.0f;
 constexpr float kPlainPosToleranceRatio = 0.015f;
 constexpr float kPlainPosToleranceAbs = 64.0f;
 // 连续多少次“和明文对不上”就判定当前链路是假的并丢弃缓存。
@@ -148,9 +152,11 @@ bool ReadPlainPosition(uint64_t component, Coordinate &out)
 			continue;
 		if (!IsFiniteCoordinate(value))
 			continue;
-		// 世界坐标量级：地图 800k 级，允许小范围（局部坐标系）但不允许全 0。
-		const float mag = std::fabs(value.x) + std::fabs(value.y) + std::fabs(value.z);
-		if (mag < 1.0f)
+		// 世界坐标量级：地图 800k 级。用最大分量而不是求和，
+		// 避免 (1,1,1) 这种缩放向量混进来。
+		const float mag = std::max(std::fabs(value.x),
+								  std::max(std::fabs(value.y), std::fabs(value.z)));
+		if (mag < kPlainPosMinMagnitude)
 			continue;
 		out = value;
 		return true;
