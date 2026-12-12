@@ -1,0 +1,136 @@
+// ============================================================================
+//  udp_pipeline.h —— UDP 解密管线（抓包 → 取密钥 → 解密 → 记录）
+//
+//  三种解密方式并列，互不替代：
+//    1. 内存直读 + 候选校验（原有，坐标解密）
+//    2. UDP 解密（大肥鱼粥 4.9 的方式，本文件）
+//    3. 关闭
+//
+//  管线每帧最多做一次（由渲染线程调用，无后台线程）：
+//    Tick(pid)
+//      ├─ 首次：driver->udp_capture_init(pid)（TwT 驱动 kprobe hook）
+//      ├─ driver->udp_capture_read(...)  取一批 twt_udp_cap_packet
+//      ├─ 攒够 ≥1 个 0x00000B00 样本包后 Harvest 一次密钥
+//      └─ 逐包 Decoder::Decode，成功的进统计与最近消息环
+//
+//  密钥来源不可静态确定（libapollo 运行时对象链），所以这里：
+//    - 先试环境变量 DFM_SGAME_PAYLOAD_KEY
+//    - 再试 libapollo 对象链 + 样本包校验
+//    - 都失败就如实报「未取到密钥」，不伪造坐标
+// ============================================================================
+#pragma once
+
+#include "decrypt/udp_key_provider.h"
+#include "decrypt/udp_packet_decoder.h"
+#include "driver/twt_udp_capture.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <vector>
+
+namespace jojo::udp
+{
+
+enum class PipelineState
+{
+    Idle = 0,       // 未开启
+    NoDriver,       // TwT 驱动不可用
+    NoGame,         // 没有目标 pid
+    WaitingData,    // 已开抓包，还没收到包
+    NeedKey,        // 有包，但密钥没取到
+    Decoding,       // 正常解密
+};
+
+const char *StateName(PipelineState state) noexcept;
+
+struct PipelineStats
+{
+    PipelineState state = PipelineState::Idle;
+    std::uint64_t ticks = 0;
+    std::uint64_t packets_seen = 0;     // 从驱动读到的 UDP 包总数
+    std::uint64_t packets_magic = 0;    // 其中带 0x00000B00 头的
+    std::uint64_t decoded = 0;          // 成功解出 0x40A/0x40B
+    std::uint64_t decoded_a = 0;
+    std::uint64_t decoded_b = 0;
+    std::uint64_t decoded_bytes = 0;
+    std::uint64_t inflate_hits = 0;     // 走过 deflate 的
+    std::uint64_t key_attempts = 0;
+    std::uint64_t key_candidates = 0;   // 对象链上收集到的候选密钥数
+    std::uint64_t key_nodes = 0;        // 对象链遍历过的节点数
+    std::uint64_t chain_container = 0;  // apollo+0x77C460 解出的容器
+    std::uint64_t chain_first = 0;      // 容器 +0x18 首节点
+    std::uint64_t chain_count = 0;      // 容器 +0x30 + 1
+    std::uint64_t chain_strict = 0;     // 通过 RTTI 三段校验的候选
+    std::uint64_t chain_relaxed = 0;    // 仅靠字段判据的候选
+    std::uint64_t last_packet_len = 0;
+    std::uint32_t last_type = 0;
+    std::uint32_t last_stream = 0;
+    std::uint32_t last_records = 0;
+    KeySource key_source = KeySource::None;
+    jojo::twt::Stats capture{};
+    bool capture_twt = false;           // 抓包后端：true=TwT，false=DFM 主 fd
+    bool capture_bound = false;         // 是否 bind 到具体 socket
+    std::int32_t capture_fd = -1;       // 绑定的游戏 UDP socket fd（-1=没找到）
+};
+
+// 一条已解出的消息（保留完整明文，坐标解析要用记录体，不能只留头部）
+struct Message
+{
+    std::uint32_t type = 0;
+    std::uint32_t stream_id = 0;
+    std::uint32_t record_count = 0;
+    bool compressed = false;
+    std::uint64_t ts_ns = 0;
+    std::vector<std::uint8_t> head; // 前 64 字节（调试/UI 用）
+    std::vector<std::uint8_t> body; // 完整明文（0x2CA4 头 + 记录体）
+};
+
+class Pipeline
+{
+public:
+    // 每帧调一次；开启时返回 true。thread-safe。
+    bool Tick(std::int32_t game_pid);
+
+    void Stop();
+    bool Running() const;
+
+    PipelineStats GetStats() const;
+    std::vector<Message> SnapshotMessages(std::size_t max_count) const;
+    // 只把 ts_ns > since_ts_ns 的新消息交给回调，不复制 body。
+    // 回调在持锁期间执行，必须轻量、不得再次进入本管线。
+    std::size_t DrainNew(std::uint64_t &since_ts_ns,
+                         const std::function<void(const Message &)> &fn) const;
+    void ResetCounters();
+
+    // 手动注入密钥（调试用）：32 位 hex
+    bool SetKeyHex(const char *hex32);
+    bool HasKey() const;
+
+    // 供离线复算/单元测试：直接喂一个包
+    Outcome Feed(const std::uint8_t *data, std::size_t size);
+
+private:
+    // 调用方必须已持有 mutex_
+    Outcome FeedLocked(const std::uint8_t *data, std::size_t size);
+
+    mutable std::mutex mutex_;
+    KeyProvider keys_;
+    std::deque<Message> messages_;
+    std::vector<std::vector<std::uint8_t>> samples_;
+    PipelineStats stats_{};
+    std::int32_t active_pid_ = 0;
+    bool running_ = false;
+    bool key_ready_ = false;
+    bool harvest_tried_ = false;
+    std::uint64_t last_harvest_tick_ = 0;
+    std::uint64_t last_bind_tick_ = 0;
+    bool bind_ok_ = false;
+    std::vector<jojo::twt::UdpCapPacket> read_buffer_;
+};
+
+Pipeline &SharedPipeline();
+
+} // namespace jojo::udp

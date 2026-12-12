@@ -1,0 +1,557 @@
+#include "draw.h"
+
+#include "Android_draw/Offsets.h"
+#include "dfm_esp_runtime.h"
+#include "dfm_loot_esp.h"
+#include "dfm_player_esp.h"
+#include "driver/driver.h"
+#include "decrypt/udp_pipeline.h"
+#include "emu/emu_log.h"
+#include "world_locator.h"
+
+#include <atomic>
+#include <chrono>
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+#include <dirent.h>
+#include <cstdlib>
+#include <thread>
+
+namespace
+{
+
+constexpr const char *kGamePackage = "com.tencent.tmgp.dfm";
+constexpr std::uintptr_t kMinGamePointer = 0x0000001000000000ULL;
+constexpr std::uintptr_t kMaxGamePointer = 0x0000FFFFFFFFFFFFULL;
+
+bool IsGamePointer(std::uintptr_t value)
+{
+    return value >= kMinGamePointer &&
+           value <= kMaxGamePointer;
+}
+
+bool IsDecimalName(const char *name)
+{
+    if (!name || *name == '\0')
+        return false;
+    for (const char *cursor = name; *cursor != '\0'; ++cursor)
+    {
+        if (*cursor < '0' || *cursor > '9')
+            return false;
+    }
+    return true;
+}
+
+bool HasExactCmdline(pid_t pid, const char *expected)
+{
+    char path[64]{};
+    std::snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
+    FILE *file = std::fopen(path, "rb");
+    if (!file)
+        return false;
+
+    char command[256]{};
+    const std::size_t length =
+        std::fread(command, 1, sizeof(command) - 1, file);
+    std::fclose(file);
+    command[length] = '\0';
+    return std::strcmp(command, expected) == 0;
+}
+
+pid_t FindGameProcessWithUe4(std::uintptr_t &ue4,
+                             std::uintptr_t &tersafe)
+{
+    ue4 = 0;
+    tersafe = 0;
+    if (!driver)
+        return 0;
+
+    DIR *directory = ::opendir("/proc");
+    if (!directory)
+        return 0;
+
+    pid_t selected = 0;
+    std::uintptr_t selectedUe4 = 0;
+    std::uintptr_t selectedTersafe = 0;
+    while (dirent *entry = ::readdir(directory))
+    {
+        if (!IsDecimalName(entry->d_name))
+            continue;
+        const pid_t candidate =
+            static_cast<pid_t>(std::strtol(entry->d_name, nullptr, 10));
+        if (candidate <= 0 || !HasExactCmdline(candidate, kGamePackage))
+            continue;
+
+        const std::uintptr_t candidateUe4 =
+            driver->get_module_base_process(candidate, "libUE4.so");
+        if (!IsGamePointer(candidateUe4))
+            continue;
+
+        const std::uintptr_t candidateTersafe =
+            driver->get_module_base_process(candidate, "libtersafe.so");
+        if (selected == 0 || candidate > selected)
+        {
+            selected = candidate;
+            selectedUe4 = candidateUe4;
+            selectedTersafe = candidateTersafe;
+        }
+    }
+    ::closedir(directory);
+
+    ue4 = selectedUe4;
+    tersafe = selectedTersafe;
+    return selected;
+}
+
+} // namespace
+
+pid_t game_pid = 0;
+uintptr_t libUE4 = 0;
+uintptr_t libtersafe = 0;
+uintptr_t GName = 0;
+Config config;
+
+namespace
+{
+char g_gameStatus[160] = "尚未探测游戏";
+
+void SetGameStatus(const char *status)
+{
+    if (!status)
+        status = "unknown";
+    std::snprintf(
+        g_gameStatus,
+        sizeof(g_gameStatus),
+        "%s",
+        status);
+}
+
+// ---- GWorld 自扫描：偏移失效时后台扫 libUE4 的全局槽，找到后写盘复用 ----
+std::atomic<uintptr_t> g_worldScanOffset{0};
+std::atomic<bool> g_worldScanRunning{false};
+std::atomic<long long> g_worldScanLastMs{0};
+// ---- 本赛季：GWorld 无静态偏移，用 FUObjectArray 枚举直接拿 UWorld* ----
+std::atomic<uintptr_t> g_worldDirect{0};
+std::atomic<bool> g_objectsScanRunning{false};
+std::atomic<long long> g_objectsScanLastMs{0};
+std::atomic<long long> g_worldValidateMs{0};
+
+long long SteadyNowMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+const char *const kWorldOffsetFiles[] = {
+    "/sdcard/JoJo_gworld.txt",
+    "/data/adb/AXIOM/config/jojo_gworld.txt",
+};
+
+void LoadWorldOffsetOverride()
+{
+    static bool loaded = false;
+    if (loaded)
+        return;
+    loaded = true;
+
+    for (const char *path : kWorldOffsetFiles)
+    {
+        FILE *file = std::fopen(path, "r");
+        if (!file)
+            continue;
+        char text[64]{};
+        const size_t n = std::fread(text, 1, sizeof(text) - 1, file);
+        std::fclose(file);
+        text[n] = '\0';
+        char *end = nullptr;
+        const unsigned long long value = std::strtoull(text, &end, 0);
+        if (end == text || value < 0x100000ULL || value > 0x10000000ULL)
+        {
+            EMU_LOGW("GWorld 偏移文件 %s 内容无效: \"%s\"", path, text);
+            continue;
+        }
+        Offset::Module::GWorld = static_cast<uintptr_t>(value);
+        EMU_LOGI("GWorld 偏移载入: 0x%llX (from %s)",
+                 static_cast<unsigned long long>(Offset::Module::GWorld), path);
+        return;
+    }
+}
+
+void SaveWorldOffsetOverride(uintptr_t offset)
+{
+    for (const char *path : kWorldOffsetFiles)
+    {
+        FILE *file = std::fopen(path, "w");
+        if (!file)
+            continue;
+        std::fprintf(file, "0x%llX\n", static_cast<unsigned long long>(offset));
+        std::fclose(file);
+        EMU_LOGI("GWorld 偏移已保存: %s", path);
+        return;
+    }
+    EMU_LOGW("GWorld 偏移保存失败：两个路径都不可写");
+}
+
+void StartWorldScan(pid_t pid, uintptr_t ue4)
+{
+    if (g_worldScanRunning.exchange(true))
+        return;
+
+    EMU_LOGI("GWorld 自扫描启动: pid=%d libUE4=0x%llX（后台线程）",
+             static_cast<int>(pid),
+             static_cast<unsigned long long>(ue4));
+
+    std::thread worker([pid, ue4]() {
+        jojo::WorldSlot hits[3]{};
+        uintptr_t moduleEnd = 0;
+        char detail[512]{};
+        const int count = jojo::FindGWorldSlots(pid, ue4, hits, 3, &moduleEnd,
+                                                detail, sizeof(detail));
+        if (count > 0)
+        {
+            EMU_LOGI("world-scan HIT: %s", detail);
+            const uintptr_t offset = hits[0].slot - ue4;
+            g_worldScanOffset.store(offset);
+            SaveWorldOffsetOverride(offset);
+            EMU_LOGI("world-scan apply: GWorld=0x%llX slot=0x%llX world=0x%llX "
+                     "plOff=0x%X ownOff=0x%X score=%d",
+                     static_cast<unsigned long long>(offset),
+                     static_cast<unsigned long long>(hits[0].slot),
+                     static_cast<unsigned long long>(hits[0].world),
+                     hits[0].levelOffset,
+                     hits[0].ownerOffset,
+                     hits[0].score);
+        }
+        else
+        {
+            EMU_LOGW("world-scan MISS: %s", detail);
+        }
+        g_worldScanLastMs.store(SteadyNowMs());
+        g_worldScanRunning.store(false);
+    });
+    worker.detach();
+}
+
+void StartObjectsScan(pid_t pid, uintptr_t ue4)
+{
+    if (g_objectsScanRunning.exchange(true))
+        return;
+
+    const uintptr_t arrayOffset = Offset::Module::GUObject;
+    EMU_LOGI("GObjects 枚举启动: pid=%d libUE4=0x%llX UObjectArray=0x%llX（后台线程）",
+             static_cast<int>(pid),
+             static_cast<unsigned long long>(ue4),
+             static_cast<unsigned long long>(arrayOffset));
+
+    std::thread worker([pid, ue4, arrayOffset]() {
+        char detail[512]{};
+        uintptr_t world = 0;
+        if (arrayOffset != 0)
+        {
+            world = jojo::FindWorldViaObjects(pid, ue4, ue4 + 0x40000000ULL,
+                                              arrayOffset, detail, sizeof(detail));
+        }
+        else
+        {
+            std::snprintf(detail, sizeof(detail), "UObjectArray 偏移为 0");
+        }
+
+        char check[256]{};
+        if (world != 0 &&
+            jojo::ValidateWorld(pid, world, check, sizeof(check)))
+        {
+            EMU_LOGI("objects-scan HIT: %s | %s", detail, check);
+            g_worldDirect.store(world);
+            g_worldValidateMs.store(SteadyNowMs());
+        }
+        else
+        {
+            if (world != 0)
+                EMU_LOGW("objects-scan 命中但校验失败 world=0x%llX: %s",
+                         static_cast<unsigned long long>(world), check);
+            else
+                EMU_LOGW("objects-scan MISS: %s", detail);
+            // GObjects 失败 -> 退到模块全局槽扫描（不依赖任何静态偏移）
+            StartWorldScan(pid, ue4);
+        }
+        g_objectsScanLastMs.store(SteadyNowMs());
+        g_objectsScanRunning.store(false);
+    });
+    worker.detach();
+}
+}
+
+uintptr_t game_world()
+{
+    if (game_pid <= 0)
+        return g_worldDirect.load();
+
+    const uintptr_t world = g_worldDirect.load();
+    if (world == 0)
+        return 0;
+
+    const long long now = SteadyNowMs();
+    if (now - g_worldValidateMs.load() < 1000)
+        return world;
+
+    char detail[256]{};
+    if (!jojo::ValidateWorld(game_pid, world, detail, sizeof(detail)))
+    {
+        EMU_LOGW("game_world 校验失败，作废指针: %s", detail);
+        g_worldDirect.store(0);
+        return 0;
+    }
+    g_worldValidateMs.store(now);
+    return world;
+}
+
+void init_game()
+{
+    LoadWorldOffsetOverride();
+
+    DFMEspRuntime::Reset();
+    DFMPlayerEsp::Reset();
+
+    game_pid = 0;
+    libUE4 = 0;
+    libtersafe = 0;
+    GName = 0;
+
+    SetGameStatus("开始探测游戏");
+
+    if (!driver)
+    {
+        SetGameStatus("driver为空");
+        return;
+    }
+
+    const char *const backend = driver->backend_name();
+    EMU_LOGI("init_game: backend=%s dfm=%s",
+             backend,
+             driver->is_kernel_driver_connected() ? "connected" : "not-connected");
+
+    std::uintptr_t ue4 = 0;
+    std::uintptr_t tersafe = 0;
+    pid_t pid = FindGameProcessWithUe4(ue4, tersafe);
+    if (pid <= 0)
+    {
+        /* Keep the original driver lookup as a fallback for restricted /proc. */
+        pid = driver->get_pid(kGamePackage);
+        if (pid > 0)
+        {
+            ue4 = driver->get_module_base_process(pid, "libUE4.so");
+            tersafe =
+                driver->get_module_base_process(pid, "libtersafe.so");
+        }
+    }
+    if (pid <= 0)
+    {
+        std::snprintf(
+            g_gameStatus,
+            sizeof(g_gameStatus),
+            "未找到游戏进程（%s）",
+            backend);
+        EMU_LOGW("init_game FAIL: 未找到 %s 进程 (backend=%s)", kGamePackage, backend);
+        return;
+    }
+
+    EMU_LOGI("init_game: pid=%d libUE4=0x%llX libtersafe=0x%llX",
+             static_cast<int>(pid),
+             static_cast<unsigned long long>(ue4),
+             static_cast<unsigned long long>(tersafe));
+
+    if (!IsGamePointer(ue4))
+    {
+        SetGameStatus("libUE4基址无效");
+        EMU_LOGW("init_game FAIL: libUE4 基址无效 0x%llX (pid=%d backend=%s)",
+                 static_cast<unsigned long long>(ue4),
+                 static_cast<int>(pid),
+                 backend);
+        return;
+    }
+
+    // read_process 已经带目标 PID，不依赖当前 initialize 状态；
+    // 这里同时初始化默认读写路径，兼容旧版 Paradise 驱动实现。
+    driver->initialize(pid);
+
+    const uintptr_t scannedOffset = g_worldScanOffset.load();
+    if (scannedOffset != 0 && Offset::Module::GWorld != scannedOffset)
+    {
+        Offset::Module::GWorld = scannedOffset;
+        EMU_LOGI("应用自扫描 GWorld 偏移: 0x%llX",
+                 static_cast<unsigned long long>(scannedOffset));
+    }
+
+    // 本赛季 GWorld 无静态偏移，World 解析优先级：
+    //   1) 已知/缓存 GWorld 槽（磁盘缓存 JoJo_gworld.txt 或 SDK 给出偏移时）
+    //   2) FUObjectArray 枚举直接拿到的 UWorld*（g_worldDirect）
+    //   3) 后台：GObjects 枚举 -> 失败再退模块全局槽扫描（都不依赖静态偏移）
+    uintptr_t world = 0;
+    char worldDetail[256]{};
+
+    if (Offset::Module::GWorld != 0)
+    {
+        bool worldRead = driver->read_process(
+            pid,
+            ue4 + Offset::Module::GWorld,
+            &world,
+            sizeof(world));
+        if (worldRead && IsGamePointer(world) &&
+            jojo::ValidateWorld(pid, world, worldDetail, sizeof(worldDetail)))
+        {
+            EMU_LOGI("GWorld 槽命中: off=0x%llX %s",
+                     static_cast<unsigned long long>(Offset::Module::GWorld),
+                     worldDetail);
+        }
+        else
+        {
+            EMU_LOGW("GWorld 槽未通过: off=0x%llX read=%d world=0x%llX %s",
+                     static_cast<unsigned long long>(Offset::Module::GWorld),
+                     worldRead ? 1 : 0,
+                     static_cast<unsigned long long>(world),
+                     worldDetail);
+            world = 0;
+        }
+    }
+
+    if (world == 0)
+    {
+        const uintptr_t direct = g_worldDirect.load();
+        if (direct != 0)
+        {
+            if (jojo::ValidateWorld(pid, direct, worldDetail, sizeof(worldDetail)))
+            {
+                world = direct;
+                EMU_LOGI("GObjects World 命中: %s", worldDetail);
+            }
+            else
+            {
+                EMU_LOGW("GObjects World 已失效: %s", worldDetail);
+                g_worldDirect.store(0);
+            }
+        }
+    }
+
+    if (world == 0)
+    {
+        std::snprintf(g_gameStatus,
+                      sizeof(g_gameStatus),
+                      "正在定位 World（GObjects 枚举 / 槽扫描）");
+        EMU_LOGW("init_game: World 未就绪 (pid=%d base=0x%llX GNameOff=0x%llX "
+                 "UObjectArray=0x%llX backend=%s)",
+                 static_cast<int>(pid),
+                 static_cast<unsigned long long>(ue4),
+                 static_cast<unsigned long long>(Offset::Module::GName),
+                 static_cast<unsigned long long>(Offset::Module::GUObject),
+                 backend);
+
+        char nameCheck[256]{};
+        const bool gnamesOk = jojo::ValidateGNames(
+            pid, ue4 + Offset::Module::GName, nameCheck, sizeof(nameCheck));
+        EMU_LOGW("globals: GNames(0x%llX) %s -> %s; FUObjectArray(0x%llX)",
+                 static_cast<unsigned long long>(ue4 + Offset::Module::GName),
+                 gnamesOk ? "OK" : "BAD",
+                 nameCheck,
+                 static_cast<unsigned long long>(ue4 + Offset::Module::GUObject));
+
+        const long long now = SteadyNowMs();
+        if (!g_objectsScanRunning.load() &&
+            now - g_objectsScanLastMs.load() >= 30000)
+        {
+            StartObjectsScan(pid, ue4);
+        }
+        else if (!g_worldScanRunning.load() &&
+                 now - g_worldScanLastMs.load() >= 120000)
+        {
+            StartWorldScan(pid, ue4);
+        }
+        return;
+    }
+
+    game_pid = pid;
+    libUE4 = ue4;
+    libtersafe = tersafe;
+    GName = libUE4 + Offset::Module::GName;
+    char nameCheck[256]{};
+    const bool gnamesOk = jojo::ValidateGNames(
+        pid, GName, nameCheck, sizeof(nameCheck));
+    EMU_LOGI("init_game OK: pid=%d world=0x%llX GName=0x%llX(%s) backend=%s",
+             static_cast<int>(pid),
+             static_cast<unsigned long long>(world),
+             static_cast<unsigned long long>(GName),
+             gnamesOk ? nameCheck : "BAD",
+             backend);
+    if (IsGamePointer(libtersafe))
+        std::snprintf(
+            g_gameStatus,
+            sizeof(g_gameStatus),
+            "游戏已连接（%s），模块已找到",
+            backend);
+    else
+        std::snprintf(
+            g_gameStatus,
+            sizeof(g_gameStatus),
+            "游戏已连接（%s），模块不全（ESP初始化）",
+            backend);
+}
+
+bool validate_game_target()
+{
+    if (!driver ||
+        game_pid <= 0 ||
+        libUE4 == 0 ||
+        GName == 0)
+    {
+        return false;
+    }
+
+    int alive = 0;
+    if (!driver->is_process_alive(game_pid, &alive) || alive == 0)
+        return false;
+
+    if (!HasExactCmdline(game_pid, kGamePackage))
+        return false;
+
+    const uintptr_t currentUe4 =
+        driver->get_module_base_process(game_pid, "libUE4.so");
+    const uintptr_t currentTersafe =
+        driver->get_module_base_process(game_pid, "libtersafe.so");
+    if (currentUe4 != libUE4 ||
+        (libtersafe != 0 && currentTersafe != libtersafe))
+        return false;
+
+    driver->initialize(game_pid);
+    return true;
+}
+
+const char *game_runtime_status()
+{
+    return g_gameStatus;
+}
+
+void DrawPlayer(ImDrawList *draw)
+{
+    if (!draw || !driver || game_pid <= 0 || libUE4 == 0 || GName == 0)
+        return;
+
+    // UDP 解密（大肥鱼粥 4.9 方式）：开启时每帧推进一次抓包/解密管线。
+    // 与内存直读并存，互不影响；关闭时只在仍运行时停一次。
+    {
+        jojo::udp::Pipeline &udp = jojo::udp::SharedPipeline();
+        if (config.udp_decrypt)
+            udp.Tick(game_pid);
+        else if (udp.Running())
+            udp.Stop();
+    }
+
+    DFMPlayerEsp::Draw(draw);
+}
+
+void DrawLoot(ImDrawList *draw)
+{
+    if (!draw || !driver || game_pid <= 0 || libUE4 == 0 || GName == 0)
+        return;
+    DFMLootEsp::Draw(draw);
+}

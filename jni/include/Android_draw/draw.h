@@ -1,0 +1,38 @@
+#pragma once
+
+#include "AndroidImgui.h"
+#include "ImGui/imgui.h"
+#include "ImGui/imgui_internal.h"
+#include "native_surface/ANativeWindowCreator.h"
+#include "config.h"
+#include "driver/driver.h"
+
+#include <memory>
+#include <sys/types.h>
+
+extern bool running_flag;
+extern std::unique_ptr<AndroidImgui> graphics;
+extern ANativeWindow *window;
+extern android::ANativeWindowCreator::DisplayInfo displayInfo;
+extern ImGuiWindow *g_window;
+extern int abs_ScreenX;
+extern int abs_ScreenY;
+extern int native_window_screen_x;
+extern int native_window_screen_y;
+extern pid_t game_pid;
+extern uintptr_t libUE4;
+extern uintptr_t libtersafe;
+extern uintptr_t GName;
+// 本赛季 UWorld*：GObjects 枚举/槽扫描定位后由运行时维护（0 = 尚未就绪）
+uintptr_t game_world();
+
+void screen_config();
+bool drawBegin();
+void init_My_drawdata();
+void Layout_tick_UI();
+void init_game();
+bool validate_game_target();
+const char *game_runtime_status();
+void DrawPlayer(ImDrawList *draw);
+void DrawLoot(ImDrawList *draw);
+void DrawWatermark(ImDrawList *draw);

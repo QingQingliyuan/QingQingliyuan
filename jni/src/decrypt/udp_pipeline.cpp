@@ -1,0 +1,386 @@
+#include "decrypt/udp_pipeline.h"
+
+#include "decrypt/udp_socket_finder.h"
+
+#include "Android_draw/draw.h"
+#include "driver/driver.h"
+
+#include <android/log.h>
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstring>
+
+#define UDP_LOGI(...) \
+    __android_log_print(ANDROID_LOG_INFO, "JoJoUdp", __VA_ARGS__)
+#define UDP_LOGW(...) \
+    __android_log_print(ANDROID_LOG_WARN, "JoJoUdp", __VA_ARGS__)
+
+namespace jojo::udp
+{
+namespace
+{
+
+constexpr std::size_t kMaxMessages = 32;
+constexpr std::size_t kMaxSamples = 8;
+constexpr std::size_t kMessageHeadBytes = 64;
+constexpr std::uint64_t kHarvestIntervalTicks = 600; // ~5 s @120fps
+constexpr std::uint32_t kReadBatch = jojo::twt::kUdpCapReadMax;
+
+std::uint64_t NowNs()
+{
+    using namespace std::chrono;
+    return static_cast<std::uint64_t>(
+        duration_cast<nanoseconds>(steady_clock::now().time_since_epoch())
+            .count());
+}
+
+} // namespace
+
+const char *StateName(PipelineState state) noexcept
+{
+    switch (state)
+    {
+    case PipelineState::Idle:
+        return "未开启";
+    case PipelineState::NoDriver:
+        return "TwT 驱动不可用";
+    case PipelineState::NoGame:
+        return "未连接游戏";
+    case PipelineState::WaitingData:
+        return "已开抓包，等待 UDP 包";
+    case PipelineState::NeedKey:
+        return "已收到包，密钥未取到";
+    case PipelineState::Decoding:
+        return "正在解密";
+    }
+    return "未知";
+}
+
+bool Pipeline::Tick(std::int32_t game_pid)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    ++stats_.ticks;
+
+    if (!driver)
+    {
+        stats_.state = PipelineState::NoDriver;
+        return false;
+    }
+    if (game_pid <= 0)
+    {
+        stats_.state = PipelineState::NoGame;
+        if (running_)
+        {
+            driver->udp_capture_release();
+            running_ = false;
+            active_pid_ = 0;
+        }
+        return false;
+    }
+
+    // 首次 / 换进程：开抓包
+    if (!running_ || active_pid_ != game_pid)
+    {
+        if (running_)
+            driver->udp_capture_release();
+        samples_.clear();
+        harvest_tried_ = false;
+        key_ready_ = keys_.HasKey();
+        if (!driver->udp_capture_init(game_pid))
+        {
+            stats_.state = PipelineState::NoDriver;
+            stats_.capture = driver->udp_capture_stats();
+            UDP_LOGW("UDP capture init failed for pid=%d (TwT + DFM both rejected)",
+                     game_pid);
+            return false;
+        }
+        running_ = true;
+        active_pid_ = game_pid;
+        bind_ok_ = false;
+        last_bind_tick_ = 0;
+        UDP_LOGI("UDP pipeline started: pid=%d backend=%s key=%s", game_pid,
+                 driver->udp_capture_twt_backend() ? "TwT" : "DFM",
+                 key_ready_ ? KeySourceName(keys_.Source()) : "none");
+    }
+
+    // 精确绑定：不 bind 时驱动按 uid 粗匹配，同 uid 的登录/语音/心跳 socket
+    // 会一起进环把环形 buffer 冲掉。这里从 /proc 找游戏的 UDP socket 再 bind；
+    // 找不到/失败就继续粗匹配（不影响功能，只是抓得更杂）。socket 可能比
+    // 抓包晚建立，所以每 5 秒重试一次直到绑上。
+    if (!bind_ok_ &&
+        (last_bind_tick_ == 0 ||
+         stats_.ticks - last_bind_tick_ >= kHarvestIntervalTicks))
+    {
+        last_bind_tick_ = stats_.ticks;
+        const int socket_fd = jojo::udp::PickGameUdpSocket(game_pid);
+        stats_.capture_fd = socket_fd;
+        if (socket_fd >= 0)
+        {
+            if (driver->udp_capture_bind(game_pid, socket_fd))
+            {
+                bind_ok_ = true;
+                UDP_LOGI("UDP capture bound to game socket fd=%d", socket_fd);
+            }
+            else
+            {
+                UDP_LOGW("UDP capture bind failed: fd=%d (继续 uid 粗匹配)",
+                         socket_fd);
+            }
+        }
+    }
+
+    stats_.capture = driver->udp_capture_stats();
+    stats_.key_source = keys_.Source();
+    stats_.capture_twt = driver->udp_capture_twt_backend();
+    stats_.capture_bound = stats_.capture.exact_bound;
+
+    // 读一批
+    read_buffer_.resize(kReadBatch);
+    std::uint32_t got = 0;
+    if (!driver->udp_capture_read(read_buffer_.data(), kReadBatch, &got))
+    {
+        stats_.state = PipelineState::NoDriver;
+        return false;
+    }
+
+    if (got == 0)
+    {
+        if (!key_ready_)
+            stats_.state = PipelineState::NeedKey;
+        else if (stats_.packets_seen == 0)
+            stats_.state = PipelineState::WaitingData;
+        return true;
+    }
+
+    for (std::uint32_t i = 0; i < got; ++i)
+    {
+        const jojo::twt::UdpCapPacket &packet = read_buffer_[i];
+        ++stats_.packets_seen;
+        // payload_len 由内核填写，必须自己夹一次：超过 2048 就是驱动返回了坏记录，
+        // 再往下走会越界读 struct 尾部之外的内存。
+        if (packet.payload_len < kPacketHeaderSize ||
+            packet.payload_len > jojo::twt::kUdpCapMaxPayload)
+            continue;
+
+        const std::uint8_t *payload = packet.payload;
+        const std::size_t size = packet.payload_len;
+        if (size < 4 ||
+            (static_cast<std::uint32_t>(payload[0]) |
+             (static_cast<std::uint32_t>(payload[1]) << 8) |
+             (static_cast<std::uint32_t>(payload[2]) << 16) |
+             (static_cast<std::uint32_t>(payload[3]) << 24)) != kPacketMagic)
+            continue;
+
+        ++stats_.packets_magic;
+        stats_.last_packet_len = size;
+
+        // 采样：给密钥搜索用（只留 8 个，避免内存膨胀）
+        if (!key_ready_ && samples_.size() < kMaxSamples)
+            samples_.emplace_back(payload, payload + size);
+
+        if (!key_ready_)
+            continue;
+
+        FeedLocked(payload, size);
+    }
+
+    // 密钥没取到就周期性重试（避免每帧都扫对象链）
+    if (!key_ready_ && !samples_.empty() &&
+        (last_harvest_tick_ == 0 ||
+         stats_.ticks - last_harvest_tick_ >= kHarvestIntervalTicks))
+    {
+        last_harvest_tick_ = stats_.ticks;
+        ++stats_.key_attempts;
+        harvest_tried_ = true;
+
+        const std::uintptr_t apollo = driver->get_module_base_process(
+            game_pid, "libapollo.so");
+        const auto reader = [game_pid](std::uintptr_t addr, void *buffer,
+                                       std::size_t size) {
+            return driver->read_process(game_pid, addr, buffer, size);
+        };
+        if (keys_.Harvest(apollo, reader, samples_))
+        {
+            key_ready_ = true;
+            Shared().SetKey(keys_.Get());
+            UDP_LOGI("UDP key harvested: %s", KeySourceName(keys_.Source()));
+        }
+        else
+        {
+            UDP_LOGW("UDP key harvest failed (apollo=0x%llx container=0x%llx "
+                     "first=0x%llx count=%llu nodes=%llu candidates=%llu)",
+                     static_cast<unsigned long long>(apollo),
+                     static_cast<unsigned long long>(keys_.last_container),
+                     static_cast<unsigned long long>(keys_.last_first_node),
+                     static_cast<unsigned long long>(keys_.last_node_count),
+                     static_cast<unsigned long long>(keys_.nodes_visited),
+                     static_cast<unsigned long long>(keys_.candidates_seen));
+        }
+        stats_.key_candidates = keys_.candidates_seen;
+        stats_.key_nodes = keys_.nodes_visited;
+        stats_.chain_container = keys_.last_container;
+        stats_.chain_first = keys_.last_first_node;
+        stats_.chain_count = keys_.last_node_count;
+        stats_.chain_strict = keys_.chain_strict_ok;
+        stats_.chain_relaxed = keys_.chain_relaxed_ok;
+    }
+
+    if (!key_ready_)
+        stats_.state = PipelineState::NeedKey;
+    else if (stats_.decoded > 0)
+        stats_.state = PipelineState::Decoding;
+    else
+        stats_.state = PipelineState::WaitingData;
+    return true;
+}
+
+Outcome Pipeline::Feed(const std::uint8_t *data, std::size_t size)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return FeedLocked(data, size);
+}
+
+Outcome Pipeline::FeedLocked(const std::uint8_t *data, std::size_t size)
+{
+    Decoder &decoder = Shared();
+    if (key_ready_ && !decoder.HasKey())
+        decoder.SetKey(keys_.Get());
+
+    Outcome outcome = decoder.Decode(data, size);
+    if (!outcome.ok)
+        return outcome;
+
+    ++stats_.decoded;
+    stats_.decoded_bytes += outcome.plain.size();
+    if (outcome.type == kTypeA)
+        ++stats_.decoded_a;
+    else
+        ++stats_.decoded_b;
+    if (outcome.compressed)
+        ++stats_.inflate_hits;
+    stats_.last_type = outcome.type;
+    stats_.last_stream = outcome.stream_id;
+    stats_.last_records = outcome.record_count;
+
+    Message message{};
+    message.type = outcome.type;
+    message.stream_id = outcome.stream_id;
+    message.record_count = outcome.record_count;
+    message.compressed = outcome.compressed;
+    message.ts_ns = NowNs();
+    const std::size_t head = std::min(outcome.plain.size(), kMessageHeadBytes);
+    message.head.assign(outcome.plain.begin(), outcome.plain.begin() + head);
+    // 完整明文：0x40B 的坐标在记录体里，截断到 64 字节等于丢掉坐标。
+    message.body = outcome.plain;
+    messages_.push_back(std::move(message));
+    while (messages_.size() > kMaxMessages)
+        messages_.pop_front();
+
+    // 诊断：只打首包明文前 48 字节，用于对照子记录表定位坐标偏移。
+    if (stats_.decoded == 1)
+    {
+        char hex[3 * 48 + 1]{};
+        const std::size_t n = std::min<std::size_t>(outcome.plain.size(), 48);
+        for (std::size_t i = 0; i < n; ++i)
+            std::snprintf(hex + i * 3, 4, "%02X ", outcome.plain[i]);
+        UDP_LOGI("first plain type=0x%X len=%zu head=%s",
+                 static_cast<unsigned int>(outcome.type),
+                 outcome.plain.size(), hex);
+    }
+    return outcome;
+}
+
+void Pipeline::Stop()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (running_ && driver)
+        driver->udp_capture_release();
+    running_ = false;
+    active_pid_ = 0;
+    stats_.state = PipelineState::Idle;
+}
+
+bool Pipeline::Running() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return running_;
+}
+
+PipelineStats Pipeline::GetStats() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    PipelineStats copy = stats_;
+    if (driver)
+        copy.capture = driver->udp_capture_stats();
+    return copy;
+}
+
+std::vector<Message> Pipeline::SnapshotMessages(std::size_t max_count) const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<Message> out;
+    const std::size_t count = std::min(max_count, messages_.size());
+    out.reserve(count);
+    for (std::size_t i = messages_.size() - count; i < messages_.size(); ++i)
+        out.push_back(messages_[i]);
+    return out;
+}
+
+std::size_t Pipeline::DrainNew(
+    std::uint64_t &since_ts_ns,
+    const std::function<void(const Message &)> &fn) const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::size_t delivered = 0;
+    std::uint64_t newest = since_ts_ns;
+    for (const Message &message : messages_)
+    {
+        if (message.ts_ns <= since_ts_ns)
+            continue;
+        if (fn)
+            fn(message);
+        ++delivered;
+        if (message.ts_ns > newest)
+            newest = message.ts_ns;
+    }
+    since_ts_ns = newest;
+    return delivered;
+}
+
+void Pipeline::ResetCounters()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    const PipelineState state = stats_.state;
+    stats_ = {};
+    stats_.state = state;
+    messages_.clear();
+    samples_.clear();
+    last_harvest_tick_ = 0;
+    Shared().ResetStats();
+}
+
+bool Pipeline::SetKeyHex(const char *hex32)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!keys_.SetHex(hex32))
+        return false;
+    key_ready_ = true;
+    stats_.key_source = keys_.Source();
+    Shared().SetKey(keys_.Get());
+    return true;
+}
+
+bool Pipeline::HasKey() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return key_ready_ || keys_.HasKey();
+}
+
+Pipeline &SharedPipeline()
+{
+    static Pipeline instance;
+    return instance;
+}
+
+} // namespace jojo::udp

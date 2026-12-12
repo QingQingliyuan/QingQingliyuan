@@ -1,0 +1,543 @@
+#include "emu_runtime.h"
+
+#include "coord_decrypt.h"
+#include "coord_driver_bridge.h"
+#include "emu_log.h"
+#include "Assistinclude/Dec/BridgeLocator.h"
+
+#include "config.h"
+#include "driver/driver.h"
+
+#include <cerrno>
+#include <cstdarg>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+
+#include <dirent.h>
+#include <unistd.h>
+
+namespace
+{
+pid_t g_pid = 0;
+uint64_t g_base = 0;
+bool g_configured = false;
+bool g_attachedLogged = false;
+bool g_enabledLogged = false;
+bool g_waitingLogged = false;
+uint64_t g_component = 0;
+uint64_t g_lastDiscoveryMs = 0;
+uint64_t g_lastCoordMs = 0;
+uint64_t g_lastWarnMs = 0;
+uint64_t g_lastScanLogMs = 0;
+uint64_t g_lastWaitLogMs = 0;
+
+int g_candidates = 0;
+bool g_probeOk = false;
+bool g_unicornReady = false;
+bool g_paramsReady = false;
+uint64_t g_keyOffset = 0;
+int64_t g_indexOffset = 0;
+uint32_t g_poolOffset = 0;
+uint32_t g_ringOffset = 0;
+bool g_v87Supported = false;
+
+uint64_t g_coordOk = 0;
+uint64_t g_coordFail = 0;
+uint64_t g_pacgaOk = 0;
+uint64_t g_pacgaFail = 0;
+uint64_t g_readFail = 0;
+uint64_t g_regionsFail = 0;
+
+char g_lastError[160] = "-";
+
+uint64_t NowMs()
+{
+	struct timespec ts{};
+	::clock_gettime(CLOCK_MONOTONIC, &ts);
+	return static_cast<uint64_t>(ts.tv_sec) * 1000ULL +
+		   static_cast<uint64_t>(ts.tv_nsec / 1000000);
+}
+
+pid_t UserPid(void *user)
+{
+	return static_cast<pid_t>(reinterpret_cast<intptr_t>(user));
+}
+
+bool ReadPidMem(void *user, uint64_t address, void *buffer, size_t size)
+{
+	const pid_t pid = UserPid(user);
+	if (!driver || pid <= 0 || buffer == nullptr || size == 0)
+		return false;
+	if (driver->read_process(pid, static_cast<uintptr_t>(address), buffer, size))
+		return true;
+	if (g_readFail < 8)
+	{
+		EMU_LOGE("mem read FAIL pid=%d addr=0x%llX size=%zu backend=%s",
+				 static_cast<int>(pid),
+				 static_cast<unsigned long long>(address),
+				 size,
+				 driver->backend_name());
+	}
+	++g_readFail;
+	return false;
+}
+
+size_t Regions(void *user, CoordDriverBridge::MemoryRegion *out, size_t capacity)
+{
+	const pid_t pid = UserPid(user);
+	char path[64]{};
+	std::snprintf(path, sizeof(path), "/proc/%d/maps", pid);
+	FILE *file = std::fopen(path, "r");
+	if (!file)
+	{
+		if (g_regionsFail < 4)
+		{
+			EMU_LOGE("open %s FAIL errno=%d（驱动/权限问题，扫描无法开始）",
+					 path,
+					 errno);
+		}
+		++g_regionsFail;
+		return 0;
+	}
+
+	size_t count = 0;
+	char line[512]{};
+	while (std::fgets(line, sizeof(line), file))
+	{
+		unsigned long long begin = 0;
+		unsigned long long end = 0;
+		char perms[8]{};
+		if (std::sscanf(line, "%llx-%llx %7s", &begin, &end, perms) != 3)
+			continue;
+		if (perms[2] != 'x')
+			continue;
+		if (out != nullptr && count < capacity)
+		{
+			out[count].begin = begin;
+			out[count].end = end;
+		}
+		++count;
+	}
+	std::fclose(file);
+	return count;
+}
+
+pid_t FindMainThread(pid_t pid)
+{
+	char path[64]{};
+	std::snprintf(path, sizeof(path), "/proc/%d/task", pid);
+	DIR *dir = ::opendir(path);
+	if (!dir)
+		return pid;
+
+	pid_t fallback = pid;
+	pid_t chosen = 0;
+	while (dirent *entry = ::readdir(dir))
+	{
+		if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
+			continue;
+		const pid_t tid = static_cast<pid_t>(std::strtol(entry->d_name, nullptr, 10));
+		if (tid <= 0)
+			continue;
+		char commPath[96]{};
+		std::snprintf(commPath, sizeof(commPath), "/proc/%d/task/%d/comm", pid, tid);
+		FILE *comm = std::fopen(commPath, "r");
+		if (!comm)
+			continue;
+		char name[64]{};
+		const size_t n = std::fread(name, 1, sizeof(name) - 1, comm);
+		std::fclose(comm);
+		name[n] = '\0';
+		if (tid == pid)
+			fallback = tid;
+		if (std::strstr(name, "UE4") || std::strstr(name, "tmgp") ||
+			std::strstr(name, "com.tencent"))
+		{
+			chosen = tid;
+			break;
+		}
+	}
+	::closedir(dir);
+	return chosen != 0 ? chosen : fallback;
+}
+
+bool Environment(void *user, CoordDriverBridge::Environment *out)
+{
+	const pid_t pid = UserPid(user);
+	if (out == nullptr)
+		return false;
+	out->tls = 0;
+	out->pacgaLo = 0;
+	out->pacgaHi = 0;
+	if (!driver || pid <= 0)
+	{
+		EMU_LOGE("environment FAIL: driver=%d pid=%d",
+				 driver ? 1 : 0, static_cast<int>(pid));
+		return false;
+	}
+
+	const pid_t tid = FindMainThread(pid);
+	if (tid > 0)
+	{
+		out->tls = driver->get_thread_tpidr_el0(tid);
+		uint64_t lo = 0;
+		uint64_t hi = 0;
+		if (driver->get_thread_pacga_key(tid, &lo, &hi))
+		{
+			out->pacgaLo = lo;
+			out->pacgaHi = hi;
+		}
+	}
+	EMU_LOGI("environment %s: tid=%d tls=0x%llX pacgaKey=%s backend=%s",
+			 out->tls != 0 ? "OK" : "PARTIAL",
+			 static_cast<int>(tid),
+			 static_cast<unsigned long long>(out->tls),
+			 (out->pacgaLo != 0 || out->pacgaHi != 0) ? "yes" : "no(oracle)",
+			 driver->backend_name());
+	if (out->tls == 0)
+		EMU_LOGW("tls=0：DFM 主 fd 没装好或目标线程取不到 TPIDR_EL0，参数准备会失败");
+	return true;
+}
+
+bool PacgaOracle(void *user, uint64_t value, uint64_t modifier, uint64_t &result)
+{
+	const pid_t pid = UserPid(user);
+	if (!driver || pid <= 0)
+		return false;
+
+	uint64_t out = 0;
+	uint32_t status = 0;
+	if (!driver->execute_pacga(pid, value, modifier, &out, &status))
+	{
+		++g_pacgaFail;
+		if (g_pacgaFail <= 4 || (g_pacgaFail % 64) == 0)
+		{
+			EMU_LOGE("pacga oracle FAIL pid=%d 0x%llX/0x%llX status=%u (totalFail=%llu)",
+					 static_cast<int>(pid),
+					 static_cast<unsigned long long>(value),
+					 static_cast<unsigned long long>(modifier),
+					 status,
+					 static_cast<unsigned long long>(g_pacgaFail));
+		}
+		return false;
+	}
+
+	++g_pacgaOk;
+	if (g_pacgaOk <= 6 || (g_pacgaOk % 64) == 0)
+	{
+		EMU_LOGI("pacga oracle OK 0x%llX/0x%llX -> 0x%llX (totalOk=%llu)",
+				 static_cast<unsigned long long>(value),
+				 static_cast<unsigned long long>(modifier),
+				 static_cast<unsigned long long>(out),
+				 static_cast<unsigned long long>(g_pacgaOk));
+	}
+	result = out;
+	return true;
+}
+
+void Configure(pid_t pid)
+{
+	CoordDriverBridge::Callbacks callbacks{};
+	callbacks.userData = reinterpret_cast<void *>(static_cast<intptr_t>(pid));
+	callbacks.read = &ReadPidMem;
+	callbacks.regions = &Regions;
+	callbacks.environment = &Environment;
+	callbacks.pacga = &PacgaOracle;
+	if (!CoordDriverBridge::Configure(callbacks))
+	{
+		emu::SetLastError("bridge configure FAILED");
+		EMU_LOGE("bridge configure FAILED pid=%d", static_cast<int>(pid));
+	}
+	else
+	{
+		EMU_LOGI("bridge configured OK: pid=%d backend=%s dfm=%s",
+				 static_cast<int>(pid),
+				 driver ? driver->backend_name() : "null",
+				 (driver && driver->is_kernel_driver_connected()) ? "connected" : "not-connected");
+	}
+}
+
+uint64_t LoadComponentHint()
+{
+	static const char *kPaths[] = {
+		"/data/adb/AXIOM/config/emu_component.txt",
+		"/sdcard/emu_component.txt",
+	};
+	for (const char *path : kPaths)
+	{
+		FILE *file = std::fopen(path, "r");
+		if (!file)
+			continue;
+		char text[64]{};
+		const size_t n = std::fread(text, 1, sizeof(text) - 1, file);
+		std::fclose(file);
+		text[n] = '\0';
+		char *end = nullptr;
+		const unsigned long long value = std::strtoull(text, &end, 0);
+		if (end != text && value != 0)
+		{
+			EMU_LOGI("component hint from %s = 0x%llX", path, value);
+			return static_cast<uint64_t>(value);
+		}
+		EMU_LOGW("component hint file %s 存在但解析失败: \"%s\"", path, text);
+	}
+	return 0;
+}
+
+void RunDiscovery()
+{
+	const auto scan = coord_dec::Scan(g_base, 12);
+	g_candidates = static_cast<int>(scan.candidates.size());
+	const uint64_t now = NowMs();
+	const bool changed = (now - g_lastScanLogMs) >= 5000;
+	g_lastScanLogMs = now;
+
+	if (changed)
+	{
+		EMU_LOGI("[scan] %s | segments=%llu bytes=%llu slots=%llu ptrLike=%llu candidates=%zu",
+				 scan.message,
+				 static_cast<unsigned long long>(scan.segments),
+				 static_cast<unsigned long long>(scan.bytesScanned),
+				 static_cast<unsigned long long>(scan.slotsTested),
+				 static_cast<unsigned long long>(scan.pointerLike),
+				 scan.candidates.size());
+	}
+
+	if (scan.candidates.empty())
+	{
+		emu::SetLastError("scan: no bridge candidates (%s)", scan.message);
+		if (changed)
+			EMU_LOGW("scan FAIL: 没有候选（%s）", scan.message);
+		return;
+	}
+
+	size_t index = 0;
+	for (const auto &candidate : scan.candidates)
+	{
+		EMU_LOGI("cand[%zu] slot=0x%llX object=0x%llX ctx=0x%llX entry=0x%llX score=%d",
+				 index++,
+				 static_cast<unsigned long long>(candidate.slot),
+				 static_cast<unsigned long long>(candidate.object),
+				 static_cast<unsigned long long>(candidate.ctx),
+				 static_cast<unsigned long long>(candidate.entry),
+				 candidate.score);
+	}
+
+	g_component = LoadComponentHint();
+	if (g_component != 0)
+		EMU_LOGI("component hint active: 0x%llX", static_cast<unsigned long long>(g_component));
+	else
+		EMU_LOGI("component hint: none（走全量候选扫描）");
+
+	EMU_LOGI("probe start: base=0x%llX component=0x%llX",
+			 static_cast<unsigned long long>(g_base),
+			 static_cast<unsigned long long>(g_component));
+	const bool ok = CoordDecrypt::Probe(g_base, g_component);
+	g_probeOk = ok;
+
+	CoordDecrypt::DebugInfo info{};
+	CoordDecrypt::GetDebugInfo(info);
+	g_unicornReady = info.unicornReady;
+	g_paramsReady = info.paramsReady;
+	g_v87Supported = info.v87Supported;
+	g_keyOffset = info.keyOffset;
+	g_ringOffset = info.ringOffset;
+	g_indexOffset = info.indexOffset;
+	g_poolOffset = info.poolPtrOffset;
+
+	EMU_LOGI("probe %s unicorn=%s params=%s v87=%s keyOff=0x%llX ringOff=0x%llX indexOff=%lld poolOff=0x%X",
+			 ok ? "OK" : "FAIL",
+			 info.unicornReady ? "OK" : "FAIL",
+			 info.paramsReady ? "OK" : "FAIL",
+			 info.v87Supported ? "yes" : "no",
+			 static_cast<unsigned long long>(info.keyOffset),
+			 static_cast<unsigned long long>(info.ringOffset),
+			 static_cast<long long>(info.indexOffset),
+			 info.poolPtrOffset);
+
+	if (!ok)
+	{
+		emu::SetLastError("probe FAIL unicorn=%d params=%d", info.unicornReady ? 1 : 0,
+					 info.paramsReady ? 1 : 0);
+		EMU_LOGW("probe FAIL: 先看上面的 [bridge] 行，定位 FindDec/参数/Unicorn 哪一段断的");
+		return;
+	}
+
+	emu::SetLastError("-");
+	if (config.emu_dump_shellcode)
+	{
+		const auto dump = CoordDecrypt::DumpShellcode(g_base);
+		EMU_LOGI("dump %s: %s", dump.saved ? "OK" : "FAIL", dump.message.c_str());
+		if (!dump.saved)
+			EMU_LOGW("dump FAIL: %s", dump.message.c_str());
+	}
+}
+
+bool EmuWanted()
+{
+	return config.emu_decrypt && config.decrypt_method == 3;
+}
+}
+
+namespace emu
+{
+void SetLastError(const char *format, ...)
+{
+	va_list args;
+	va_start(args, format);
+	std::vsnprintf(g_lastError, sizeof(g_lastError), format, args);
+	va_end(args);
+}
+
+void Tick(pid_t pid, uintptr_t libUE4)
+{
+	if (!EmuWanted())
+	{
+		if (g_configured)
+		{
+			EMU_LOGI("emu decrypt OFF (method=%d)，停止仿真", config.decrypt_method);
+			Reset();
+		}
+		g_enabledLogged = false;
+		g_waitingLogged = false;
+		return;
+	}
+
+	if (!g_enabledLogged)
+	{
+		EMU_LOGI("emu decrypt ON: method=3 pid=%d libUE4=0x%llX backend=%s",
+				 static_cast<int>(pid),
+				 static_cast<unsigned long long>(libUE4),
+				 driver ? driver->backend_name() : "null");
+		g_enabledLogged = true;
+	}
+
+	if (pid <= 0 || libUE4 == 0)
+	{
+		const uint64_t now = NowMs();
+		if (!g_waitingLogged || now - g_lastWaitLogMs >= 5000)
+		{
+			g_lastWaitLogMs = now;
+			g_waitingLogged = true;
+			EMU_LOGW("等游戏：pid=%d libUE4=0x%llX（GWorld/模块没就绪时不会开始）",
+					 static_cast<int>(pid),
+					 static_cast<unsigned long long>(libUE4));
+		}
+		return;
+	}
+
+	const uint64_t base = static_cast<uint64_t>(libUE4);
+	if (g_pid != pid || g_base != base)
+	{
+		CoordDecrypt::Reset();
+		g_pid = pid;
+		g_base = base;
+		g_configured = false;
+		g_attachedLogged = false;
+		g_component = 0;
+		g_coordOk = 0;
+		g_coordFail = 0;
+		g_pacgaOk = 0;
+		g_pacgaFail = 0;
+		g_readFail = 0;
+		EMU_LOGI("attach OK: pid=%d libUE4=0x%llX backend=%s dfm=%s log=%s",
+				 static_cast<int>(pid),
+				 static_cast<unsigned long long>(base),
+				 driver ? driver->backend_name() : "null",
+				 (driver && driver->is_kernel_driver_connected()) ? "connected" : "not-connected",
+				 LogPath());
+		g_attachedLogged = true;
+	}
+	if (!g_configured)
+	{
+		Configure(pid);
+		g_configured = true;
+	}
+
+	const uint64_t now = NowMs();
+	const uint64_t interval = g_probeOk ? 5000 : 2000;
+	if (now - g_lastDiscoveryMs >= interval)
+	{
+		g_lastDiscoveryMs = now;
+		RunDiscovery();
+	}
+
+	if (g_component != 0 && now - g_lastCoordMs >= 1000)
+	{
+		g_lastCoordMs = now;
+		CoordDecrypt::Coordinate coordinate{};
+		if (CoordDecrypt::GetActor(base, g_component, coordinate))
+		{
+			++g_coordOk;
+			if (g_coordOk <= 5 || (g_coordOk % 10) == 0)
+			{
+				EMU_LOGI("coord OK #%llu: %.2f %.2f %.2f",
+						 static_cast<unsigned long long>(g_coordOk),
+						 coordinate.x,
+						 coordinate.y,
+						 coordinate.z);
+			}
+			emu::SetLastError("-");
+		}
+		else
+		{
+			++g_coordFail;
+			if (now - g_lastWarnMs >= 10000)
+			{
+				g_lastWarnMs = now;
+				EMU_LOGW("coord FAIL: 连续失败 %llu 次（component=0x%llX keyOff=0x%llX ringOff=0x%llX）",
+						 static_cast<unsigned long long>(g_coordFail),
+						 static_cast<unsigned long long>(g_component),
+						 static_cast<unsigned long long>(g_keyOffset),
+						 static_cast<unsigned long long>(g_ringOffset));
+				SetLastError("coord read FAIL x%llu (component=0x%llX)",
+							 static_cast<unsigned long long>(g_coordFail),
+							 static_cast<unsigned long long>(g_component));
+			}
+		}
+	}
+}
+
+void Reset()
+{
+	CoordDecrypt::Reset();
+	g_configured = false;
+	g_attachedLogged = false;
+	g_component = 0;
+	g_pid = 0;
+	g_base = 0;
+	g_candidates = 0;
+	g_probeOk = false;
+	g_unicornReady = false;
+	g_paramsReady = false;
+	g_coordOk = 0;
+	g_coordFail = 0;
+	g_pacgaOk = 0;
+	g_pacgaFail = 0;
+	std::snprintf(g_lastError, sizeof(g_lastError), "%s", "-");
+}
+
+Status GetStatus()
+{
+	Status status{};
+	status.wanted = EmuWanted();
+	status.attached = g_pid > 0 && g_base != 0;
+	status.bridgeReady = g_configured && CoordDriverBridge::IsConfigured();
+	status.candidates = g_candidates;
+	status.probeOk = g_probeOk;
+	status.unicornReady = g_unicornReady;
+	status.paramsReady = g_paramsReady;
+	status.keyOffset = g_keyOffset;
+	status.indexOffset = g_indexOffset;
+	status.poolOffset = g_poolOffset;
+	status.ringOffset = g_ringOffset;
+	status.coordOk = g_coordOk;
+	status.coordFail = g_coordFail;
+	status.pacgaOk = g_pacgaOk;
+	status.pacgaFail = g_pacgaFail;
+	std::snprintf(status.lastError, sizeof(status.lastError), "%s", g_lastError);
+	return status;
+}
+}

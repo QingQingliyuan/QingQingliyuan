@@ -1,0 +1,1083 @@
+#include "dfm_esp_runtime.h"
+
+#include "Offsets.h"
+#include "draw.h"
+#include "emu/emu_log.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cfloat>
+#include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <cstdio>
+#include <ctime>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+
+namespace DFMEspRuntime
+{
+    template <>
+    void RequireActorRecordAbi<sizeof(ActorRecord)>()
+    {
+    }
+}
+
+namespace
+{
+    constexpr uintptr_t kMinPointer = 0x10000;
+    constexpr uintptr_t kMaxPointer = 0x10000000000ULL;
+
+    constexpr uintptr_t kEngineWorldOwner = 0x910;
+    constexpr uintptr_t kWorldFromOwner = 0x70;
+    constexpr uintptr_t kCameraPov = 0x37D0;
+    constexpr int kHudControllerMapMaxCount = 5000;
+    constexpr uintptr_t kMinHudController = 0x100000;
+    constexpr const char *kMiniMapName = "WBP_MiniMap_Mobile_C";
+    constexpr const char *kBigMapKeyword = "DFBigMap";
+
+    // unpacked.so 0x5C8A68 表
+    const char *const kMapViewNames[] = {
+        "WBP_Map_Main",
+        "BigMapHUDView",
+        "DFBigMapHUDView",
+        "SOLBigMapHUDView_Main",
+        "RaidBigMapHUDView_Main",
+        "BreakthroughBigMapHUDView",
+        "SeamlessEntryBigMapHudView",
+    };
+    // unpacked.so 0x5C8A38 表
+    const char *const kReflectionNames[] = {
+        "Function",
+        "Class",
+        "Struct",
+        "Enum",
+        "Package",
+        "Property",
+    };
+    const char *const kBigMapControllerNames[] = {
+        "DFMapHUDController",
+        "DFBigMap",
+    };
+    constexpr float kContainerCategory = 10.0f;
+    constexpr float kComputerCategory = 30.0f;
+    constexpr std::chrono::milliseconds kActorRefreshInterval(300);
+    constexpr std::size_t kMaxScannedActorPointers = 200000;
+    constexpr std::size_t kMaxCachedActorRecords = 65536;
+
+    struct ActorCache
+    {
+        uintptr_t world = 0;
+        uintptr_t namePool = 0;
+        pid_t pid = 0;
+        std::chrono::steady_clock::time_point nextRefresh{};
+        std::vector<DFMEspRuntime::ActorRecord> actors;
+    };
+
+    ActorCache g_actorCache;
+    std::unordered_map<int, std::string> g_nameCache;
+    int g_frameNumber = -1;
+    bool g_frameValid = false;
+    DFMEspRuntime::FrameContext g_frame;
+    int g_bigMapFrameNumber = -1;
+    bool g_bigMapValid = false;
+    DFMEspRuntime::BigMapInfo g_bigMapInfo;
+    char g_runtimeStatus[128] = "尚未建立Frame";
+
+
+    void SetRuntimeStatus(const char *status)
+    {
+        std::snprintf(
+            g_runtimeStatus,
+            sizeof(g_runtimeStatus),
+            "%s",
+            status ? status : "unknown");
+    }
+
+    static_assert(
+        sizeof(DFMEspRuntime::BigMapInfo) == 24,
+        "BigMapInfo must match unpacked.so");
+
+    void AddSizedText(
+        ImDrawList *draw,
+        const ImVec2 &position,
+        ImU32 color,
+        const char *text,
+        float fontSize)
+    {
+        if (fontSize > 0.0f)
+        {
+            draw->AddText(
+                ImGui::GetFont(),
+                fontSize,
+                position,
+                color,
+                text);
+            return;
+        }
+        draw->AddText(position, color, text);
+    }
+
+    ImVec2 MeasureText(
+        const char *text,
+        float fontSize)
+    {
+        if (fontSize > 0.0f)
+        {
+            return ImGui::GetFont()->CalcTextSizeA(
+                fontSize,
+                FLT_MAX,
+                0.0f,
+                text);
+        }
+        return ImGui::CalcTextSize(text);
+    }
+
+    bool IsObject(uintptr_t value)
+    {
+        return value > 0x10000000 &&
+               value < kMaxPointer &&
+               (value & 0x3) == 0;
+    }
+
+    bool IsValidView(const MinimalViewInfo &view)
+    {
+        return DFMEspRuntime::IsWorldVector(view.Location) &&
+               std::isfinite(view.Rotation.Pitch) &&
+               std::isfinite(view.Rotation.Yaw) &&
+               std::isfinite(view.Rotation.Roll) &&
+               std::isfinite(view.FOV) &&
+               view.FOV > 1.0f &&
+               view.FOV < 180.0f;
+    }
+
+    bool BuildProjection(
+        const MinimalViewInfo &view,
+        DFMEspRuntime::Projection &projection)
+    {
+        if (!IsValidView(view) || abs_ScreenX <= 0 || abs_ScreenY <= 0)
+            return false;
+
+        FMatrix matrix = RotatorToMatrix(view.Rotation);
+        projection.camera = view.Location;
+        projection.forward =
+            Vector3(matrix.M[0][0], matrix.M[0][1], matrix.M[0][2]);
+        projection.right =
+            Vector3(matrix.M[1][0], matrix.M[1][1], matrix.M[1][2]);
+        projection.up =
+            Vector3(matrix.M[2][0], matrix.M[2][1], matrix.M[2][2]);
+        projection.centerX = abs_ScreenX * 0.5f;
+        projection.centerY = abs_ScreenY * 0.5f;
+
+        float tangent =
+            std::tan(view.FOV * static_cast<float>(M_PI) / 360.0f);
+        if (!std::isfinite(tangent) || std::fabs(tangent) < 0.000001f)
+            return false;
+        projection.focal = projection.centerX / tangent;
+
+        return true;
+    }
+
+    bool BuildFrame(DFMEspRuntime::FrameContext &frame)
+    {
+        using DFMEspRuntime::IsPointer;
+
+        if (!driver || !IsPointer(libUE4) || !IsPointer(GName))
+        {
+            SetRuntimeStatus("Frame失败: driver/libUE4/GName");
+            return false;
+        }
+
+        // 本赛季 GWorld 无静态偏移：优先用运行时 GObjects 枚举/槽扫描
+        // 维护的 UWorld*，没有再退回全局槽（若配置了偏移）。
+        frame.world = game_world();
+        if (!IsPointer(frame.world) && Offset::Module::GWorld != 0)
+            frame.world =
+                driver->read<uintptr_t>(libUE4 + Offset::Module::GWorld);
+        if (!IsPointer(frame.world))
+        {
+            SetRuntimeStatus("Frame失败: GWorld 未定位");
+            return false;
+        }
+
+
+        uintptr_t gameInstance =
+            driver->read<uintptr_t>(
+                frame.world + Offset::World::GameInstance);
+        if (!IsPointer(gameInstance))
+        {
+            SetRuntimeStatus("Frame失败: GameInstance");
+            return false;
+        }
+
+        uintptr_t localPlayers =
+            driver->read<uintptr_t>(
+                gameInstance + Offset::GameInstance::LocalPlayerPtr);
+        uintptr_t localPlayer =
+            IsPointer(localPlayers)
+                ? driver->read<uintptr_t>(localPlayers)
+                : 0;
+        if (!IsPointer(localPlayer))
+        {
+            SetRuntimeStatus("Frame失败: LocalPlayer");
+            return false;
+        }
+
+        frame.controller =
+            driver->read<uintptr_t>(
+                localPlayer + Offset::LocalPlayer::PlayerController);
+        if (!IsPointer(frame.controller))
+        {
+            SetRuntimeStatus("Frame失败: Controller");
+            return false;
+        }
+
+        frame.pawn =
+            driver->read<uintptr_t>(
+                frame.controller + Offset::PlayerController::Pawn);
+        frame.cameraManager =
+            driver->read<uintptr_t>(
+                frame.controller + Offset::PlayerController::CameraMgr);
+        if (!IsObject(frame.pawn) || !IsPointer(frame.cameraManager))
+        {
+            SetRuntimeStatus("Frame失败: Pawn/Camera");
+            return false;
+        }
+
+        frame.playerState =
+            driver->read<uintptr_t>(
+                frame.pawn + Offset::Actor::PlayerState);
+        if (!IsPointer(frame.playerState))
+        {
+            SetRuntimeStatus("Frame失败: PlayerState");
+            return false;
+        }
+
+        const uintptr_t teamComponent =
+            driver->read<uintptr_t>(
+                frame.pawn + Offset::Actor::TeamMgrComponent);
+        if (IsPointer(teamComponent))
+        {
+            frame.team = driver->read<int>(
+                teamComponent + Offset::TeamComponent::TeamID);
+            frame.camp = driver->read<int>(
+                teamComponent + Offset::TeamComponent::FactionID);
+        }
+        else
+        {
+            frame.team = driver->read<int>(
+                frame.playerState + Offset::PlayerState::TeamID);
+            frame.camp = driver->read<int>(
+                frame.playerState + Offset::PlayerState::Camp);
+        }
+
+        bool cameraRead =
+            driver->read(
+                frame.cameraManager + 0x37C0,
+                &frame.view.Location,
+                sizeof(frame.view.Location));
+        cameraRead = cameraRead && driver->read(
+            frame.cameraManager + kCameraPov,
+            &frame.view.Rotation,
+            sizeof(frame.view.Rotation));
+        cameraRead = cameraRead && driver->read(
+            frame.cameraManager + 0x37DC,
+            &frame.view.FOV,
+            sizeof(frame.view.FOV));
+        if (!cameraRead || !BuildProjection(frame.view, frame.projection))
+        {
+            SetRuntimeStatus("Frame失败: CameraPOV/Projection");
+            return false;
+        }
+        SetRuntimeStatus("Frame已建立");
+        return true;
+    }
+
+    template <std::size_t N>
+    bool ContainsAny(
+        const std::string &text,
+        const char *const (&list)[N])
+    {
+        for (const char *item : list)
+        {
+            if (text.find(item) != std::string::npos)
+                return true;
+        }
+        return false;
+    }
+
+    std::string ObjectName(uintptr_t object)
+    {
+        return DFMEspRuntime::NameByIndex(
+            driver->read<int>(
+                object + Offset::UObject::NamePrivate));
+    }
+
+    std::string ObjectClassName(uintptr_t object)
+    {
+        uintptr_t classPrivate =
+            driver->read<uintptr_t>(
+                object + Offset::UObject::ClassPrivate);
+        if (!DFMEspRuntime::IsPointer(classPrivate))
+            return {};
+        return ObjectName(classPrivate);
+    }
+
+    // unpacked.so sub_3CD19C:
+    // APlayerController::MyHUD -> NewHudManager -> HudEntity -> HudControllerMap
+    //   -> 每个 UHudController 依次取 {0x38, 0x88, 0x220, 0x238} 上的 HudView
+    //   -> View / View->Class 的 FName 命中大地图名单即选中
+    //   -> bigMapController 由 Controller / View 名字是否含
+    //      "DFMapHUDController" / "DFBigMap" 决定 (影响视口读取偏移)
+    uintptr_t FindBigMapView(
+        uintptr_t playerController,
+        bool &bigMapController)
+    {
+        using DFMEspRuntime::IsPointer;
+
+        bigMapController = false;
+        if (!playerController || !GName)
+            return 0;
+
+        uintptr_t myHUD =
+            driver->read<uintptr_t>(
+                playerController + Offset::PlayerController::MyHUD);
+        uintptr_t hudManager =
+            myHUD
+                ? driver->read<uintptr_t>(
+                      myHUD + Offset::HUD::NewHudManager)
+                : 0;
+        uintptr_t hudEntity =
+            hudManager
+                ? driver->read<uintptr_t>(
+                      hudManager + Offset::HUD::HudEntity)
+                : 0;
+        if (!hudEntity)
+            return 0;
+
+        uintptr_t elements =
+            driver->read<uintptr_t>(
+                hudEntity + Offset::HUD::HudControllerMap);
+        int count =
+            driver->read<int>(
+                hudEntity + Offset::HUD::HudControllerMap +
+                sizeof(uintptr_t));
+        if (!elements ||
+            count <= 0 ||
+            count > kHudControllerMapMaxCount)
+        {
+            return 0;
+        }
+
+        std::unordered_set<uintptr_t> seenControllers;
+        std::unordered_set<uintptr_t> seenViews;
+        for (int i = 0; i < count; ++i)
+        {
+            uintptr_t controller =
+                driver->read<uintptr_t>(
+                    elements +
+                    Offset::HUD::HudControllerMapValue +
+                    static_cast<uintptr_t>(i) *
+                        Offset::HUD::HudControllerMapStride);
+            if (controller < kMinHudController ||
+                !IsPointer(controller) ||
+                !seenControllers.emplace(controller).second)
+            {
+                continue;
+            }
+
+            for (uintptr_t off : Offset::HUD::HudControllerViewOffsets)
+            {
+                uintptr_t view =
+                    driver->read<uintptr_t>(controller + off);
+                if (!IsPointer(view) ||
+                    !seenViews.emplace(view).second)
+                {
+                    continue;
+                }
+
+                std::string viewName = ObjectName(view);
+                std::string viewClassName = ObjectClassName(view);
+                if (viewName.empty() && viewClassName.empty())
+                    continue;
+                if (ContainsAny(viewClassName, kReflectionNames))
+                    continue;
+                if (viewName == kMiniMapName ||
+                    viewClassName == kMiniMapName)
+                {
+                    continue;
+                }
+                if (!ContainsAny(viewName, kMapViewNames) &&
+                    !ContainsAny(viewClassName, kMapViewNames))
+                {
+                    continue;
+                }
+
+                std::string controllerName = ObjectName(controller);
+                std::string controllerClassName =
+                    ObjectClassName(controller);
+                bigMapController =
+                    ContainsAny(
+                        controllerName,
+                        kBigMapControllerNames) ||
+                    ContainsAny(
+                        controllerClassName,
+                        kBigMapControllerNames) ||
+                    viewName.find(kBigMapKeyword) !=
+                        std::string::npos ||
+                    viewClassName.find(kBigMapKeyword) !=
+                        std::string::npos;
+                return view;
+            }
+        }
+        return 0;
+    }
+
+    void AddLevel(std::vector<uintptr_t> &levels, uintptr_t level)
+    {
+        if (!DFMEspRuntime::IsPointer(level))
+            return;
+        if (std::find(levels.begin(), levels.end(), level) == levels.end())
+            levels.push_back(level);
+    }
+
+    // 本赛季 ULevel 已把 Actors 搬进 ULevelActorContainer（ActorCluster）：
+    //   ULevel::ActorCluster(0xC8) -> ULevelActorContainer::Actors(0x28 Data / 0x30 Num)
+    // 同时保留旧赛季两条链作为兜底，命中的模式缓存下来。
+    std::atomic<int> g_levelActorMode{-1};
+    const char *const kLevelActorModeNames[3] = {
+        "ActorCluster(0xC8)+0x28", "Legacy(0x98)", "Internal(0x1F0)"};
+
+    bool ReadLevelActors(uintptr_t level, int mode,
+                         uintptr_t &address, int32_t &count)
+    {
+        address = 0;
+        count = 0;
+        if (mode == 0)
+        {
+            const uintptr_t cluster =
+                driver->read<uintptr_t>(level + Offset::Level::ActorCluster);
+            if (!DFMEspRuntime::IsPointer(cluster))
+                return false;
+            address = driver->read<uintptr_t>(
+                cluster + Offset::Level::ActorClusterActors);
+            count = driver->read<int32_t>(
+                cluster + Offset::Level::ActorClusterActorsCount);
+        }
+        else if (mode == 1)
+        {
+            address = driver->read<uintptr_t>(
+                level + Offset::Level::ActorArray);
+            count = driver->read<int32_t>(
+                level + Offset::Level::ActorCount);
+        }
+        else
+        {
+            address = driver->read<uintptr_t>(
+                level + Offset::Level::ActorArrayFallback);
+            count = driver->read<int32_t>(
+                level + Offset::Level::ActorCountFallback);
+        }
+        if (!DFMEspRuntime::IsPointer(address) || count <= 0 || count > 10000)
+            return false;
+        return IsObject(driver->read<uintptr_t>(address));
+    }
+
+    bool ResolveLevelActors(uintptr_t level, uintptr_t &address,
+                            int32_t &count, int &mode)
+    {
+        const int cached = g_levelActorMode.load();
+        if (cached >= 0 && ReadLevelActors(level, cached, address, count))
+        {
+            mode = cached;
+            return true;
+        }
+        for (int candidate = 0; candidate < 3; ++candidate)
+        {
+            if (ReadLevelActors(level, candidate, address, count))
+            {
+                mode = candidate;
+                if (g_levelActorMode.exchange(candidate) != candidate)
+                {
+                    EMU_LOGI("ULevel 数组链命中: %s level=0x%llX addr=0x%llX "
+                             "count=%d",
+                             kLevelActorModeNames[candidate],
+                             static_cast<unsigned long long>(level),
+                             static_cast<unsigned long long>(address),
+                             count);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void RefreshActors(uintptr_t world)
+    {
+        g_actorCache.actors.clear();
+
+        std::vector<uintptr_t> levels;
+        levels.reserve(32);
+        AddLevel(
+            levels,
+            driver->read<uintptr_t>(
+                world + Offset::World::ULevel));
+
+        MyTArray worldLevels =
+            driver->read<MyTArray>(
+                world + Offset::World::Levels);
+        if (DFMEspRuntime::IsPointer(worldLevels.address) &&
+            worldLevels.count > 0 &&
+            worldLevels.count <= 512 &&
+            worldLevels.max >= worldLevels.count)
+        {
+            for (int i = 0; i < worldLevels.count; ++i)
+            {
+                AddLevel(
+                    levels,
+                    driver->read<uintptr_t>(
+                        worldLevels.address +
+                        static_cast<uintptr_t>(i) * sizeof(uintptr_t)));
+            }
+        }
+
+        std::unordered_set<uintptr_t> seen;
+        seen.reserve(4096);
+        g_actorCache.actors.reserve(1024);
+        std::size_t scannedActorPointers = 0;
+        std::size_t validActors = 0, meshActors = 0, stateActors = 0, healthActors = 0;
+
+        auto appendActor = [&](uintptr_t actor, uint32_t slot) {
+            if (!IsObject(actor) || !seen.emplace(actor).second)
+                return;
+            const int nameIndex = driver->read<int>(
+                actor + Offset::Actor::ActorID);
+            std::string className =
+                DFMEspRuntime::NameByIndex(nameIndex);
+            bool player =
+                className.find("Character_") != std::string::npos;
+            bool loot =
+                className.find("InventoryPickup") != std::string::npos ||
+                className.find("BP_Interactor_CodedLock") != std::string::npos ||
+                className.find("BP_DeathBoxScav2") != std::string::npos ||
+                className.find("BP_RewardBox") != std::string::npos ||
+                className.find("NC_BP_Inventory_DeadBody_C") != std::string::npos;
+            if (!player && !loot) {
+                const float category = driver->read<float>(
+                    actor + Offset::InteractorBase::Category);
+                loot = category == kContainerCategory ||
+                       category == kComputerCategory;
+            }
+            // 未命中的对象仍交给固定字段链 PreparePlayer 处理。
+            // PreparePlayer 只接受 Mesh + 0x3D0、Health + 0x10B8 有效的对象。
+            if (!player && !loot)
+                player = true;
+            if (IsObject(actor)) {
+                if (driver->read<uintptr_t>(actor + Offset::Actor::Mesh)) ++meshActors;
+                if (driver->read<uintptr_t>(actor + Offset::Actor::PlayerState)) ++stateActors;
+                if (driver->read<uintptr_t>(actor + Offset::Actor::HealthMgrComponent)) ++healthActors;
+            }
+            if (player || loot) {
+                DFMEspRuntime::ActorRecord record{};
+                record.actor = actor;
+                record.className = std::move(className);
+                record.player = player;
+                record.loot = loot;
+                g_actorCache.actors.push_back(std::move(record));
+            }
+        };
+
+        const uintptr_t gameState = driver->read<uintptr_t>(
+            world + Offset::World::GameState);
+        const uintptr_t pureArray = gameState
+            ? driver->read<uintptr_t>(
+                gameState + Offset::CurrentSeason::PureActorArray)
+            : 0;
+        const int pureCount = gameState
+            ? driver->read<int>(
+                gameState + Offset::CurrentSeason::PureActorCount)
+            : 0;
+        // 人物绘制统一使用已验证的 ULevel Actors 链。
+
+        // 当前版本人物绘制主链：PersistentLevel -> ActorCluster -> Actors TArray
+        // （旧链 0x98 / 0x1F0 自动兜底）。
+        int activeActorMode = -1;
+        int32_t activeActorCount = 0;
+        for (uintptr_t level : levels) {
+                if (scannedActorPointers >= kMaxScannedActorPointers ||
+                    g_actorCache.actors.size() >= kMaxCachedActorRecords)
+                    break;
+                uintptr_t actorAddress = 0;
+                int32_t actorCount = 0;
+                int actorMode = -1;
+                if (!ResolveLevelActors(level, actorAddress, actorCount,
+                                        actorMode))
+                {
+                    EMU_LOGW("ULevel 数组链未命中 level=0x%llX cluster=0x%llX "
+                             "a98=0x%llX/%d a1f0=0x%llX/%d",
+                             static_cast<unsigned long long>(level),
+                             static_cast<unsigned long long>(driver->read<uintptr_t>(
+                                 level + Offset::Level::ActorCluster)),
+                             static_cast<unsigned long long>(driver->read<uintptr_t>(
+                                 level + Offset::Level::ActorArray)),
+                             driver->read<int32_t>(level + Offset::Level::ActorCount),
+                             static_cast<unsigned long long>(driver->read<uintptr_t>(
+                                 level + Offset::Level::ActorArrayFallback)),
+                             driver->read<int32_t>(level + Offset::Level::ActorCountFallback));
+                    continue;
+                }
+                activeActorMode = actorMode;
+                activeActorCount += actorCount;
+                for (int i = 0;
+                     i < actorCount &&
+                     scannedActorPointers < kMaxScannedActorPointers &&
+                     g_actorCache.actors.size() < kMaxCachedActorRecords;
+                     ++i, ++scannedActorPointers) {
+                    appendActor(driver->read<uintptr_t>(
+                        actorAddress + static_cast<uintptr_t>(i) * 8),
+                        static_cast<uint32_t>(i));
+                }
+            }
+        g_actorCache.world = world;
+        g_actorCache.namePool = GName;
+        g_actorCache.pid = game_pid;
+        g_actorCache.nextRefresh =
+            std::chrono::steady_clock::now() + kActorRefreshInterval;
+        char status[128]{};
+        std::snprintf(
+            status,
+            sizeof(status),
+            "Actors=%zu scan=%zu mesh=%zu state=%zu hp=%zu chain=%s n=%d",
+            g_actorCache.actors.size(), scannedActorPointers, meshActors, stateActors, healthActors,
+            activeActorMode >= 0 ? kLevelActorModeNames[activeActorMode] : "none",
+            activeActorCount);
+        SetRuntimeStatus(status);
+    }
+}
+
+namespace DFMEspRuntime
+{
+    bool IsPointer(uintptr_t value)
+    {
+        return value >= kMinPointer && value < kMaxPointer;
+    }
+
+    bool IsFiniteVector(const Vector3 &value)
+    {
+        return std::isfinite(value.x) &&
+               std::isfinite(value.y) &&
+               std::isfinite(value.z) &&
+               std::fabs(value.x) <= 1000000.0f &&
+               std::fabs(value.y) <= 1000000.0f &&
+               std::fabs(value.z) <= 1000000.0f;
+    }
+
+    bool IsWorldVector(const Vector3 &value)
+    {
+        return IsFiniteVector(value) &&
+               !(value.x == 0.0f && value.y == 0.0f && value.z == 0.0f);
+    }
+
+    static bool LooksPrintableName(const std::string &name)
+    {
+        if (name.empty() || name.size() > 96)
+            return false;
+        for (unsigned char ch : name)
+        {
+            if (ch < 0x20 || ch > 0x7E)
+                return false;
+        }
+        return true;
+    }
+
+    std::string NameByIndex(int index)
+    {
+        if (index < 0)
+            return {};
+
+        auto found = g_nameCache.find(index);
+        if (found != g_nameCache.end())
+            return found->second;
+
+        // 本赛季 SDK: BlocksBit=18；旧赛季: 15。用可打印性自动定档并缓存。
+        static std::atomic<int> g_nameBlockBits{-1};
+        int bits = g_nameBlockBits.load();
+        if (bits < 0)
+            bits = 18;
+
+        std::string name = GetName(GName, static_cast<uint32_t>(index), bits);
+        if (!LooksPrintableName(name))
+        {
+            const int other = (bits == 18) ? 15 : 18;
+            std::string alternate =
+                GetName(GName, static_cast<uint32_t>(index), other);
+            if (LooksPrintableName(alternate))
+            {
+                if (g_nameBlockBits.exchange(other) != other)
+                {
+                    EMU_LOGI("FNameBlocksBit 自动定档: %d (index=%d name=\"%s\")",
+                             other, index, alternate.c_str());
+                }
+                name = std::move(alternate);
+            }
+            else if (!LooksPrintableName(name))
+            {
+                g_nameBlockBits.store(bits);
+                name.clear();
+            }
+        }
+        else if (g_nameBlockBits.load() < 0)
+        {
+            g_nameBlockBits.store(bits);
+        }
+
+        if (g_nameCache.size() >= 8192)
+            g_nameCache.clear();
+        g_nameCache.emplace(index, name);
+        return name;
+    }
+
+    void AppendUtf8(std::string &text, uint32_t codePoint)
+    {
+        if (codePoint <= 0x7F)
+        {
+            text.push_back(static_cast<char>(codePoint));
+        }
+        else if (codePoint <= 0x7FF)
+        {
+            text.push_back(static_cast<char>(0xC0 | (codePoint >> 6)));
+            text.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
+        }
+        else if (codePoint <= 0xFFFF)
+        {
+            text.push_back(static_cast<char>(0xE0 | (codePoint >> 12)));
+            text.push_back(
+                static_cast<char>(0x80 | ((codePoint >> 6) & 0x3F)));
+            text.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
+        }
+        else
+        {
+            text.push_back(static_cast<char>(0xF0 | (codePoint >> 18)));
+            text.push_back(
+                static_cast<char>(0x80 | ((codePoint >> 12) & 0x3F)));
+            text.push_back(
+                static_cast<char>(0x80 | ((codePoint >> 6) & 0x3F)));
+            text.push_back(static_cast<char>(0x80 | (codePoint & 0x3F)));
+        }
+    }
+
+    std::string ReadUtf16(uintptr_t address, int count)
+    {
+        if (!IsPointer(address) || count <= 0 || count > 64)
+            return {};
+
+        std::vector<uint16_t> utf16(static_cast<size_t>(count));
+        if (!driver->read(
+                address,
+                utf16.data(),
+                utf16.size() * sizeof(uint16_t)))
+        {
+            return {};
+        }
+
+        std::string result;
+        result.reserve(static_cast<size_t>(count) * 3);
+        for (int i = 0;
+             i < count && utf16[static_cast<size_t>(i)] != 0;
+             ++i)
+        {
+            uint32_t codePoint = utf16[static_cast<size_t>(i)];
+            if (codePoint >= 0xD800 &&
+                codePoint <= 0xDBFF &&
+                i + 1 < count)
+            {
+                uint32_t low = utf16[static_cast<size_t>(i + 1)];
+                if (low >= 0xDC00 && low <= 0xDFFF)
+                {
+                    codePoint =
+                        0x10000 +
+                        ((codePoint - 0xD800) << 10) +
+                        (low - 0xDC00);
+                    ++i;
+                }
+            }
+            AppendUtf8(result, codePoint);
+        }
+        return result;
+    }
+
+    std::string ReadFString(uintptr_t address)
+    {
+        uintptr_t data = driver->read<uintptr_t>(address);
+        int count =
+            driver->read<int>(address + sizeof(uintptr_t));
+        return ReadUtf16(data, count);
+    }
+
+    bool GetFrame(FrameContext &frame)
+    {
+        int frameNumber = ImGui::GetFrameCount();
+        if (frameNumber != g_frameNumber)
+        {
+            g_frameNumber = frameNumber;
+            g_frame = FrameContext{};
+            g_frameValid = BuildFrame(g_frame);
+        }
+
+        if (g_frameValid)
+            frame = g_frame;
+        return g_frameValid;
+    }
+
+    const char *Status()
+    {
+        return g_runtimeStatus;
+    }
+
+    ProjectedPoint Project(
+        const Vector3 &world,
+        const Projection &projection)
+    {
+        Vector3 delta(
+            world.x - projection.camera.x,
+            world.y - projection.camera.y,
+            world.z - projection.camera.z);
+
+        float forward =
+            delta.x * projection.forward.x +
+            delta.y * projection.forward.y +
+            delta.z * projection.forward.z;
+        float right =
+            delta.x * projection.right.x +
+            delta.y * projection.right.y +
+            delta.z * projection.right.z;
+        float up =
+            delta.x * projection.up.x +
+            delta.y * projection.up.y +
+            delta.z * projection.up.z;
+
+        ProjectedPoint result;
+        result.depth = forward;
+        if (forward >= 1.0f)
+        {
+            float scale = projection.focal / forward;
+            result.screen.x = projection.centerX + right * scale;
+            result.screen.y = projection.centerY - up * scale;
+        }
+        else
+        {
+            result.screen.x = projection.centerX + right;
+            result.screen.y = projection.centerY - up;
+        }
+        return result;
+    }
+
+    bool InsideScreen(const ImVec2 &point)
+    {
+        return point.x >= 0.0f &&
+               point.x <= static_cast<float>(abs_ScreenX) &&
+               point.y >= 0.0f &&
+               point.y <= static_cast<float>(abs_ScreenY);
+    }
+
+    bool GetBigMapInfo(
+        const FrameContext &frame,
+        BigMapInfo &info)
+    {
+        int frameNumber = ImGui::GetFrameCount();
+        if (frameNumber != g_bigMapFrameNumber)
+        {
+            g_bigMapFrameNumber = frameNumber;
+            g_bigMapValid = false;
+            g_bigMapInfo = BigMapInfo{};
+
+            bool bigMapController = false;
+            uintptr_t view =
+                FindBigMapView(frame.controller, bigMapController);
+            uintptr_t opened =
+                bigMapController
+                    ? Offset::DFMapBaseHUDView::BigMapOpenDF
+                    : Offset::DFMapBaseHUDView::BigMapOpen;
+            uintptr_t viewport =
+                bigMapController
+                    ? Offset::DFMapBaseHUDView::BigMapViewportDF
+                    : Offset::DFMapBaseHUDView::BigMapViewport;
+            if (view &&
+                (driver->read<uint8_t>(view + opened) & 1) != 0 &&
+                driver->read(
+                    view + viewport,
+                    &g_bigMapInfo,
+                    sizeof(g_bigMapInfo)) &&
+                !(g_bigMapInfo.width <= 0.0f) &&
+                !(g_bigMapInfo.height <= 0.0f))
+            {
+                g_bigMapValid = true;
+            }
+        }
+
+        if (g_bigMapValid)
+            info = g_bigMapInfo;
+        return g_bigMapValid;
+    }
+
+    ImVec2 ProjectBigMap(
+        const Vector3 &world,
+        const BigMapInfo &info)
+    {
+        float mapX = 0.0f;
+        float mapY = 0.0f;
+        if (info.worldOffsetX == 400062)
+        {
+            float transformedX =
+                332280.53125f - info.originX;
+            float transformedY =
+                static_cast<float>(info.worldOffsetY) *
+                    0.8889654278755188f -
+                info.originY;
+            mapX = transformedX - world.y;
+            mapY = world.x + transformedY;
+        }
+        else if (info.worldOffsetX == 330062)
+        {
+            mapX =
+                332289.90625f -
+                world.y -
+                info.originX;
+            mapY =
+                world.x +
+                static_cast<float>(info.worldOffsetY) *
+                    0.9980499744415283f -
+                info.originY;
+        }
+        else
+        {
+            mapX =
+                world.x +
+                static_cast<float>(info.worldOffsetX) -
+                info.originX;
+            mapY =
+                world.y +
+                static_cast<float>(info.worldOffsetY) -
+                info.originY;
+        }
+
+        return ImVec2(
+            mapX / info.width *
+                static_cast<float>(abs_ScreenX),
+            mapY / info.height *
+                static_cast<float>(abs_ScreenY));
+    }
+
+    bool InsideBigMap(const ImVec2 &point)
+    {
+        return !(point.x < 0.0f ||
+                 point.x > static_cast<float>(abs_ScreenX) ||
+                 point.y < 0.0f ||
+                 point.y > static_cast<float>(abs_ScreenY));
+    }
+
+    void DrawOutlinedText(
+        ImDrawList *draw,
+        const ImVec2 &position,
+        const std::string &text,
+        ImU32 color,
+        float fontSize)
+    {
+        if (!draw || text.empty())
+            return;
+
+        ImU32 outline = color & 0xFF000000u;
+        for (int y = -1; y <= 1; ++y)
+        {
+            for (int x = -1; x <= 1; ++x)
+            {
+                if (x == 0 && y == 0)
+                    continue;
+                AddSizedText(
+                    draw,
+                    ImVec2(
+                        position.x + static_cast<float>(x),
+                        position.y + static_cast<float>(y)),
+                    outline,
+                    text.c_str(),
+                    fontSize);
+            }
+        }
+        AddSizedText(
+            draw,
+            position,
+            color,
+            text.c_str(),
+            fontSize);
+    }
+
+    void DrawCenteredText(
+        ImDrawList *draw,
+        const ImVec2 &anchor,
+        const std::string &text,
+        ImU32 color,
+        float fontSize)
+    {
+        if (text.empty())
+            return;
+
+        ImVec2 size =
+            MeasureText(text.c_str(), fontSize);
+        ImVec2 position;
+        if (fontSize > 0.0f)
+        {
+            int width =
+                static_cast<int>(std::ceil(size.x));
+            position = ImVec2(
+                static_cast<float>(
+                    static_cast<int>(anchor.x) -
+                    width / 2),
+                static_cast<float>(
+                    static_cast<int>(anchor.y)));
+        }
+        else
+        {
+            position = ImVec2(
+                anchor.x - size.x * 0.5f,
+                anchor.y);
+        }
+        DrawOutlinedText(
+            draw,
+            position,
+            text,
+            color,
+            fontSize);
+    }
+
+    const std::vector<ActorRecord> &GetActors(uintptr_t world)
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (g_actorCache.world != world ||
+            g_actorCache.namePool != GName ||
+            g_actorCache.pid != game_pid ||
+            now >= g_actorCache.nextRefresh)
+        {
+            if (g_actorCache.namePool != GName ||
+                g_actorCache.pid != game_pid)
+            {
+                g_nameCache.clear();
+            }
+            RefreshActors(world);
+        }
+        return g_actorCache.actors;
+    }
+
+    void Reset()
+    {
+        g_frameNumber = -1;
+        g_frameValid = false;
+        g_frame = FrameContext{};
+        g_bigMapFrameNumber = -1;
+        g_bigMapValid = false;
+        g_bigMapInfo = BigMapInfo{};
+        g_actorCache = ActorCache{};
+        g_nameCache.clear();
+        SetRuntimeStatus("已重置");
+    }
+}
