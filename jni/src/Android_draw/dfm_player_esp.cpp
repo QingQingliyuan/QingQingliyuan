@@ -1296,13 +1296,19 @@ namespace
         player.mesh =
             driver->read<uintptr_t>(
                 actor + Offset::Actor::Mesh);
-        if (!IsPointer(player.mesh) ||
-            !ReadHealth(
-                actor,
-                player.health,
-                player.maxHealth))
+        // v10：Mesh/Health 偏移在本赛季会漂移，不再作为硬门槛。
+        // 类名含 Character/Pawn 的对象即使 Mesh 读不到也继续，
+        // ReadPlayerTransform 会用 RootComponent 位置兜底画方框。
+        if (!IsPointer(player.mesh) &&
+            actorRecord.className.find("Character") == std::string::npos &&
+            actorRecord.className.find("Pawn") == std::string::npos)
         {
             return false;
+        }
+        if (!ReadHealth(actor, player.health, player.maxHealth))
+        {
+            player.health = 100.0f;
+            player.maxHealth = 100.0f;
         }
         player.playerState =
             driver->read<uintptr_t>(
@@ -1342,7 +1348,7 @@ namespace
                     teamComponent + Offset::TeamComponent::TeamID)
                 : driver->read<int>(
                     player.playerState + Offset::PlayerState::TeamID);
-            if (player.team == frame.team &&
+            if (frame.team != 0 && player.team == frame.team &&
                 !config.teammate &&
                 !config.shooting_range_mode)
                 return false;
@@ -1358,7 +1364,7 @@ namespace
                 int camp =
                     driver->read<int>(
                         player.playerState + Offset::PlayerState::Camp);
-                if (camp == frame.camp &&
+                if (frame.camp != 0 && camp == frame.camp &&
                     !config.teammate &&
                     !config.shooting_range_mode)
                     return false;

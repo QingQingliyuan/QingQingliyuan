@@ -275,10 +275,13 @@ namespace
     }
 
     // 相机 POV 全部失效时，用本地 Pawn 合成视角：
-    //   位置 = Pawn 世界坐标 + 眼高；旋转 = Controller::ControlRotation；FOV = 90
+    //   位置 = Pawn 世界坐标 + 眼高
+    //   旋转 = ControlRotation 候选 → Pawn ViewYaw/ViewPitch
+    //   FOV  = 90
     bool BuildSyntheticView(uintptr_t pawn,
                             uintptr_t controller,
-                            MinimalViewInfo &view)
+                            MinimalViewInfo &view,
+                            const char **rotationSource)
     {
         Vector3 location{};
         if (!ReadActorLocation(pawn, location))
@@ -298,20 +301,54 @@ namespace
         }
 
         FRotator rotation{};
-        if (!driver->read(controller + Offset::Controller::ControlRotation,
-                          &rotation, sizeof(rotation)) ||
-            !std::isfinite(rotation.Pitch) ||
-            !std::isfinite(rotation.Yaw) ||
-            !std::isfinite(rotation.Roll))
+        const char *source = "none";
+        bool haveRotation = false;
+        static const uint32_t kControlRotationOffsets[] = {
+            0x3D8, 0x3E0, 0x3D0, 0x3E8};
+        for (uint32_t offset : kControlRotationOffsets)
         {
-            rotation.Pitch = 0.0f;
-            rotation.Yaw = 0.0f;
-            rotation.Roll = 0.0f;
+            FRotator probe{};
+            if (!driver->read(controller + offset, &probe, sizeof(probe)))
+                continue;
+            if (!std::isfinite(probe.Pitch) ||
+                !std::isfinite(probe.Yaw) ||
+                !std::isfinite(probe.Roll))
+                continue;
+            if (std::fabs(probe.Pitch) > 89.0f ||
+                std::fabs(probe.Yaw) > 720.0f ||
+                std::fabs(probe.Roll) > 90.0f)
+                continue;
+            if (probe.Pitch == 0.0f && probe.Yaw == 0.0f &&
+                probe.Roll == 0.0f)
+                continue;
+            rotation = probe;
+            source = "ctrl";
+            haveRotation = true;
+            break;
+        }
+        if (!haveRotation)
+        {
+            const float yaw =
+                driver->read<float>(pawn + Offset::Actor::ViewYaw);
+            const float pitch =
+                driver->read<float>(pawn + Offset::Actor::ViewPitch);
+            if (std::isfinite(yaw) && std::isfinite(pitch) &&
+                std::fabs(yaw) <= 720.0f && std::fabs(pitch) <= 89.0f &&
+                !(yaw == 0.0f && pitch == 0.0f))
+            {
+                rotation.Pitch = pitch;
+                rotation.Yaw = yaw;
+                rotation.Roll = 0.0f;
+                source = "view";
+                haveRotation = true;
+            }
         }
 
         view.Location = Vector3(location.x, location.y, location.z + eyeHeight);
         view.Rotation = rotation;
         view.FOV = 90.0f;
+        if (rotationSource != nullptr)
+            *rotationSource = source;
         return IsValidView(view);
     }
 
@@ -326,6 +363,8 @@ namespace
     };
 
     bool ReadCameraPov(uintptr_t cameraManager,
+                       const Vector3 &anchor,
+                       bool hasAnchor,
                        MinimalViewInfo &view,
                        const char **source)
     {
@@ -344,11 +383,122 @@ namespace
                                     &probe.FOV, sizeof(probe.FOV));
             if (!ok || !IsValidView(probe))
                 continue;
+            // v10：候选必须贴近本地 Pawn，否则就是命中了垃圾字段。
+            if (hasAnchor)
+            {
+                const float dx = probe.Location.x - anchor.x;
+                const float dy = probe.Location.y - anchor.y;
+                const float dz = probe.Location.z - anchor.z;
+                if (dx * dx + dy * dy + dz * dz > 4000.0f * 4000.0f)
+                    continue;
+            }
             view = probe;
             if (source != nullptr)
                 *source = candidate.name;
             return true;
         }
+        return false;
+    }
+
+    // ===== v10: PlayerCameraManager POV 扫描 =====
+    // 本赛季 SDK 未解出 CameraCachePrivate。按「POV.Location 必须贴近本地 Pawn」
+    // 的强约束在 0x370..0x4380 内分帧扫描，命中后缓存偏移。
+    std::atomic<uint32_t> g_povScanCursor(0x370);
+    std::atomic<uint32_t> g_povFoundOffset(0);
+    std::atomic<uintptr_t> g_povFoundCamera(0);
+
+    bool ReadPovAt(uintptr_t cameraManager, uint32_t offset,
+                   MinimalViewInfo &view)
+    {
+        Vector3 location{};
+        FRotator rotation{};
+        float fov = 0.0f;
+        if (!driver->read(cameraManager + offset,
+                          &location, sizeof(location)) ||
+            !driver->read(cameraManager + offset + 0x10,
+                          &rotation, sizeof(rotation)) ||
+            !driver->read(cameraManager + offset + 0x1C,
+                          &fov, sizeof(fov)))
+            return false;
+        if (!DFMEspRuntime::IsWorldVector(location))
+            return false;
+        if (!std::isfinite(rotation.Pitch) ||
+            !std::isfinite(rotation.Yaw) ||
+            !std::isfinite(rotation.Roll))
+            return false;
+        if (std::fabs(rotation.Pitch) > 89.0f ||
+            std::fabs(rotation.Yaw) > 720.0f ||
+            std::fabs(rotation.Roll) > 90.0f)
+            return false;
+        if (!(fov > 20.0f && fov < 140.0f))
+            return false;
+        view.Location = location;
+        view.Rotation = rotation;
+        view.FOV = fov;
+        return true;
+    }
+
+    bool TryCachedCameraPov(uintptr_t cameraManager,
+                            const Vector3 &anchor,
+                            bool hasAnchor,
+                            MinimalViewInfo &view)
+    {
+        const uint32_t cachedOffset = g_povFoundOffset.load();
+        if (cachedOffset == 0 ||
+            g_povFoundCamera.load() != cameraManager)
+            return false;
+        MinimalViewInfo probe{};
+        if (!ReadPovAt(cameraManager, cachedOffset, probe))
+            return false;
+        if (hasAnchor)
+        {
+            const float dx = probe.Location.x - anchor.x;
+            const float dy = probe.Location.y - anchor.y;
+            const float dz = probe.Location.z - anchor.z;
+            if (dx * dx + dy * dy + dz * dz > 4000.0f * 4000.0f)
+            {
+                g_povFoundOffset.store(0);
+                g_povFoundCamera.store(0);
+                return false;
+            }
+        }
+        view = probe;
+        return true;
+    }
+
+    bool ScanCameraPov(uintptr_t cameraManager,
+                       const Vector3 &anchor,
+                       MinimalViewInfo &view,
+                       uint32_t &foundOffset)
+    {
+        uint32_t cursor = g_povScanCursor.load();
+        if (cursor < 0x370 || cursor >= 0x4380)
+            cursor = 0x370;
+        constexpr uint32_t kStep = 8;
+        constexpr uint32_t kBudget = 128; // 每帧最多 128 个候选
+        uint32_t scanned = 0;
+        while (cursor + 0x20 <= 0x4380 && scanned < kBudget)
+        {
+            MinimalViewInfo probe{};
+            if (ReadPovAt(cameraManager, cursor, probe))
+            {
+                const float dx = probe.Location.x - anchor.x;
+                const float dy = probe.Location.y - anchor.y;
+                const float dz = probe.Location.z - anchor.z;
+                if (dx * dx + dy * dy + dz * dz <= 2500.0f * 2500.0f)
+                {
+                    view = probe;
+                    foundOffset = cursor;
+                    g_povFoundOffset.store(cursor);
+                    g_povFoundCamera.store(cameraManager);
+                    g_povScanCursor.store(0x370);
+                    return true;
+                }
+            }
+            cursor += kStep;
+            ++scanned;
+        }
+        g_povScanCursor.store(cursor >= 0x4380 ? 0x370 : cursor);
         return false;
     }
 
@@ -660,19 +810,54 @@ namespace
             }
         }
 
-        // v9：相机 POV 命中就用真相机；全失效时用 Pawn 合成视角兜底，
-        // 保证 Frame 一定建立、ESP 一定进入绘制。
+        // v10：POV 解析顺序
+        //   1) 扫描缓存偏移（贴近 Pawn 的 POV）
+        //   2) 旧候选 0x37C0 / 0x2D70（带距离校验）
+        //   3) 0x370..0x4380 分帧扫描
+        //   4) Pawn 合成视角（旋转多候选）
         const char *cameraSource = nullptr;
         MinimalViewInfo view{};
         bool haveView = false;
-        if (DFMEspRuntime::IsPointer(frame.cameraManager) &&
-            ReadCameraPov(frame.cameraManager, view, &cameraSource))
+        Vector3 pawnLocation{};
+        const bool hasPawnLocation =
+            ReadActorLocation(frame.pawn, pawnLocation);
+        if (DFMEspRuntime::IsPointer(frame.cameraManager))
         {
-            haveView = true;
+            if (TryCachedCameraPov(frame.cameraManager, pawnLocation,
+                                   hasPawnLocation, view))
+            {
+                cameraSource = "scan-cache";
+                haveView = true;
+            }
+            else if (ReadCameraPov(frame.cameraManager, pawnLocation,
+                                   hasPawnLocation, view, &cameraSource))
+            {
+                haveView = true;
+            }
+            else if (hasPawnLocation)
+            {
+                uint32_t foundOffset = 0;
+                if (ScanCameraPov(frame.cameraManager, pawnLocation, view,
+                                  foundOffset))
+                {
+                    static char s_scanSource[40];
+                    std::snprintf(s_scanSource, sizeof(s_scanSource),
+                                  "scan(0x%X)", foundOffset);
+                    cameraSource = s_scanSource;
+                    haveView = true;
+                }
+            }
         }
-        else if (BuildSyntheticView(frame.pawn, frame.controller, view))
+        const char *rotationSource = nullptr;
+        if (!haveView &&
+            BuildSyntheticView(frame.pawn, frame.controller, view,
+                               &rotationSource))
         {
-            cameraSource = "synthetic(pawn)";
+            static char s_syntheticSource[48];
+            std::snprintf(s_syntheticSource, sizeof(s_syntheticSource),
+                          "synthetic(pawn,%s)",
+                          rotationSource != nullptr ? rotationSource : "none");
+            cameraSource = s_syntheticSource;
             haveView = true;
         }
         if (!haveView || !BuildProjection(view, frame.projection))
@@ -699,10 +884,15 @@ namespace
             {
                 lastSource = cameraSource;
                 lastLog = now;
-                EMU_LOGI("camera source=%s loc=(%.0f,%.0f,%.0f) fov=%.1f",
+                EMU_LOGI("camera source=%s loc=(%.0f,%.0f,%.0f) "
+                         "rot=(%.1f,%.1f,%.1f) fov=%.1f",
                          cameraSource ? cameraSource : "unknown",
                          frame.view.Location.x, frame.view.Location.y,
-                         frame.view.Location.z, frame.view.FOV);
+                         frame.view.Location.z,
+                         frame.view.Rotation.Pitch,
+                         frame.view.Rotation.Yaw,
+                         frame.view.Rotation.Roll,
+                         frame.view.FOV);
             }
         }
         SetRuntimeStatus("Frame已建立");
@@ -1000,10 +1190,29 @@ namespace
                 loot = category == kContainerCategory ||
                        category == kComputerCategory;
             }
-            // 未命中的对象仍交给固定字段链 PreparePlayer 处理。
-            // PreparePlayer 只接受 Mesh + 0x3D0、Health + 0x10B8 有效的对象。
+            // v10：未命中人物/物资白名单时，排除明显非角色类名，
+            // 其余对象交给 PreparePlayer 用 RootComponent 位置兜底绘制。
             if (!player && !loot)
-                player = true;
+            {
+                static const char *const kNonActorHints[] = {
+                    "Controller", "Volume", "Trigger", "Projectile", "Weapon",
+                    "Pickup", "Interactor", "GameState", "PlayerState", "HUD",
+                    "Component", "Manager", "Settings", "World", "Level",
+                    "Camera", "Sound", "Emitter", "Light", "Sky", "Fog",
+                    "Landscape", "StaticMesh", "SkeletalMesh", "Blueprint",
+                    "Function", "Class", "Struct", "Enum", "Package",
+                    "Property", "Subsystem", "Asset", "Material", "Texture"};
+                bool excluded = false;
+                for (const char *hint : kNonActorHints)
+                {
+                    if (className.find(hint) != std::string::npos)
+                    {
+                        excluded = true;
+                        break;
+                    }
+                }
+                player = !excluded;
+            }
             if (IsObject(actor)) {
                 if (driver->read<uintptr_t>(actor + Offset::Actor::Mesh)) ++meshActors;
                 if (driver->read<uintptr_t>(actor + Offset::Actor::PlayerState)) ++stateActors;
