@@ -16,7 +16,10 @@
 #include <cstring>
 #include <ctime>
 
+#include <atomic>
+#include <chrono>
 #include <dirent.h>
+#include <thread>
 #include <unistd.h>
 
 namespace
@@ -54,6 +57,14 @@ uint64_t g_readFail = 0;
 uint64_t g_regionsFail = 0;
 
 char g_lastError[160] = "-";
+
+// v16: 扫描/反汇编/Unicorn 全部挪到后台线程。之前 RunDiscovery 直接在
+// 渲染线程里跑（扫 100MB + 反汇编 + 12 个候选），实测掉到 1.6 FPS。
+std::thread g_worker;
+std::atomic<bool> g_workerStarted{false};
+std::atomic<bool> g_workerExit{false};
+std::atomic<bool> g_probeRequest{false};
+std::atomic<bool> g_probeBusy{false};
 
 uint64_t NowMs()
 {
@@ -409,6 +420,41 @@ bool EmuWanted()
 {
 	return config.emu_decrypt && config.decrypt_method == 3;
 }
+
+void WorkerLoop()
+{
+	while (!g_workerExit.load())
+	{
+		if (g_probeRequest.exchange(false))
+		{
+			g_probeBusy.store(true);
+			RunDiscovery();
+			g_probeBusy.store(false);
+		}
+		std::this_thread::sleep_for(std::chrono::milliseconds(80));
+	}
+}
+
+void EnsureWorker()
+{
+	if (g_workerStarted.load())
+		return;
+	g_workerExit.store(false);
+	if (g_worker.joinable())
+		g_worker.join();
+	g_worker = std::thread(WorkerLoop);
+	g_workerStarted.store(true);
+}
+
+void StopWorker()
+{
+	g_workerExit.store(true);
+	if (g_worker.joinable())
+		g_worker.join();
+	g_workerStarted.store(false);
+	g_probeRequest.store(false);
+	g_probeBusy.store(false);
+}
 }
 
 namespace emu
@@ -516,15 +562,18 @@ void Tick(pid_t pid, uintptr_t libUE4)
 	const uint64_t interval = g_probeOk
 								  ? 8000
 								  : (g_probeAttempts >= 3 ? 30000 : 10000);
-	if (now - g_lastDiscoveryMs >= interval)
+	if (now - g_lastDiscoveryMs >= interval && !g_probeBusy.load())
 	{
 		g_lastDiscoveryMs = now;
-		RunDiscovery();
+		// 把扫描/反汇编/Unicorn 交给后台线程，渲染线程只置一个请求位。
+		EnsureWorker();
+		g_probeRequest.store(true);
 	}
 }
 
 void Reset()
 {
+	StopWorker();
 	CoordDecrypt::Reset();
 	g_configured = false;
 	g_attachedLogged = false;
@@ -546,6 +595,9 @@ void Reset()
 
 void RetryNow()
 {
+	// 先停后台线程再清状态：否则 CoordDecrypt::Reset() 会和正在跑的
+	// Probe 抢同一把锁，按钮按下去像卡死。
+	StopWorker();
 	CoordDecrypt::Reset();
 	g_lastDiscoveryMs = 0;
 	g_lastScanLogMs = 0;
@@ -601,6 +653,10 @@ void SetComponentHint(uint64_t component)
 bool TryReadCoordinate(uint64_t component, float &x, float &y, float &z)
 {
 	if (!EmuWanted() || !g_probeOk || !g_configured)
+		return false;
+	// 后台正在扫描/反汇编时直接跳过：TryRead 会等 CoordDecrypt 的锁，
+	// 等下去就是每帧卡住（之前 1.6 FPS 的来源之一）。
+	if (g_probeBusy.load())
 		return false;
 	if (component < 0x10000 || (component & 0x7) != 0)
 		return false;

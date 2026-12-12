@@ -60,6 +60,30 @@ namespace coord_dec {
             return ring_offset;
         }
 
+        // 诊断：把 find_dec 失败时的入口方法反汇编落盘。
+        uint64_t analyzed_end_address() {
+            return entry ? entry->end_address() : 0;
+        }
+
+        uint32_t analyzed_madd_count() {
+            if (!entry) {
+                return 0;
+            }
+            const uint32_t stop = binary_.insn_count();
+            uint32_t count = 0;
+            for (uint32_t i = entry->start_i(); i < stop; ++i) {
+                const int id = binary_.id_at(i);
+                if (id == ARM64_INS_MADD || id == ARM64_INS_SMADDL) {
+                    ++count;
+                }
+            }
+            return count;
+        }
+
+        void dump_entry_text(FILE* out, uint64_t address, uint32_t max_count) {
+            binary_.dump_text(out, address, max_count);
+        }
+
         int find_dec(uint64_t entry_address);
 
         void setup_param() {

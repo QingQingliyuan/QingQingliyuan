@@ -83,6 +83,12 @@ uint64_t g_cachedShellcodeBase = 0;
 uint64_t g_cachedShellcodeSize = 0;
 std::vector<uint8_t> g_cachedShellcode;
 
+// v16 诊断：find_dec 失败时把候选方法的反汇编 + component 结构落盘，
+// 供离线补 finder 模式（每把加密不同，只能靠真机样本迭代）。
+constexpr const char *kEvidenceDisasmPath = "/sdcard/JoJo_dec.txt";
+int g_evidenceCandidates = 0;
+bool g_componentDumped = false;
+
 uint64_t Untag(uint64_t value)
 {
 	return value & 0x00FFFFFFFFFFFFFFULL;
@@ -116,6 +122,34 @@ void CloseDecryptLocked()
 	g_cachedShellcodeBase = 0;
 	g_cachedShellcodeSize = 0;
 	std::vector<uint8_t>().swap(g_cachedShellcode);
+	g_evidenceCandidates = 0;
+	g_componentDumped = false;
+}
+
+void DumpComponentOnce(uint64_t component, uint64_t keyOffset)
+{
+	if (g_componentDumped || !IsPointer(component))
+		return;
+	g_componentDumped = true;
+
+	uint8_t buffer[0x400]{};
+	if (!ReadMemory(component, buffer, sizeof(buffer)))
+		return;
+	FILE *dump = std::fopen(kEvidenceDisasmPath, "a");
+	if (!dump)
+		return;
+	std::fprintf(dump,
+				 "\n=== component 0x%llX  (+0x0..+0x400, keyOffset candidate 0x%llX) ===\n",
+				 static_cast<unsigned long long>(component),
+				 static_cast<unsigned long long>(keyOffset));
+	for (size_t offset = 0; offset < sizeof(buffer); offset += 16)
+	{
+		std::fprintf(dump, "0x%04zX:", offset);
+		for (size_t i = 0; i < 16; ++i)
+			std::fprintf(dump, " %02X", buffer[offset + i]);
+		std::fprintf(dump, "\n");
+	}
+	std::fclose(dump);
 }
 
 bool ParseContextLegacy(uint64_t libUE4, uint64_t &context, uint64_t &entry)
@@ -421,6 +455,8 @@ bool PrepareParameters(uint64_t component, uint64_t keyOffset)
 
 bool TryInitFromBridge(uint64_t context, uint64_t entry, uint64_t component)
 {
+	DumpComponentOnce(component, kDecryptKeyOffset);
+
 	uint64_t shellcodeBase = 0;
 	std::vector<uint8_t> shellcode;
 	uint64_t analysisEntry = 0;
@@ -444,8 +480,42 @@ bool TryInitFromBridge(uint64_t context, uint64_t entry, uint64_t component)
 	}
 	if (g_findDec.find_dec(analysisEntry) != 0)
 	{
-		std::printf("[bridge] FAIL: find_dec entry=0x%llX\n",
-					static_cast<unsigned long long>(analysisEntry));
+		const uint64_t methodEnd = g_findDec.analyzed_end_address();
+		const uint32_t maddCount = g_findDec.analyzed_madd_count();
+		std::printf("[bridge] FAIL: find_dec entry=0x%llX end=0x%llX madd=%u\n",
+					static_cast<unsigned long long>(analysisEntry),
+					static_cast<unsigned long long>(methodEnd),
+					maddCount);
+		if (g_evidenceCandidates < 6)
+		{
+			++g_evidenceCandidates;
+			FILE *dump = std::fopen(kEvidenceDisasmPath, "a");
+			if (dump)
+			{
+				std::fprintf(dump,
+							 "\n=== cand %d ctx=0x%llX entry=0x%llX analysis=0x%llX end=0x%llX madd=%u ===\n",
+							 g_evidenceCandidates,
+							 static_cast<unsigned long long>(context),
+							 static_cast<unsigned long long>(entry),
+							 static_cast<unsigned long long>(analysisEntry),
+							 static_cast<unsigned long long>(methodEnd),
+							 maddCount);
+				g_findDec.dump_entry_text(dump, analysisEntry, 2200);
+				std::fclose(dump);
+				std::printf("[bridge] evidence appended: %s (cand %d)\n",
+							kEvidenceDisasmPath, g_evidenceCandidates);
+				if (g_evidenceCandidates <= 3)
+				{
+					// 日志里也留一份前 400 条：只要重新导出 JoJo_emu.log
+					// 就能直接看到失败候选的反汇编，不用再单独取文件。
+					std::printf("--- cand %d disasm @0x%llX (first 400) ---\n",
+								g_evidenceCandidates,
+								static_cast<unsigned long long>(analysisEntry));
+					g_findDec.dump_entry_text(stdout, analysisEntry, 400);
+					std::printf("--- end cand %d ---\n", g_evidenceCandidates);
+				}
+			}
+		}
 		return false;
 	}
 	if (coord_dec::init_unicorn(g_findDec) != 0)

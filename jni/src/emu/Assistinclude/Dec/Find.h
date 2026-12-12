@@ -4,6 +4,7 @@
 #include <functional>
 #include <string>
 #include <iostream>
+#include <cstdio>
 #include "DecFormat.h"
 
     enum FIND_TYPE {
@@ -871,6 +872,36 @@
 
         uint64_t end_addr() {
             return end_address;
+        }
+
+        uint32_t insn_count() {
+            return count;
+        }
+
+        int id_at(uint32_t index) {
+            if (insn == nullptr || index >= count) {
+                return 0;
+            }
+            return insn[index].id;
+        }
+
+        // 把指定地址起的反汇编文本写给 out（用于把「找不到模式」的证据
+        // 落盘/进日志，方便离线改 finder）。
+        void dump_text(FILE* out, uint64_t address, uint32_t max_count) {
+            if (!out || !insn) {
+                return;
+            }
+            uint32_t start = index(address);
+            uint32_t stop = start + max_count;
+            if (stop > count) {
+                stop = count;
+            }
+            for (uint32_t i = start; i < stop; ++i) {
+                std::fprintf(out, "0x%llX  %-10s %s\n",
+                             static_cast<unsigned long long>(insn[i].address),
+                             insn[i].mnemonic ? insn[i].mnemonic : "",
+                             insn[i].op_str ? insn[i].op_str : "");
+            }
         }
 
         void reset() {
