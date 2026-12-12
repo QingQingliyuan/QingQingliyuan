@@ -140,7 +140,8 @@ void DumpComponentOnce(uint64_t component, uint64_t keyOffset)
 		return;
 	g_componentDumped = true;
 
-	uint8_t buffer[0x400]{};
+	// v18: 加宽到 0x600 并追加 8 字节槽解读，key 候选不再靠猜。
+	uint8_t buffer[0x600]{};
 	if (!ReadMemory(component, buffer, sizeof(buffer)))
 		return;
 	FILE *dump = std::fopen(kEvidenceDisasmPath, "a");
@@ -156,6 +157,33 @@ void DumpComponentOnce(uint64_t component, uint64_t keyOffset)
 		for (size_t i = 0; i < 16; ++i)
 			std::fprintf(dump, " %02X", buffer[offset + i]);
 		std::fprintf(dump, "\n");
+	}
+	std::fprintf(dump, "--- u64 slots (offset: value  [kind]) ---\n");
+	for (size_t offset = 0; offset + 8 <= sizeof(buffer); offset += 8)
+	{
+		uint64_t raw = 0;
+		std::memcpy(&raw, buffer + offset, sizeof(raw));
+		const uint64_t untagged = raw & 0x00FFFFFFFFFFFFFFULL;
+		const char *kind = "zero";
+		if (raw == 0)
+			kind = "zero";
+		else if (IsPointer(untagged))
+			kind = "ptr";
+		else if ((raw & 0xFFFFFFFF00000000ULL) == 0 && raw < 0x10000)
+			kind = "small";
+		else
+		{
+			float f = 0.0f;
+			std::memcpy(&f, &raw, sizeof(f));
+			if (std::isfinite(f) && std::fabs(f) > 1e-6f && std::fabs(f) < 1e9f)
+				kind = "float";
+			else
+				kind = "raw";
+		}
+		std::fprintf(dump, "  +0x%03zX: 0x%016llX  [%s]\n",
+					 offset,
+					 static_cast<unsigned long long>(raw),
+					 kind);
 	}
 	std::fclose(dump);
 }
@@ -527,6 +555,7 @@ bool PrepareParameters(uint64_t component, uint64_t keyOffset)
 	for (auto &param : g_findDec.mem_param_list)
 	{
 		std::string detail;
+		const uint64_t rootBefore = param.value;
 		if (!ResolveMemoryParam(param, &detail))
 		{
 			std::printf("[bridge] params FAIL keyOff=0x%llX stage=resolve param=%s %s\n",
@@ -535,6 +564,12 @@ bool PrepareParameters(uint64_t component, uint64_t keyOffset)
 						detail.c_str());
 			return false;
 		}
+		std::printf("[bridge] params ok keyOff=0x%llX param=%s chain=%zu root=0x%llX -> 0x%llX\n",
+					static_cast<unsigned long long>(keyOffset),
+					param.name.c_str(),
+					param.offset.size(),
+					static_cast<unsigned long long>(rootBefore),
+					static_cast<unsigned long long>(param.value));
 	}
 
 	g_findDec.setup_param();

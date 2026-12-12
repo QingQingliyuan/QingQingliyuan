@@ -11,7 +11,8 @@ struct BridgeCandidate
 	uint64_t slot = 0;    // address of the pointer slot inside libUE4
 	uint64_t object = 0;  // bridge object the slot points at
 	uint64_t ctx = 0;     // u64[object - 8]
-	uint64_t entry = 0;   // u64[object + 0xA0]
+	uint64_t entry = 0;   // u64[object + entryOffset]
+	uint32_t entryOffset = 0xA0; // v18: 真机版本不一定是 0xA0，兜底扫描会实测
 	int score = 0;
 };
 
@@ -32,6 +33,7 @@ struct BridgeScanResult
 	uint64_t rejectExec = 0;
 	uint64_t rejectNoMadd = 0;
 	uint64_t fallbackHeads = 0;
+	std::vector<uint32_t> entryOffsets; // 兜底扫描实测到的 entry 字段偏移
 	std::vector<BridgeCandidate> candidates;
 };
 

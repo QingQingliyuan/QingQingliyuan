@@ -17,6 +17,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <mutex>
 
 namespace DFMEspRuntime
 {
@@ -1186,21 +1187,31 @@ namespace
             ++shown;
         }
         std::string candidates;
+        int candidateShown = 0;
         for (const auto &entry : sorted)
         {
+            if (candidateShown >= 16)
+                break;
             if (entry.second.mesh > 0 && entry.second.state > 0 &&
                 entry.second.health > 0 && !entry.first.empty())
             {
                 if (!candidates.empty())
                     candidates += ",";
                 candidates += entry.first;
+                ++candidateShown;
             }
         }
         if (!candidates.empty())
             EMU_LOGI("ActorClassDump: 候选玩家类名=%s", candidates.c_str());
     }
 
+    // v18: 原来只有一个全局模式缓存，6 个 level 的链各不相同，每 0.9 秒
+    // 互相顶掉 -> 每轮刷 6 行日志 + 6 次三选一探测。改成按 level 缓存。
     std::atomic<int> g_levelActorMode{-1};
+    std::unordered_map<uintptr_t, int> g_levelActorModeByLevel;
+    std::mutex g_levelActorModeMutex;
+    // 每个 level 只打印一次命中日志，避免刷屏。
+    std::unordered_set<uintptr_t> g_levelActorLogged;
     const char *const kLevelActorModeNames[3] = {
         "ActorCluster(0xC8)+0x28", "Legacy(0x98)", "Internal(0x1F0)"};
 
@@ -1242,7 +1253,14 @@ namespace
     bool ResolveLevelActors(uintptr_t level, uintptr_t &address,
                             int32_t &count, int &mode)
     {
-        const int cached = g_levelActorMode.load();
+        // 先查这个 level 自己上次命中的模式（O(1)，不打日志）。
+        int cached = -1;
+        {
+            std::lock_guard<std::mutex> lock(g_levelActorModeMutex);
+            const auto it = g_levelActorModeByLevel.find(level);
+            if (it != g_levelActorModeByLevel.end())
+                cached = it->second;
+        }
         if (cached >= 0 && ReadLevelActors(level, cached, address, count))
         {
             mode = cached;
@@ -1253,7 +1271,15 @@ namespace
             if (ReadLevelActors(level, candidate, address, count))
             {
                 mode = candidate;
-                if (g_levelActorMode.exchange(candidate) != candidate)
+                bool logIt = false;
+                {
+                    std::lock_guard<std::mutex> lock(g_levelActorModeMutex);
+                    g_levelActorModeByLevel[level] = candidate;
+                    if (g_levelActorLogged.size() < 256)
+                        logIt = g_levelActorLogged.insert(level).second;
+                }
+                g_levelActorMode.store(candidate);
+                if (logIt)
                 {
                     EMU_LOGI("ULevel 数组链命中: %s level=0x%llX addr=0x%llX "
                              "count=%d",

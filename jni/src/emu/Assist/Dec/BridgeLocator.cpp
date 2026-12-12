@@ -22,10 +22,14 @@ constexpr size_t kMaxRejectLog = 48;
 
 // v17 P2: 代码段兜底扫描参数。
 constexpr uint64_t kExecChunk = 1ULL * 1024 * 1024;
-constexpr uint64_t kMaxExecScan = 512ULL * 1024 * 1024;
+// v18: 512MB 一轮要烧 4~5 秒 CPU（实测 03:15:28 -> 03:15:39 之间 fps 掉到 12）。
+// 兜底本来就只是“万一桥形状变了”的保险，压到 64MB 足够覆盖 .text 前段，
+// 再配合 emu_runtime 侧的失败闩锁，避免每轮重复扫。
+constexpr uint64_t kMaxExecScan = 64ULL * 1024 * 1024;
+constexpr uint64_t kMaxFallbackDataScan = 32ULL * 1024 * 1024;
 constexpr uint64_t kHeadBacktrack = 0x800;
-constexpr size_t kMaxHits = 512;
-constexpr size_t kMaxHeads = 32;
+constexpr size_t kMaxHits = 256;
+constexpr size_t kMaxHeads = 24;
 
 // MADD/SMADDL: (insn & 0x7FE08000) == 0x1B000000 / 0x1B200000
 // sf 位被掩掉，所以 0x9B.. 与 0x1B.. 都能命中。
@@ -262,6 +266,7 @@ BridgeScanResult Scan(uint64_t libUE4, size_t maxCandidates)
 
 	std::vector<BridgeCandidate> found;
 	std::unordered_set<uint64_t> seenObjects;
+	std::unordered_map<uint64_t, uint32_t> maddByEntry;
 	uint64_t total = 0;
 	size_t logged = 0;
 
@@ -321,14 +326,17 @@ BridgeScanResult Scan(uint64_t libUE4, size_t maxCandidates)
 				std::memcpy(&entry, object + 0xA8, sizeof(entry));    // *(p + 0xA0)
 				++result.shapeOk;
 
-				// P0-1: 桥对象必须自回指（self == p）。这是桥对象的身份特征，
-				// 只做“像指针”检查会放进一堆假组合。
-				if (Untag(self) != pointer)
-				{
-					++result.rejectSelf;
-					Reject("self", cursor + offset, pointer, Untag(ctx), Untag(entry), Untag(self));
-					continue;
-				}
+				// v18: 真机日志显示 156215 个候选的 self 全是同一个值、
+				// entry 也全是同一个地址 —— 这版桥对象不是严格自回指。
+				// self 降级为加分项，硬条件交给 ctx 可读 + entry 在 exec +
+				// 方法体内有 MADD，并按 entry 去重（同 entry 只读一次 0x800）。
+				const uint64_t selfU = Untag(self);
+				const bool selfBack =
+					selfU == pointer ||
+					(selfU >= pointer && selfU < pointer + 0x400) ||
+					(selfU + 0x400 >= pointer && selfU < pointer);
+				if (!selfBack)
+					++result.rejectSelf; // 只计数，不丢弃
 
 				// P0-2: ctx 必须 8 字节对齐且 ctx-8 起 0x200 字节可读。
 				if (!IsPointer(Untag(ctx)) || (Untag(ctx) & 0x7) != 0)
@@ -354,11 +362,23 @@ BridgeScanResult Scan(uint64_t libUE4, size_t maxCandidates)
 				}
 
 				// P0-4: 方法体前 0x800 字节内必须有 MADD/SMADDL。
-				const uint32_t madd = CountMaddNear(Untag(entry));
+				// 同一 entry 只读一次：真机里几十万候选会收敛到少数几个 entry。
+				const uint64_t entryU = Untag(entry);
+				uint32_t madd = 0;
+				const auto cachedMadd = maddByEntry.find(entryU);
+				if (cachedMadd != maddByEntry.end())
+				{
+					madd = cachedMadd->second;
+				}
+				else
+				{
+					madd = CountMaddNear(entryU);
+					maddByEntry.emplace(entryU, madd);
+				}
 				if (madd == 0)
 				{
 					++result.rejectNoMadd;
-					Reject("no-madd", cursor + offset, pointer, Untag(ctx), Untag(entry), 0);
+					Reject("no-madd", cursor + offset, pointer, Untag(ctx), entryU, 0);
 					continue;
 				}
 
@@ -367,7 +387,10 @@ BridgeScanResult Scan(uint64_t libUE4, size_t maxCandidates)
 				candidate.object = pointer;
 				candidate.ctx = Untag(ctx);
 				candidate.entry = Untag(entry);
+				candidate.entryOffset = 0xA0;
 				candidate.score = 1 + static_cast<int>(std::min<uint32_t>(madd, 8)) * 2;
+				if (selfBack)
+					candidate.score += 6; // 自引用是强特征
 				if (candidate.object >= segment.begin && candidate.object < segment.end)
 					candidate.score += 1; // static singleton
 				if (candidate.slot < segment.fileEnd)
@@ -520,10 +543,10 @@ BridgeScanResult ScanCodeFallback(uint64_t libUE4, size_t maxCandidates)
 	uint64_t total = 0;
 	for (const Segment &segment : segments)
 	{
-		if (total >= kMaxTotalScan || found.size() >= maxCandidates)
+		if (total >= kMaxFallbackDataScan || found.size() >= maxCandidates)
 			break;
 		const uint64_t segmentCap = std::min<uint64_t>(segment.end - segment.begin, kMaxSegmentScan);
-		const uint64_t scanEnd = segment.begin + std::min(segmentCap, kMaxTotalScan - total);
+		const uint64_t scanEnd = segment.begin + std::min(segmentCap, kMaxFallbackDataScan - total);
 		total += scanEnd - segment.begin;
 		result.bytesScanned += scanEnd - segment.begin;
 
@@ -551,10 +574,34 @@ BridgeScanResult ScanCodeFallback(uint64_t libUE4, size_t maxCandidates)
 				uint64_t ctx = 0;
 				uint64_t entry = 0;
 				std::memcpy(&ctx, object + 0x00, sizeof(ctx));
-				std::memcpy(&entry, object + 0xA8, sizeof(entry));
+				// v18: 真机里 32 个 SMADDL 函数头没有任何一个出现在 +0xA0，
+				// 说明这版桥对象的 entry 字段不在 0xA0。这里不再写死偏移，
+				// 而是在整个对象里找“哪个槽等于某个函数头”，并记录偏移。
+				uint32_t entryOff = 0;
+				bool entryFound = false;
+				for (uint32_t off = 0; off + 8 <= sizeof(object); off += 8)
+				{
+					uint64_t raw = 0;
+					std::memcpy(&raw, object + off, sizeof(raw));
+					if (!headSet.count(Untag(raw)))
+						continue;
+					entry = raw;
+					entryOff = off;
+					entryFound = true;
+					break;
+				}
 				++result.shapeOk;
-				if (!headSet.count(Untag(entry)))
+				if (!entryFound)
 					continue;
+				if (result.entryOffsets.size() < 16 &&
+					std::find(result.entryOffsets.begin(), result.entryOffsets.end(), entryOff) == result.entryOffsets.end())
+				{
+					result.entryOffsets.push_back(entryOff);
+					std::printf("[bridge] fallback entry offset +0x%X object=0x%llX entry=0x%llX\n",
+								entryOff,
+								static_cast<unsigned long long>(pointer),
+								static_cast<unsigned long long>(Untag(entry)));
+				}
 				if (!IsPointer(Untag(ctx)) || (Untag(ctx) & 0x7) != 0)
 				{
 					++result.rejectAlign;
@@ -571,6 +618,7 @@ BridgeScanResult ScanCodeFallback(uint64_t libUE4, size_t maxCandidates)
 				candidate.object = pointer;
 				candidate.ctx = Untag(ctx);
 				candidate.entry = Untag(entry);
+				candidate.entryOffset = entryOff;
 				candidate.score = 1;
 				seenObjects.insert(pointer);
 				found.push_back(candidate);

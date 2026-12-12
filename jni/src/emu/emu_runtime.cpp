@@ -41,6 +41,12 @@ uint64_t g_lastWaitLogMs = 0;
 
 int g_candidates = 0;
 bool g_probeOk = false;
+// v18: 桥扫描连续失败计数。兜底扫描很贵（要读几十 MB 代码段），
+// 连续失败到阈值就停手，不再定时重扫，只在用户点「重新探测」时重来。
+int g_scanFailStreak = 0;
+bool g_scanGivenUp = false;
+// v18: 只有用户点「重新探测」才置位，用来允许跑一次昂贵的代码段兜底。
+bool g_manualProbe = false;
 bool g_unicornReady = false;
 bool g_paramsReady = false;
 uint64_t g_keyOffset = 0;
@@ -331,6 +337,12 @@ void RunDiscovery()
 		return;
 	}
 	++g_probeAttempts;
+	// v18: 已经放弃就只做一次轻量确认，不再跑完整扫描。
+	if (g_scanGivenUp)
+	{
+		emu::SetLastError("桥扫描已停手（连续 %d 次无候选），点「重新探测」重试", g_scanFailStreak);
+		return;
+	}
 	coord_dec::BridgeScanResult scan = coord_dec::Scan(g_base, 12);
 	const uint64_t now = NowMs();
 	const bool changed = (now - g_lastScanLogMs) >= 5000;
@@ -358,22 +370,48 @@ void RunDiscovery()
 
 	if (scan.candidates.empty())
 	{
-		// P2: 桥形状全被拒 → 代码段兜底（SMADDL + STP/STR [sp] → 函数头 →
-		// ctx 表反查），仍然交给 find_dec 裁判。
-		const auto fallback = coord_dec::ScanCodeFallback(g_base, 8);
-		EMU_LOGW("scan bridge empty, fallback: %s heads=%llu cand=%zu",
-				 fallback.message,
-				 static_cast<unsigned long long>(fallback.fallbackHeads),
-				 fallback.candidates.size());
-		if (fallback.candidates.empty())
+		// v18: 兜底扫描要读几十 MB 代码段，实测一轮烧 4.6s、fps 掉到 12。
+		// 自动轮次一律不跑它，只在用户点「重新探测」(g_manualProbe) 时跑一次。
+		if (g_manualProbe)
+		{
+			g_manualProbe = false;
+			const auto fallback = coord_dec::ScanCodeFallback(g_base, 8);
+			EMU_LOGW("manual fallback: %s heads=%llu cand=%zu",
+					 fallback.message,
+					 static_cast<unsigned long long>(fallback.fallbackHeads),
+					 fallback.candidates.size());
+			if (!fallback.candidates.empty())
+			{
+				scan = fallback;
+				g_scanFailStreak = 0;
+				g_candidates = static_cast<int>(scan.candidates.size());
+				// 落到下面的候选循环
+			}
+			else
+			{
+				g_candidates = 0;
+				++g_scanFailStreak;
+				emu::SetLastError("scan: no bridge candidate (%s)", scan.message);
+				return;
+			}
+		}
+		else
 		{
 			g_candidates = 0;
+			++g_scanFailStreak;
+			// 连续 3 次（≈30s）无候选就停手，别让后台线程一直空转。
+			if (g_scanFailStreak >= 3)
+			{
+				g_scanGivenUp = true;
+				EMU_LOGW("scan given up after %d empty rounds; 点「重新探测」可重试",
+						 g_scanFailStreak);
+			}
 			emu::SetLastError("scan: no bridge candidates (%s)", scan.message);
 			return;
 		}
-		scan = fallback;
 	}
 
+	g_scanFailStreak = 0;
 	g_candidates = static_cast<int>(scan.candidates.size());
 
 	size_t index = 0;
@@ -603,6 +641,9 @@ void Reset()
 	g_pid = 0;
 	g_base = 0;
 	g_candidates = 0;
+	g_scanFailStreak = 0;
+	g_scanGivenUp = false;
+	g_manualProbe = false;
 	g_probeOk = false;
 	g_unicornReady = false;
 	g_paramsReady = false;
@@ -622,6 +663,9 @@ void RetryNow()
 	g_lastDiscoveryMs = 0;
 	g_lastScanLogMs = 0;
 	g_lastWaitLogMs = 0;
+	g_scanFailStreak = 0;
+	g_scanGivenUp = false;
+	g_manualProbe = true; // RetryNow 是手动动作
 	g_candidates = 0;
 	g_probeOk = false;
 	g_unicornReady = false;
