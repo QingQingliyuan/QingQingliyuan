@@ -214,7 +214,8 @@ int main()
         {
             const DFMPlayerEsp::Stats esp = DFMPlayerEsp::GetStats();
             EMU_LOGI("loop: fps=%.1f ready=%d world=0x%llX actors=%d "
-                     "drawn=%d screen=%d bone=%d/%d | %s",
+                     "drawn=%d screen=%d bone=%d/%d "
+                     "coord=%d/%d [A%d B%d M%d R%d U%d E%d] method=%d | %s",
                      ImGui::GetIO().Framerate,
                      gameReady ? 1 : 0,
                      static_cast<unsigned long long>(game_world()),
@@ -223,6 +224,15 @@ int main()
                      esp.screenPlayers,
                      esp.boneSuccess,
                      esp.boneFailure,
+                     esp.coordOk,
+                     esp.coordFail,
+                     esp.coordA,
+                     esp.coordB,
+                     esp.coordMesh,
+                     esp.coordRoot,
+                     esp.coordUdp,
+                     esp.coordEmu,
+                     config.decrypt_method,
                      DFMEspRuntime::Status());
             nextHeartbeat = now + std::chrono::seconds(2);
         }

@@ -48,6 +48,7 @@ const char *SourceName(Source source) noexcept
     case Source::Mesh: return "Mesh transform";
     case Source::Root: return "Root transform";
     case Source::Udp: return "UDP decrypt";
+    case Source::Emu: return "外部模拟解密";
     }
     return "Unknown";
 }

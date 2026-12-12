@@ -11,6 +11,7 @@
 #include "physx_los.h"
 #include "decrypt/coordinate_selection.h"
 #include "decrypt/udp_coordinate_table.h"
+#include "emu/emu_runtime.h"
 
 #include <algorithm>
 #include <array>
@@ -21,6 +22,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -161,6 +163,124 @@ namespace
     DFMPlayerEsp::Stats g_espStats{};
     JoJoCoordinates::Diagnostics g_coordinateDiagnostics{};
     std::uint64_t g_coordinateFrame = 0;
+
+    // 坐标解密：记录每个 Actor 上一帧采用的位置，用于「候选矩阵」的
+    // 时间连续性挑选。加密状态下状态位可能不可信，但同一实体的坐标
+    // 不会在一帧内跨越大半张地图，这个约束比 flag 更可靠。
+    struct LastActorPosition
+    {
+        Vector3 position{};
+        std::uint64_t frame = 0;
+    };
+    std::unordered_map<uintptr_t, LastActorPosition> g_lastActorPositions;
+
+    float CandidateDistance(const Vector3 &a, const Vector3 &b)
+    {
+        const float dx = a.x - b.x;
+        const float dy = a.y - b.y;
+        const float dz = a.z - b.z;
+        return std::sqrt(dx * dx + dy * dy + dz * dz);
+    }
+
+    bool IsPlausibleDecryptedPosition(const Vector3 &position)
+    {
+        return jojo::babao::IsValidCoordinate(
+            {position.x, position.y, position.z});
+    }
+
+    // 「坐标解密」= 候选矩阵挑选：
+    //   1) A(+0x168) / B(+0x220) / Mesh / Root 全部作为候选；
+    //   2) 不再强制要求 A 的状态位合法（加密账号的状态位可能被改写）；
+    //   3) 有历史位置时按时间连续性选，没有历史时按离相机最近选；
+    //   4) A/B 优先，Mesh/Root 加惩罚，避免骨骼矩阵把点甩飞。
+    bool PickDecryptedCandidate(
+        uintptr_t actor,
+        const jojo::babao::EntitySnapshot &snapshot,
+        bool meshValid,
+        const Vector3 &meshPosition,
+        bool rootValid,
+        const Vector3 &rootPosition,
+        const Vector3 &observer,
+        Vector3 &out,
+        JoJoCoordinates::Source &source)
+    {
+        struct Candidate
+        {
+            Vector3 position{};
+            JoJoCoordinates::Source source = JoJoCoordinates::Source::None;
+            float penalty = 0.0f;
+        };
+        Candidate candidates[4]{};
+        size_t count = 0;
+        const auto addCandidate =
+            [&](const Vector3 &position, JoJoCoordinates::Source kind, float penalty)
+        {
+            if (count >= 4 || !IsPlausibleDecryptedPosition(position))
+                return;
+            candidates[count++] = {position, kind, penalty};
+        };
+        if (snapshot.candidateARead)
+            addCandidate({snapshot.candidateA.x, snapshot.candidateA.y,
+                          snapshot.candidateA.z},
+                         JoJoCoordinates::Source::CandidateA, 0.0f);
+        if (snapshot.candidateBRead)
+            addCandidate(Vector3{snapshot.candidateB.x,
+                                 snapshot.candidateB.y,
+                                 snapshot.candidateB.z},
+                         JoJoCoordinates::Source::CandidateB, 0.0f);
+        if (meshValid)
+            addCandidate(meshPosition, JoJoCoordinates::Source::Mesh, 5000.0f);
+        if (rootValid)
+            addCandidate(rootPosition, JoJoCoordinates::Source::Root, 8000.0f);
+        if (count == 0)
+            return false;
+
+        const auto last = g_lastActorPositions.find(actor);
+        const bool hasLast = last != g_lastActorPositions.end() &&
+            g_coordinateFrame >= last->second.frame &&
+            g_coordinateFrame - last->second.frame <= 8;
+
+        float bestScore = std::numeric_limits<float>::max();
+        size_t best = 0;
+        for (size_t index = 0; index < count; ++index)
+        {
+            float score = 0.0f;
+            if (hasLast)
+            {
+                score = CandidateDistance(candidates[index].position,
+                                          last->second.position);
+                // 允许载具/传送等突变，但把大跳变排到最后。
+                if (score > 10000.0f)
+                    score += 100000.0f;
+            }
+            else
+            {
+                score = CandidateDistance(candidates[index].position, observer);
+            }
+            score += candidates[index].penalty;
+            if (score < bestScore)
+            {
+                bestScore = score;
+                best = index;
+            }
+        }
+
+        out = candidates[best].position;
+        source = candidates[best].source;
+        g_lastActorPositions[actor] = {out, g_coordinateFrame};
+        if (g_lastActorPositions.size() > 512)
+        {
+            for (auto it = g_lastActorPositions.begin();
+                 it != g_lastActorPositions.end();)
+            {
+                if (g_coordinateFrame - it->second.frame > 32)
+                    it = g_lastActorPositions.erase(it);
+                else
+                    ++it;
+            }
+        }
+        return true;
+    }
 
     // ---- UDP 解密 → 坐标表（大肥鱼粥 4.9 链路） ----
     // g_unpackPackets  ：内存采样次数（与 UDP 包数无关，仅 UI 计数）
@@ -762,6 +882,45 @@ namespace
         ++g_coordinateDiagnostics.sampled;
         CountUnpackSample();
 
+        jojo::babao::EntitySnapshot snapshot{};
+        const bool rootPointerRead = driver->read(
+            actor + Offset::Actor::RootComponent,
+            &snapshot.rawComponent, sizeof(snapshot.rawComponent));
+        const uintptr_t root = static_cast<uintptr_t>(
+            jojo::babao::ClearPointerTag(snapshot.rawComponent));
+        const bool rootPointerValid = rootPointerRead &&
+            jojo::babao::IsValidComponent(root);
+
+        // 外部模拟解密（Unicorn）：按 RootComponent 查坐标环。
+        // 这条链路只有位置，没有骨骼旋转，所以按「仅位置」模式绘制。
+        if (config.emu_decrypt && rootPointerValid)
+        {
+            emu::SetComponentHint(root);
+            float ex = 0.0f, ey = 0.0f, ez = 0.0f;
+            if (emu::TryReadCoordinate(root, ex, ey, ez))
+            {
+                component = {};
+                component.Rotation.w = 1.0f;
+                component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
+                component.Translation = Vector3{
+                    ex,
+                    ey,
+                    ez + static_cast<float>(config.coordinate_compensation)};
+                result.memoryFallback = true;
+                result.udp = true;
+                ++g_espStats.coordOk;
+                ++g_espStats.coordEmu;
+                ++g_coordinateDiagnostics.succeeded;
+                CountUnpackCoordinate();
+                g_coordinateDiagnostics.lastSource =
+                    JoJoCoordinates::Source::Emu;
+                g_coordinateDiagnostics.lastX = ex;
+                g_coordinateDiagnostics.lastY = ey;
+                g_coordinateDiagnostics.lastZ = ez;
+                return true;
+            }
+        }
+
         // 解密方式 = UDP 且「UDP 优先」时，先用解出来的坐标；
         // 没命中（或未开优先）才走内存直读。
         if (config.udp_decrypt && config.udp_priority)
@@ -780,6 +939,8 @@ namespace
                     uz + static_cast<float>(config.coordinate_compensation)};
                 result.memoryFallback = true;
                 result.udp = true;
+                ++g_espStats.coordOk;
+                ++g_espStats.coordUdp;
                 ++g_coordinateDiagnostics.succeeded;
                 CountUnpackCoordinate();
                 ++g_udpCoordHits;
@@ -792,15 +953,6 @@ namespace
                 return true;
             }
         }
-
-        jojo::babao::EntitySnapshot snapshot{};
-        const bool rootPointerRead = driver->read(
-            actor + Offset::Actor::RootComponent,
-            &snapshot.rawComponent, sizeof(snapshot.rawComponent));
-        const uintptr_t root = static_cast<uintptr_t>(
-            jojo::babao::ClearPointerTag(snapshot.rawComponent));
-        const bool rootPointerValid = rootPointerRead &&
-            jojo::babao::IsValidComponent(root);
 
         ++g_coordinateDiagnostics.mesh.attempted;
         const bool meshReadOk =
@@ -901,7 +1053,33 @@ namespace
             g_coordinateDiagnostics.root.valid += input.rootValid;
             input.rootPosition = {relative.x, relative.y, relative.z};
         }
-        const auto selected = JoJoCoordinates::Select(input, mode);
+        JoJoCoordinates::SelectionResult selected{};
+        // 坐标解密（候选矩阵）：加密账号的 A/B 状态位可能被改写，
+        // 这里不再信任 flag，用「坐标本身合理 + 帧间连续」来挑选。
+        // 只要该模式开启，就先走候选矩阵；挑不出再回落到标准选择。
+        if (config.coordinate_decrypt)
+        {
+            Vector3 decrypted{};
+            JoJoCoordinates::Source decryptedSource =
+                JoJoCoordinates::Source::None;
+            if (PickDecryptedCandidate(
+                    actor,
+                    snapshot,
+                    meshPositionOk,
+                    component.Translation,
+                    rootTransformPositionOk,
+                    rootTransform.Translation,
+                    observer,
+                    decrypted,
+                    decryptedSource))
+            {
+                selected.valid = true;
+                selected.position = {decrypted.x, decrypted.y, decrypted.z};
+                selected.source = decryptedSource;
+            }
+        }
+        if (!selected.valid)
+            selected = JoJoCoordinates::Select(input, mode);
 
         const uintptr_t capsule =
             driver->read<uintptr_t>(
@@ -935,6 +1113,8 @@ namespace
                         uz + static_cast<float>(config.coordinate_compensation)};
                     result.memoryFallback = true;
                     result.udp = true;
+                    ++g_espStats.coordOk;
+                    ++g_espStats.coordUdp;
                     ++g_coordinateDiagnostics.succeeded;
                     CountUnpackCoordinate();
                     ++g_udpCoordHits;
@@ -946,6 +1126,15 @@ namespace
                     g_coordinateDiagnostics.lastZ = uz;
                     return true;
                 }
+            }
+            ++g_espStats.coordFail;
+            if ((snapshot.candidateARead &&
+                 !jojo::babao::IsCandidateAStatusValid(snapshot.candidateA)) ||
+                (snapshot.candidateBRead &&
+                 !jojo::babao::IsValidCoordinate(snapshot.candidateB)) ||
+                !rootPointerValid)
+            {
+                ++g_espStats.coordSuspect;
             }
             ++g_coordinateDiagnostics.failed;
             return false;
@@ -964,6 +1153,21 @@ namespace
                 400.0f);
         }
         result.memoryFallback = selected.source != JoJoCoordinates::Source::Mesh;
+        // 没有可信 Mesh 旋转时一律只画位置，避免用单位矩阵解骨骼画飞。
+        result.udp = !meshTransformOk &&
+            selected.source != JoJoCoordinates::Source::Mesh;
+        g_lastActorPositions[actor] = {
+            Vector3{selected.position.x, selected.position.y, selected.position.z},
+            g_coordinateFrame};
+        ++g_espStats.coordOk;
+        switch (selected.source)
+        {
+        case JoJoCoordinates::Source::CandidateA: ++g_espStats.coordA; break;
+        case JoJoCoordinates::Source::CandidateB: ++g_espStats.coordB; break;
+        case JoJoCoordinates::Source::Mesh: ++g_espStats.coordMesh; break;
+        case JoJoCoordinates::Source::Root: ++g_espStats.coordRoot; break;
+        default: break;
+        }
         ++g_coordinateDiagnostics.succeeded;
         CountUnpackCoordinate();
         g_coordinateDiagnostics.lastSource = selected.source;
@@ -1948,6 +2152,7 @@ namespace JoJoCoordinates
     {
         g_coordinateDiagnostics = {};
         g_coordinateFrame = 0;
+        g_lastActorPositions.clear();
     }
 }
 
@@ -1960,6 +2165,7 @@ namespace DFMPlayerEsp
         g_espStats = {};
         JoJoCoordinates::ResetDiagnostics();
         g_udpMatchedIds.clear();
+        g_lastActorPositions.clear();
         g_radarDragging = false;
         g_radarDragOffsetX = 0;
         g_radarDragOffsetY = 0;
@@ -1971,6 +2177,7 @@ namespace DFMPlayerEsp
         dfm::visibility::Reset();
         g_espStats = {};
         JoJoCoordinates::ResetDiagnostics();
+        g_lastActorPositions.clear();
     }
 
     Stats GetStats()

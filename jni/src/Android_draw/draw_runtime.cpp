@@ -192,6 +192,22 @@ void Layout_tick_UI()
                         espStats.screenPlayers,
                         espStats.actorRecords,
                         espStats.boneSuccess);
+            ImGui::Text("坐标: ok %d / fail %d | A %d B %d 网格 %d 根 %d UDP %d 外部 %d",
+                        espStats.coordOk,
+                        espStats.coordFail,
+                        espStats.coordA,
+                        espStats.coordB,
+                        espStats.coordMesh,
+                        espStats.coordRoot,
+                        espStats.coordUdp,
+                        espStats.coordEmu);
+            if (espStats.coordSuspect > 0)
+                ImGui::TextColored(
+                    ImVec4(1.0f, 0.45f, 0.45f, 1.0f),
+                    "坐标疑似加密：%d 个候选被拒；到「解密」页开启坐标/UDP/外部模拟",
+                    espStats.coordSuspect);
+            if (espStats.actorRecords == 0)
+                ImGui::TextDisabled("缓存 0：迷雾/服务器只同步视野内实体，属正常现象");
             ImGui::Text("Frame: %s", DFMEspRuntime::Status());
             ImGui::EndTabItem();
         }
@@ -221,7 +237,7 @@ void Layout_tick_UI()
             if (config.decrypt_method == 0)
                 ImGui::TextDisabled("解密已关闭：坐标与 UDP 都不走");
             else if (config.decrypt_method == 1)
-                ImGui::TextDisabled("坐标解密：内存直读 + 候选校验");
+                ImGui::TextDisabled("坐标解密：A/B 候选矩阵 + 状态位放宽 + 帧间连续");
             else if (config.decrypt_method == 2)
                 ImGui::TextDisabled("UDP解密：TwT 抓包 + RC4 + 33 进制校验");
             else
@@ -240,6 +256,10 @@ void Layout_tick_UI()
                             es.paramsReady ? "OK" : "FAIL",
                             static_cast<unsigned long long>(es.keyOffset),
                             static_cast<unsigned long long>(es.ringOffset));
+                ImGui::Text("组件入口 0x%llX (%s) | 扫描 %d 次",
+                            static_cast<unsigned long long>(es.componentHint),
+                            es.autoHint ? "自动抓取" : "文件/未就绪",
+                            es.probeAttempts);
                 ImGui::Text("坐标成功 %llu | 失败 %llu | PACGA %llu/%llu",
                             static_cast<unsigned long long>(es.coordOk),
                             static_cast<unsigned long long>(es.coordFail),
@@ -585,4 +605,44 @@ void DrawWatermark(ImDrawList *draw)
         stats.drawnPlayers > 0 ? IM_COL32(120, 255, 120, 230)
                                : IM_COL32(255, 210, 120, 230),
         counts);
+
+    char coord[224]{};
+    std::snprintf(
+        coord,
+        sizeof(coord),
+        "坐标 ok %d / fail %d ｜ A %d B %d 网格 %d 根 %d UDP %d 外部 %d",
+        stats.coordOk,
+        stats.coordFail,
+        stats.coordA,
+        stats.coordB,
+        stats.coordMesh,
+        stats.coordRoot,
+        stats.coordUdp,
+        stats.coordEmu);
+    draw->AddText(
+        ImVec2(168.0f, static_cast<float>(abs_ScreenY - 114)),
+        stats.coordFail > 0 ? IM_COL32(255, 190, 110, 220)
+                            : IM_COL32(160, 220, 255, 210),
+        coord);
+
+    if (stats.coordSuspect > 0)
+    {
+        char suspect[160]{};
+        std::snprintf(
+            suspect,
+            sizeof(suspect),
+            "坐标疑似加密：%d 个实体候选被拒 → 解密页开坐标/UDP/外部模拟",
+            stats.coordSuspect);
+        draw->AddText(
+            ImVec2(168.0f, static_cast<float>(abs_ScreenY - 136)),
+            IM_COL32(255, 120, 120, 235),
+            suspect);
+    }
+    else if (stats.actorRecords == 0)
+    {
+        draw->AddText(
+            ImVec2(168.0f, static_cast<float>(abs_ScreenY - 136)),
+            IM_COL32(200, 200, 200, 190),
+            "缓存 0：迷雾/服务器只同步视野内实体（不是绘制故障）");
+    }
 }

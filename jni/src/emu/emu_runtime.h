@@ -24,6 +24,9 @@ struct Status
 	uint64_t coordFail = 0;
 	uint64_t pacgaOk = 0;
 	uint64_t pacgaFail = 0;
+	uint64_t componentHint = 0;   // 用于初始化的 scene component（自动抓取或文件提示）
+	bool autoHint = false;        // true = 由玩家 Actor 自动抓取
+	int probeAttempts = 0;        // 已经跑过几次桥扫描/Probe
 	char lastError[160] = {};
 };
 
@@ -32,4 +35,9 @@ void Tick(pid_t pid, uintptr_t libUE4);
 void Reset();
 Status GetStatus();
 void SetLastError(const char *format, ...);
+// 玩家 Actor 的 RootComponent：第一次拿到有效指针时自动作为解密入口，
+// 并写入 /sdcard/emu_component.txt，下次启动直接复用。
+void SetComponentHint(uint64_t component);
+// 外部模拟解密：只在 Probe 成功（paramsReady）后才真正读坐标。
+bool TryReadCoordinate(uint64_t component, float &x, float &y, float &z);
 }

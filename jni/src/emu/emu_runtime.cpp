@@ -9,6 +9,7 @@
 #include "driver/driver.h"
 
 #include <cerrno>
+#include <cmath>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +28,8 @@ bool g_attachedLogged = false;
 bool g_enabledLogged = false;
 bool g_waitingLogged = false;
 uint64_t g_component = 0;
+bool g_componentAuto = false;
+int g_probeAttempts = 0;
 uint64_t g_lastDiscoveryMs = 0;
 uint64_t g_lastCoordMs = 0;
 uint64_t g_lastWarnMs = 0;
@@ -286,8 +289,37 @@ uint64_t LoadComponentHint()
 	return 0;
 }
 
+void SaveComponentHint(uint64_t component)
+{
+	const char *path = "/sdcard/emu_component.txt";
+	FILE *file = std::fopen(path, "w");
+	if (!file)
+	{
+		EMU_LOGW("component hint 写入 %s 失败（下次启动需重新抓取）", path);
+		return;
+	}
+	std::fprintf(file, "0x%llX\n", static_cast<unsigned long long>(component));
+	std::fclose(file);
+	EMU_LOGI("component hint 已保存: %s = 0x%llX",
+			 path, static_cast<unsigned long long>(component));
+}
+
 void RunDiscovery()
 {
+	if (g_component == 0)
+		g_component = LoadComponentHint();
+	if (g_component == 0)
+	{
+		const uint64_t waitNow = NowMs();
+		if (waitNow - g_lastScanLogMs >= 8000)
+		{
+			g_lastScanLogMs = waitNow;
+			EMU_LOGW("component hint: none（等玩家 Actor 的 RootComponent 自动抓取，不做无头扫描）");
+		}
+		emu::SetLastError("等待玩家组件指针（需先识别到 Actor）");
+		return;
+	}
+	++g_probeAttempts;
 	const auto scan = coord_dec::Scan(g_base, 12);
 	g_candidates = static_cast<int>(scan.candidates.size());
 	const uint64_t now = NowMs();
@@ -325,11 +357,9 @@ void RunDiscovery()
 				 candidate.score);
 	}
 
-	g_component = LoadComponentHint();
-	if (g_component != 0)
-		EMU_LOGI("component hint active: 0x%llX", static_cast<unsigned long long>(g_component));
-	else
-		EMU_LOGI("component hint: none（走全量候选扫描）");
+	EMU_LOGI("component hint active: 0x%llX source=%s",
+			 static_cast<unsigned long long>(g_component),
+			 g_componentAuto ? "auto" : "file");
 
 	EMU_LOGI("probe start: base=0x%llX component=0x%llX",
 			 static_cast<unsigned long long>(g_base),
@@ -437,6 +467,8 @@ void Tick(pid_t pid, uintptr_t libUE4)
 		g_configured = false;
 		g_attachedLogged = false;
 		g_component = 0;
+		g_componentAuto = false;
+		g_probeAttempts = 0;
 		g_coordOk = 0;
 		g_coordFail = 0;
 		g_pacgaOk = 0;
@@ -456,47 +488,35 @@ void Tick(pid_t pid, uintptr_t libUE4)
 		g_configured = true;
 	}
 
+	if (g_component == 0)
+	{
+		const uint64_t hint = LoadComponentHint();
+		if (hint != 0)
+		{
+			g_component = hint;
+			g_componentAuto = false;
+			EMU_LOGI("component hint loaded: 0x%llX", static_cast<unsigned long long>(hint));
+		}
+		else
+		{
+			const uint64_t waitNow = NowMs();
+			if (!g_waitingLogged || waitNow - g_lastWaitLogMs >= 8000)
+			{
+				g_lastWaitLogMs = waitNow;
+				g_waitingLogged = true;
+				EMU_LOGW("等玩家组件：外部模拟需要 Actor->RootComponent，识别到第一个玩家后自动开始");
+			}
+			return;
+		}
+	}
+
 	const uint64_t now = NowMs();
-	const uint64_t interval = g_probeOk ? 5000 : 2000;
+	// 桥扫描要读几十 MB + 逐个跑 Unicorn，失败重试拉长到 10 s，避免卡渲染线程。
+	const uint64_t interval = g_probeOk ? 8000 : 10000;
 	if (now - g_lastDiscoveryMs >= interval)
 	{
 		g_lastDiscoveryMs = now;
 		RunDiscovery();
-	}
-
-	if (g_component != 0 && now - g_lastCoordMs >= 1000)
-	{
-		g_lastCoordMs = now;
-		CoordDecrypt::Coordinate coordinate{};
-		if (CoordDecrypt::GetActor(base, g_component, coordinate))
-		{
-			++g_coordOk;
-			if (g_coordOk <= 5 || (g_coordOk % 10) == 0)
-			{
-				EMU_LOGI("coord OK #%llu: %.2f %.2f %.2f",
-						 static_cast<unsigned long long>(g_coordOk),
-						 coordinate.x,
-						 coordinate.y,
-						 coordinate.z);
-			}
-			emu::SetLastError("-");
-		}
-		else
-		{
-			++g_coordFail;
-			if (now - g_lastWarnMs >= 10000)
-			{
-				g_lastWarnMs = now;
-				EMU_LOGW("coord FAIL: 连续失败 %llu 次（component=0x%llX keyOff=0x%llX ringOff=0x%llX）",
-						 static_cast<unsigned long long>(g_coordFail),
-						 static_cast<unsigned long long>(g_component),
-						 static_cast<unsigned long long>(g_keyOffset),
-						 static_cast<unsigned long long>(g_ringOffset));
-				SetLastError("coord read FAIL x%llu (component=0x%llX)",
-							 static_cast<unsigned long long>(g_coordFail),
-							 static_cast<unsigned long long>(g_component));
-			}
-		}
 	}
 }
 
@@ -506,6 +526,8 @@ void Reset()
 	g_configured = false;
 	g_attachedLogged = false;
 	g_component = 0;
+	g_componentAuto = false;
+	g_probeAttempts = 0;
 	g_pid = 0;
 	g_base = 0;
 	g_candidates = 0;
@@ -537,7 +559,58 @@ Status GetStatus()
 	status.coordFail = g_coordFail;
 	status.pacgaOk = g_pacgaOk;
 	status.pacgaFail = g_pacgaFail;
+	status.componentHint = g_component;
+	status.autoHint = g_componentAuto;
+	status.probeAttempts = g_probeAttempts;
 	std::snprintf(status.lastError, sizeof(status.lastError), "%s", g_lastError);
 	return status;
+}
+
+void SetComponentHint(uint64_t component)
+{
+	if (!EmuWanted())
+		return;
+	if (component < 0x10000 || (component & 0x7) != 0)
+		return;
+	if (g_component != 0)
+		return;
+	g_component = component;
+	g_componentAuto = true;
+	EMU_LOGI("component auto-hint: 0x%llX（来自玩家 RootComponent）",
+			 static_cast<unsigned long long>(component));
+	SaveComponentHint(component);
+}
+
+bool TryReadCoordinate(uint64_t component, float &x, float &y, float &z)
+{
+	if (!EmuWanted() || !g_probeOk || !g_configured)
+		return false;
+	if (component < 0x10000 || (component & 0x7) != 0)
+		return false;
+
+	CoordDecrypt::Coordinate coordinate{};
+	if (!CoordDecrypt::TryRead(component, coordinate))
+	{
+		++g_coordFail;
+		return false;
+	}
+	if (!std::isfinite(coordinate.x) || !std::isfinite(coordinate.y) ||
+		!std::isfinite(coordinate.z))
+	{
+		++g_coordFail;
+		return false;
+	}
+	++g_coordOk;
+	x = coordinate.x;
+	y = coordinate.y;
+	z = coordinate.z;
+	if (g_coordOk <= 5 || (g_coordOk % 64) == 0)
+	{
+		EMU_LOGI("emu coord OK #%llu: %.2f %.2f %.2f (component=0x%llX)",
+				 static_cast<unsigned long long>(g_coordOk),
+				 x, y, z,
+				 static_cast<unsigned long long>(component));
+	}
+	return true;
 }
 }
