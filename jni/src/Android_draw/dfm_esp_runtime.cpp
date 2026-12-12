@@ -3,6 +3,7 @@
 #include "Offsets.h"
 #include "draw.h"
 #include "emu/emu_log.h"
+#include "world_locator.h"
 
 #include <algorithm>
 #include <atomic>
@@ -233,6 +234,161 @@ namespace
         return false;
     }
 
+    // 本赛季 UWorld::OwningGameInstance 的偏移在个别账号/构建上会漂移，
+    // 0x190 读出来可能是 4 字节对齐的伪指针（例如 0x...DFC）。
+    // 这里按候选偏移逐个验证到 LocalPlayer -> PlayerController -> Camera，
+    // 只要有一条链能读出合法 POV 就采用。
+    bool TryResolveGameInstance(uintptr_t world,
+                                DFMEspRuntime::FrameContext &frame,
+                                char *detail,
+                                size_t detailSize)
+    {
+        static const uint32_t kGameInstanceOffsets[] = {
+            0x190, 0x188, 0x198, 0x1A0, 0x1A8, 0x1B0,
+            0x1B8, 0x1C0, 0x180, 0x178, 0x1D0, 0x1E0};
+        static const uint32_t kLocalPlayerControllerOffsets[] = {
+            0x30, 0x38, 0x28, 0x40};
+        static const uint32_t kLocalPlayersOffsets[] = {
+            0x38, 0x40, 0x30, 0x48, 0x50};
+
+        int pointerCandidates = 0;
+        for (uint32_t giOffset : kGameInstanceOffsets)
+        {
+            const uintptr_t gameInstance =
+                driver->read<uintptr_t>(world + giOffset);
+            if (!DFMEspRuntime::IsPointer(gameInstance))
+                continue;
+            ++pointerCandidates;
+
+            for (uint32_t playersOffset : kLocalPlayersOffsets)
+            {
+                const uintptr_t localPlayers =
+                    driver->read<uintptr_t>(gameInstance + playersOffset);
+                if (!DFMEspRuntime::IsPointer(localPlayers))
+                    continue;
+                const uintptr_t localPlayer =
+                    driver->read<uintptr_t>(localPlayers);
+                if (!DFMEspRuntime::IsPointer(localPlayer))
+                    continue;
+
+                for (uint32_t pcOffset : kLocalPlayerControllerOffsets)
+                {
+                    const uintptr_t controller =
+                        driver->read<uintptr_t>(localPlayer + pcOffset);
+                    if (!IsObject(controller))
+                        continue;
+                    const uintptr_t pawn =
+                        driver->read<uintptr_t>(
+                            controller + Offset::PlayerController::Pawn);
+                    const uintptr_t camera =
+                        driver->read<uintptr_t>(
+                            controller + Offset::PlayerController::CameraMgr);
+                    if (!IsObject(pawn) || !DFMEspRuntime::IsPointer(camera))
+                        continue;
+                    MinimalViewInfo view{};
+                    const char *cameraSource = nullptr;
+                    if (!ReadCameraPov(camera, view, &cameraSource))
+                        continue;
+
+                    frame.controller = controller;
+                    frame.pawn = pawn;
+                    frame.cameraManager = camera;
+                    std::snprintf(
+                        detail, detailSize,
+                        "giOff=0x%X gi=0x%llX playersOff=0x%X lpOff=0x%X "
+                        "lp=0x%llX pc=0x%llX cam=0x%llX camSrc=%s",
+                        giOffset,
+                        static_cast<unsigned long long>(gameInstance),
+                        playersOffset,
+                        pcOffset,
+                        static_cast<unsigned long long>(localPlayer),
+                        static_cast<unsigned long long>(controller),
+                        static_cast<unsigned long long>(camera),
+                        cameraSource != nullptr ? cameraSource : "?");
+                    return true;
+                }
+            }
+        }
+
+        std::snprintf(
+            detail, detailSize,
+            "world=0x%llX giCandidates=%d | 190=0x%llX 198=0x%llX "
+            "1A0=0x%llX 1A8=0x%llX 1B0=0x%llX",
+            static_cast<unsigned long long>(world),
+            pointerCandidates,
+            static_cast<unsigned long long>(
+                driver->read<uintptr_t>(world + 0x190)),
+            static_cast<unsigned long long>(
+                driver->read<uintptr_t>(world + 0x198)),
+            static_cast<unsigned long long>(
+                driver->read<uintptr_t>(world + 0x1A0)),
+            static_cast<unsigned long long>(
+                driver->read<uintptr_t>(world + 0x1A8)),
+            static_cast<unsigned long long>(
+                driver->read<uintptr_t>(world + 0x1B0)));
+        return false;
+    }
+
+    // 兜底：PlayerController 本身也是 ULevel 里的 Actor。
+    // 直接从已缓存的 Actor 列表里找 Controller，再验证 Pawn + Camera。
+    bool TryResolveFromActors(uintptr_t world,
+                              DFMEspRuntime::FrameContext &frame,
+                              char *detail,
+                              size_t detailSize)
+    {
+        const std::vector<DFMEspRuntime::ActorRecord> &actors =
+            DFMEspRuntime::GetActors(world);
+        int controllerCandidates = 0;
+        std::string sample;
+        for (const DFMEspRuntime::ActorRecord &record : actors)
+        {
+            if (record.className.find("Controller") == std::string::npos)
+                continue;
+            if (++controllerCandidates <= 4)
+            {
+                if (!sample.empty())
+                    sample += ",";
+                sample += record.className;
+            }
+
+            const uintptr_t controller = record.actor;
+            const uintptr_t pawn =
+                driver->read<uintptr_t>(
+                    controller + Offset::PlayerController::Pawn);
+            const uintptr_t camera =
+                driver->read<uintptr_t>(
+                    controller + Offset::PlayerController::CameraMgr);
+            if (!IsObject(pawn) || !DFMEspRuntime::IsPointer(camera))
+                continue;
+            MinimalViewInfo view{};
+            const char *cameraSource = nullptr;
+            if (!ReadCameraPov(camera, view, &cameraSource))
+                continue;
+
+            frame.controller = controller;
+            frame.pawn = pawn;
+            frame.cameraManager = camera;
+            std::snprintf(
+                detail, detailSize,
+                "actors=%zu ctrl=%d pc=0x%llX pawn=0x%llX cam=0x%llX camSrc=%s",
+                actors.size(),
+                controllerCandidates,
+                static_cast<unsigned long long>(controller),
+                static_cast<unsigned long long>(pawn),
+                static_cast<unsigned long long>(camera),
+                cameraSource != nullptr ? cameraSource : "?");
+            return true;
+        }
+
+        std::snprintf(
+            detail, detailSize,
+            "actors=%zu controllers=%d sample=%s",
+            actors.size(),
+            controllerCandidates,
+            sample.empty() ? "none" : sample.c_str());
+        return false;
+    }
+
     bool BuildFrame(DFMEspRuntime::FrameContext &frame)
     {
         using DFMEspRuntime::IsPointer;
@@ -261,49 +417,67 @@ namespace
         }
 
 
-        uintptr_t gameInstance =
-            driver->read<uintptr_t>(
-                frame.world + Offset::World::GameInstance);
-        if (!IsPointer(gameInstance))
+        // 先按多个 UWorld::OwningGameInstance 候选偏移解 LocalPlayer 链；
+        // 全部失败时再从 ULevel Actor 列表里直接抓 PlayerController。
+        char resolveDetail[224]{};
+        bool resolved = TryResolveGameInstance(
+            frame.world, frame, resolveDetail, sizeof(resolveDetail));
+        if (!resolved)
         {
-            char detail[96]{};
-            std::snprintf(detail, sizeof(detail), "world=0x%llX gi=0x%llX",
-                          static_cast<unsigned long long>(frame.world),
-                          static_cast<unsigned long long>(gameInstance));
-            ReportFrameFailure("GameInstance", detail);
-            return false;
-        }
-
-        uintptr_t localPlayers =
-            driver->read<uintptr_t>(
-                gameInstance + Offset::GameInstance::LocalPlayerPtr);
-        uintptr_t localPlayer =
-            IsPointer(localPlayers)
-                ? driver->read<uintptr_t>(localPlayers)
-                : 0;
-        if (!IsPointer(localPlayer))
-        {
-            char detail[96]{};
-            std::snprintf(detail, sizeof(detail),
-                          "gi=0x%llX players=0x%llX lp=0x%llX",
-                          static_cast<unsigned long long>(gameInstance),
-                          static_cast<unsigned long long>(localPlayers),
-                          static_cast<unsigned long long>(localPlayer));
-            ReportFrameFailure("LocalPlayer", detail);
-            return false;
-        }
-
-        frame.controller =
-            driver->read<uintptr_t>(
-                localPlayer + Offset::LocalPlayer::PlayerController);
-        if (!IsPointer(frame.controller))
-        {
-            char detail[96]{};
-            std::snprintf(detail, sizeof(detail), "lp=0x%llX pc=0x%llX",
-                          static_cast<unsigned long long>(localPlayer),
-                          static_cast<unsigned long long>(frame.controller));
-            ReportFrameFailure("Controller", detail);
-            return false;
+            EMU_LOGW("Frame回退: GameInstance/LocalPlayer 未命中（%s），"
+                     "改从 Actor 列表找 PlayerController",
+                     resolveDetail);
+            resolved = TryResolveFromActors(
+                frame.world, frame, resolveDetail, sizeof(resolveDetail));
+            if (!resolved)
+            {
+                // 最后一道：当前 world 可能是槽扫描命中的孪生 World，
+                // 用 FUObjectArray 另找一个 UWorld 再试。10 秒最多一次。
+                static uintptr_t s_altWorld = 0;
+                static long long s_lastAltScan = -100;
+                const long long nowSec =
+                    static_cast<long long>(std::time(nullptr));
+                if (nowSec - s_lastAltScan >= 10)
+                {
+                    s_lastAltScan = nowSec;
+                    char scanDetail[256]{};
+                    const uintptr_t altWorld = jojo::FindWorldViaObjects(
+                        game_pid,
+                        libUE4,
+                        libUE4 + 0x40000000ULL,
+                        Offset::Module::GUObject,
+                        scanDetail,
+                        sizeof(scanDetail));
+                    if (altWorld != 0 && altWorld != frame.world)
+                    {
+                        s_altWorld = altWorld;
+                        EMU_LOGI("Frame回退: GObjects 另找 world=0x%llX | %s",
+                                 static_cast<unsigned long long>(altWorld),
+                                 scanDetail);
+                    }
+                }
+                if (s_altWorld != 0 && s_altWorld != frame.world)
+                {
+                    resolved = TryResolveGameInstance(
+                        s_altWorld, frame, resolveDetail, sizeof(resolveDetail));
+                    if (!resolved)
+                        resolved = TryResolveFromActors(
+                            s_altWorld, frame,
+                            resolveDetail, sizeof(resolveDetail));
+                    if (resolved)
+                    {
+                        frame.world = s_altWorld;
+                        EMU_LOGI("Frame回退成功(alt world): %s", resolveDetail);
+                    }
+                }
+            }
+            else
+                EMU_LOGI("Frame回退成功: %s", resolveDetail);
+            if (!resolved)
+            {
+                ReportFrameFailure("LocalPlayer/Actors", resolveDetail);
+                return false;
+            }
         }
 
         frame.pawn =
