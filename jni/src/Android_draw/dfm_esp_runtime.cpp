@@ -1313,6 +1313,12 @@ namespace
         int activeActorMode = -1;
         int32_t activeActorCount = 0;
         int levelIndex = 0;
+        // v13: 每个 level 一行日志，5 秒一次，避免 RefreshActors(900ms) 刷屏。
+        static long long s_lastLevelLogSec = -100;
+        const long long levelLogNow = static_cast<long long>(std::time(nullptr));
+        const bool verboseLevelLog = levelLogNow - s_lastLevelLogSec >= 5;
+        if (verboseLevelLog)
+            s_lastLevelLogSec = levelLogNow;
         for (uintptr_t level : levels) {
                 const int thisLevel = levelIndex++;
                 if (scannedActorPointers >= kMaxScannedActorPointers ||
@@ -1339,9 +1345,10 @@ namespace
                     continue;
                 }
                 activeActorMode = actorMode;
-                EMU_LOGI("level[%d]=0x%llX chain=%s n=%d", thisLevel,
-                         static_cast<unsigned long long>(level),
-                         kLevelActorModeNames[actorMode], actorCount);
+                if (verboseLevelLog)
+                    EMU_LOGI("level[%d]=0x%llX chain=%s n=%d", thisLevel,
+                             static_cast<unsigned long long>(level),
+                             kLevelActorModeNames[actorMode], actorCount);
                 activeActorCount += actorCount;
                 for (int i = 0;
                      i < actorCount &&
@@ -1372,12 +1379,13 @@ namespace
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - refreshStarted)
                 .count();
-        EMU_LOGI("RefreshActors: world=0x%llX levels=%zu actors=%zu chain=%s "
-                 "n=%d ms=%lld",
-                 static_cast<unsigned long long>(world), levels.size(),
-                 g_actorCache.actors.size(),
-                 activeActorMode >= 0 ? kLevelActorModeNames[activeActorMode] : "none",
-                 activeActorCount, elapsedMs);
+        if (verboseLevelLog)
+            EMU_LOGI("RefreshActors: world=0x%llX levels=%zu actors=%zu chain=%s "
+                     "n=%d ms=%lld",
+                     static_cast<unsigned long long>(world), levels.size(),
+                     g_actorCache.actors.size(),
+                     activeActorMode >= 0 ? kLevelActorModeNames[activeActorMode] : "none",
+                     activeActorCount, elapsedMs);
         if (elapsedMs > 200)
         {
             EMU_LOGW("RefreshActors 慢: %lld ms actors=%zu chain=%s n=%d",
