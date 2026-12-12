@@ -81,6 +81,8 @@ namespace DFMEspRuntime
     std::string ReadFString(uintptr_t address);
 
     bool GetFrame(FrameContext &frame);
+    // 最近一次 Frame 构建状态（供 HUD / 日志用）
+    const char *Status();
     ProjectedPoint Project(
         const Vector3 &world,
         const Projection &projection);

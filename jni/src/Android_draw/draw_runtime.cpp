@@ -5,6 +5,7 @@
 #include "Android_my_imgui/my_imgui.h"
 #include "Android_touch/TouchHelperA.h"
 #include "dfm_player_esp.h"
+#include "dfm_esp_runtime.h"
 #include "physx_los.h"
 #include "Android_draw/coordinate_diagnostics.h"
 #include "decrypt/udp_coordinate_table.h"
@@ -185,102 +186,16 @@ void Layout_tick_UI()
                 init_game();
             ImGui::Text("PID: %d", static_cast<int>(game_pid));
             ImGui::Text("状态: %s", game_runtime_status());
+            const DFMPlayerEsp::Stats espStats = DFMPlayerEsp::GetStats();
+            ImGui::Text("人物: 绘制 %d | 屏内 %d | 缓存 %d | 骨骼 %d",
+                        espStats.drawnPlayers,
+                        espStats.screenPlayers,
+                        espStats.actorRecords,
+                        espStats.boneSuccess);
+            ImGui::Text("Frame: %s", DFMEspRuntime::Status());
             ImGui::EndTabItem();
         }
 
-        if (ImGui::BeginTabItem("坐标扫描"))
-        {
-            static const char *const coordinateModes[] = {
-                "自动：A / B / 原路径回退",
-                "原路径：Mesh / Root",
-                "候选 A",
-                "候选 B",
-                "Mesh"};
-            ImGui::Combo(
-                "坐标来源",
-                &config.coordinate_mode,
-                coordinateModes,
-                5);
-            if (ImGui::Button(config.coordinate_scan ? "停止扫描" : "开始扫描"))
-                config.coordinate_scan = !config.coordinate_scan;
-            ImGui::SameLine();
-            if (ImGui::Button("清空统计"))
-                JoJoCoordinates::ResetDiagnostics();
-            ImGui::SameLine();
-            if (ImGui::Button("保存设置##coordinate"))
-                saveConfig();
-
-            ImGui::TextDisabled("扫描仅校验已知候选，不搜索未知内存。");
-            ImGui::TextDisabled("校验通过不等于当前赛季适配。");
-            const JoJoCoordinates::Diagnostics diagnostics =
-                JoJoCoordinates::GetDiagnostics();
-            ImGui::Separator();
-            ImGui::Text(
-                "上一帧 #%llu | %s",
-                static_cast<unsigned long long>(diagnostics.frame),
-                config.coordinate_scan ? "检测中" : "已停止额外检测");
-            ImGui::Text(
-                "采样 %u | 成功 %u | 失败 %u",
-                static_cast<unsigned int>(diagnostics.sampled),
-                static_cast<unsigned int>(diagnostics.succeeded),
-                static_cast<unsigned int>(diagnostics.failed));
-
-            if (ImGui::BeginTable(
-                    "##coordinate_diagnostics",
-                    5,
-                    ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerV |
-                        ImGuiTableFlags_SizingStretchProp))
-            {
-                ImGui::TableSetupColumn("路径");
-                ImGui::TableSetupColumn("尝试");
-                ImGui::TableSetupColumn("读成功");
-                ImGui::TableSetupColumn("有效");
-                ImGui::TableSetupColumn("选中");
-                ImGui::TableHeadersRow();
-                const auto drawCandidateRow = [](
-                    const char *name,
-                    const JoJoCoordinates::CandidateStats &stats)
-                {
-                    ImGui::TableNextRow();
-                    ImGui::TableSetColumnIndex(0);
-                    ImGui::TextUnformatted(name);
-                    ImGui::TableSetColumnIndex(1);
-                    ImGui::Text("%u", static_cast<unsigned int>(stats.attempted));
-                    ImGui::TableSetColumnIndex(2);
-                    ImGui::Text("%u", static_cast<unsigned int>(stats.readOk));
-                    ImGui::TableSetColumnIndex(3);
-                    ImGui::Text("%u", static_cast<unsigned int>(stats.valid));
-                    ImGui::TableSetColumnIndex(4);
-                    ImGui::Text("%u", static_cast<unsigned int>(stats.selected));
-                };
-                drawCandidateRow("A", diagnostics.candidateA);
-                drawCandidateRow("B", diagnostics.candidateB);
-                drawCandidateRow("Mesh", diagnostics.mesh);
-                drawCandidateRow("Root", diagnostics.root);
-                ImGui::EndTable();
-            }
-
-            if (diagnostics.sampled == 0)
-            {
-                ImGui::TextDisabled("尚无玩家采样；暂无坐标检测结果。");
-            }
-            else if (diagnostics.lastSource == JoJoCoordinates::Source::None)
-            {
-                ImGui::TextDisabled("本帧没有通过校验的坐标来源。");
-            }
-            else
-            {
-                ImGui::Text(
-                    "最后来源: %s",
-                    JoJoCoordinates::SourceName(diagnostics.lastSource));
-                ImGui::Text(
-                    "XYZ: %.2f / %.2f / %.2f",
-                    diagnostics.lastX,
-                    diagnostics.lastY,
-                    diagnostics.lastZ);
-            }
-            ImGui::EndTabItem();
-        }
 
         if (ImGui::BeginTabItem("解密"))
         {
@@ -652,4 +567,22 @@ void DrawWatermark(ImDrawList *draw)
         ImVec2(168.0f, static_cast<float>(abs_ScreenY - 70)),
         IM_COL32(255, 255, 255, 190),
         text);
+
+    // 绘制人物计数：一眼确认到底有没有画到人。
+    const DFMPlayerEsp::Stats stats = DFMPlayerEsp::GetStats();
+    char counts[192]{};
+    std::snprintf(
+        counts,
+        sizeof(counts),
+        "人物 绘制 %d / 屏内 %d / 缓存 %d / 骨骼 %d ｜ %s",
+        stats.drawnPlayers,
+        stats.screenPlayers,
+        stats.actorRecords,
+        stats.boneSuccess,
+        DFMEspRuntime::Status());
+    draw->AddText(
+        ImVec2(168.0f, static_cast<float>(abs_ScreenY - 92)),
+        stats.drawnPlayers > 0 ? IM_COL32(120, 255, 120, 230)
+                               : IM_COL32(255, 210, 120, 230),
+        counts);
 }

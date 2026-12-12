@@ -853,11 +853,9 @@ namespace
 
         const auto mode = static_cast<JoJoCoordinates::Mode>(
             std::clamp(config.coordinate_mode, 0, 4));
-        const bool readA = config.coordinate_scan ||
-            mode == JoJoCoordinates::Mode::Automatic ||
+        const bool readA = mode == JoJoCoordinates::Mode::Automatic ||
             mode == JoJoCoordinates::Mode::CandidateA;
-        const bool readB = config.coordinate_scan ||
-            mode == JoJoCoordinates::Mode::Automatic ||
+        const bool readB = mode == JoJoCoordinates::Mode::Automatic ||
             mode == JoJoCoordinates::Mode::CandidateB;
         if (rootPointerValid && readA)
         {
@@ -873,7 +871,7 @@ namespace
                 {snapshot.candidateA.x, snapshot.candidateA.y, snapshot.candidateA.z});
         g_coordinateDiagnostics.candidateA.valid += candidateAValid;
         if (rootPointerValid && readB &&
-            (config.coordinate_scan || mode == JoJoCoordinates::Mode::CandidateB || !candidateAValid))
+            (mode == JoJoCoordinates::Mode::CandidateB || !candidateAValid))
         {
             ++g_coordinateDiagnostics.candidateB.attempted;
             snapshot.candidateBRead = driver->read(

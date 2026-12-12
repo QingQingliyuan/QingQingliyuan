@@ -2,6 +2,8 @@
 #include "Android_touch/TouchHelperA.h"
 #include "GraphicsManager.h"
 #include "draw.h"
+#include "dfm_esp_runtime.h"
+#include "dfm_player_esp.h"
 #include "driver/driver.h"
 #include "emu/emu_log.h"
 #include "emu/emu_runtime.h"
@@ -210,11 +212,18 @@ int main()
 
         if (now >= nextHeartbeat)
         {
-            EMU_LOGI("loop: fps=%.1f ready=%d world=0x%llX status=%s",
+            const DFMPlayerEsp::Stats esp = DFMPlayerEsp::GetStats();
+            EMU_LOGI("loop: fps=%.1f ready=%d world=0x%llX actors=%d "
+                     "drawn=%d screen=%d bone=%d/%d | %s",
                      ImGui::GetIO().Framerate,
                      gameReady ? 1 : 0,
                      static_cast<unsigned long long>(game_world()),
-                     game_runtime_status());
+                     esp.actorRecords,
+                     esp.drawnPlayers,
+                     esp.screenPlayers,
+                     esp.boneSuccess,
+                     esp.boneFailure,
+                     DFMEspRuntime::Status());
             nextHeartbeat = now + std::chrono::seconds(2);
         }
 

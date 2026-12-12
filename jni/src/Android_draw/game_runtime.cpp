@@ -251,6 +251,8 @@ void StartWorldScan(pid_t pid, uintptr_t ue4)
                          hits[i].ownerOffset,
                          hits[i].score,
                          check);
+                g_worldDirect.store(hits[i].world);
+                g_worldValidateMs.store(SteadyNowMs());
                 ++applied;
                 break;
             }
@@ -442,6 +444,8 @@ void init_game()
                      static_cast<unsigned long long>(Offset::Module::GWorld),
                      worldDetail);
             g_worldSlotFailStreak.store(0);
+            g_worldDirect.store(world);
+            g_worldValidateMs.store(SteadyNowMs());
         }
         else
         {

@@ -179,13 +179,67 @@ namespace
         return true;
     }
 
+    void ReportFrameFailure(const char *step, const char *detail)
+    {
+        char message[192]{};
+        std::snprintf(message, sizeof(message), "Frame失败: %s%s%s",
+                      step,
+                      (detail != nullptr && *detail != '\0') ? " " : "",
+                      (detail != nullptr) ? detail : "");
+        SetRuntimeStatus(message);
+        static long long lastSecond = -1;
+        const long long now = static_cast<long long>(std::time(nullptr));
+        if (now != lastSecond)
+        {
+            lastSecond = now;
+            EMU_LOGW("%s", message);
+        }
+    }
+
+    // 相机 POV 两套候选：旧赛季直读 vs CameraCachePrivate(0x2D60)+POV(0x10)。
+    // 本赛季 SDK 没有解出 CameraCache 偏移，哪套能读出合法视角就用哪套。
+    struct CameraCandidate
+    {
+        uintptr_t location;
+        uintptr_t rotation;
+        uintptr_t fov;
+        const char *name;
+    };
+
+    bool ReadCameraPov(uintptr_t cameraManager,
+                       MinimalViewInfo &view,
+                       const char **source)
+    {
+        static const CameraCandidate kCandidates[] = {
+            {0x37C0, 0x37D0, 0x37DC, "direct(0x37C0)"},
+            {0x2D70, 0x2D80, 0x2D8C, "cache(0x2D60)"},
+        };
+        for (const CameraCandidate &candidate : kCandidates)
+        {
+            MinimalViewInfo probe{};
+            bool ok = driver->read(cameraManager + candidate.location,
+                                   &probe.Location, sizeof(probe.Location));
+            ok = ok && driver->read(cameraManager + candidate.rotation,
+                                    &probe.Rotation, sizeof(probe.Rotation));
+            ok = ok && driver->read(cameraManager + candidate.fov,
+                                    &probe.FOV, sizeof(probe.FOV));
+            if (!ok || !IsValidView(probe))
+                continue;
+            view = probe;
+            if (source != nullptr)
+                *source = candidate.name;
+            return true;
+        }
+        return false;
+    }
+
     bool BuildFrame(DFMEspRuntime::FrameContext &frame)
     {
         using DFMEspRuntime::IsPointer;
 
         if (!driver || !IsPointer(libUE4) || !IsPointer(GName))
         {
-            SetRuntimeStatus("Frame失败: driver/libUE4/GName");
+            ReportFrameFailure("driver/libUE4/GName", "");
             return false;
         }
 
@@ -197,7 +251,12 @@ namespace
                 driver->read<uintptr_t>(libUE4 + Offset::Module::GWorld);
         if (!IsPointer(frame.world))
         {
-            SetRuntimeStatus("Frame失败: GWorld 未定位");
+            char detail[96]{};
+            std::snprintf(detail, sizeof(detail),
+                          "slotOff=0x%llX direct=0x%llX",
+                          static_cast<unsigned long long>(Offset::Module::GWorld),
+                          static_cast<unsigned long long>(game_world()));
+            ReportFrameFailure("GWorld 未定位", detail);
             return false;
         }
 
@@ -207,7 +266,11 @@ namespace
                 frame.world + Offset::World::GameInstance);
         if (!IsPointer(gameInstance))
         {
-            SetRuntimeStatus("Frame失败: GameInstance");
+            char detail[96]{};
+            std::snprintf(detail, sizeof(detail), "world=0x%llX gi=0x%llX",
+                          static_cast<unsigned long long>(frame.world),
+                          static_cast<unsigned long long>(gameInstance));
+            ReportFrameFailure("GameInstance", detail);
             return false;
         }
 
@@ -220,7 +283,13 @@ namespace
                 : 0;
         if (!IsPointer(localPlayer))
         {
-            SetRuntimeStatus("Frame失败: LocalPlayer");
+            char detail[96]{};
+            std::snprintf(detail, sizeof(detail),
+                          "gi=0x%llX players=0x%llX lp=0x%llX",
+                          static_cast<unsigned long long>(gameInstance),
+                          static_cast<unsigned long long>(localPlayers),
+                          static_cast<unsigned long long>(localPlayer));
+            ReportFrameFailure("LocalPlayer", detail);
             return false;
         }
 
@@ -229,7 +298,11 @@ namespace
                 localPlayer + Offset::LocalPlayer::PlayerController);
         if (!IsPointer(frame.controller))
         {
-            SetRuntimeStatus("Frame失败: Controller");
+            char detail[96]{};
+            std::snprintf(detail, sizeof(detail), "lp=0x%llX pc=0x%llX",
+                          static_cast<unsigned long long>(localPlayer),
+                          static_cast<unsigned long long>(frame.controller));
+            ReportFrameFailure("Controller", detail);
             return false;
         }
 
@@ -241,7 +314,12 @@ namespace
                 frame.controller + Offset::PlayerController::CameraMgr);
         if (!IsObject(frame.pawn) || !IsPointer(frame.cameraManager))
         {
-            SetRuntimeStatus("Frame失败: Pawn/Camera");
+            char detail[96]{};
+            std::snprintf(detail, sizeof(detail), "pc=0x%llX pawn=0x%llX cam=0x%llX",
+                          static_cast<unsigned long long>(frame.controller),
+                          static_cast<unsigned long long>(frame.pawn),
+                          static_cast<unsigned long long>(frame.cameraManager));
+            ReportFrameFailure("Pawn/Camera", detail);
             return false;
         }
 
@@ -250,7 +328,11 @@ namespace
                 frame.pawn + Offset::Actor::PlayerState);
         if (!IsPointer(frame.playerState))
         {
-            SetRuntimeStatus("Frame失败: PlayerState");
+            char detail[96]{};
+            std::snprintf(detail, sizeof(detail), "pawn=0x%llX ps=0x%llX",
+                          static_cast<unsigned long long>(frame.pawn),
+                          static_cast<unsigned long long>(frame.playerState));
+            ReportFrameFailure("PlayerState", detail);
             return false;
         }
 
@@ -272,25 +354,51 @@ namespace
                 frame.playerState + Offset::PlayerState::Camp);
         }
 
-        bool cameraRead =
-            driver->read(
-                frame.cameraManager + 0x37C0,
-                &frame.view.Location,
-                sizeof(frame.view.Location));
-        cameraRead = cameraRead && driver->read(
-            frame.cameraManager + kCameraPov,
-            &frame.view.Rotation,
-            sizeof(frame.view.Rotation));
-        cameraRead = cameraRead && driver->read(
-            frame.cameraManager + 0x37DC,
-            &frame.view.FOV,
-            sizeof(frame.view.FOV));
-        if (!cameraRead || !BuildProjection(frame.view, frame.projection))
+        const char *cameraSource = nullptr;
+        if (!ReadCameraPov(frame.cameraManager, frame.view, &cameraSource) ||
+            !BuildProjection(frame.view, frame.projection))
         {
-            SetRuntimeStatus("Frame失败: CameraPOV/Projection");
+            char detail[160]{};
+            std::snprintf(detail, sizeof(detail),
+                          "cam=0x%llX loc=(%.0f,%.0f,%.0f) rot=(%.1f,%.1f,%.1f) fov=%.1f",
+                          static_cast<unsigned long long>(frame.cameraManager),
+                          frame.view.Location.x, frame.view.Location.y,
+                          frame.view.Location.z,
+                          frame.view.Rotation.Pitch, frame.view.Rotation.Yaw,
+                          frame.view.Rotation.Roll, frame.view.FOV);
+            ReportFrameFailure("CameraPOV/Projection", detail);
             return false;
         }
+        {
+            static const char *lastSource = nullptr;
+            static long long lastLog = -1;
+            const long long now = static_cast<long long>(std::time(nullptr));
+            if (lastSource != cameraSource || now != lastLog)
+            {
+                lastSource = cameraSource;
+                lastLog = now;
+                EMU_LOGI("camera source=%s loc=(%.0f,%.0f,%.0f) fov=%.1f",
+                         cameraSource ? cameraSource : "unknown",
+                         frame.view.Location.x, frame.view.Location.y,
+                         frame.view.Location.z, frame.view.FOV);
+            }
+        }
         SetRuntimeStatus("Frame已建立");
+        {
+            static long long lastOk = -1;
+            const long long now = static_cast<long long>(std::time(nullptr));
+            if (now != lastOk)
+            {
+                lastOk = now;
+                EMU_LOGI("Frame OK: world=0x%llX pc=0x%llX pawn=0x%llX "
+                         "cam=0x%llX fov=%.1f",
+                         static_cast<unsigned long long>(frame.world),
+                         static_cast<unsigned long long>(frame.controller),
+                         static_cast<unsigned long long>(frame.pawn),
+                         static_cast<unsigned long long>(frame.cameraManager),
+                         frame.view.FOV);
+            }
+        }
         return true;
     }
 
