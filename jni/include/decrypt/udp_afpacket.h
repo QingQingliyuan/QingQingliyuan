@@ -35,11 +35,13 @@ struct AfPacketStats
 {
     bool opened = false;
     bool bound_port = false;
+    int interfaces = 0;               // 成功挂上的网卡数（多网卡同时收）
     std::uint64_t read_packets = 0;   // 从 socket 收到的 IP 包数
     std::uint64_t udp_packets = 0;    // 其中是 UDP 的
     std::uint64_t matched = 0;        // 端口命中、真正交给管线的
     std::uint64_t truncated = 0;      // payload 超过 kUdpCapMaxPayload 被截断
     std::uint64_t dropped = 0;        // 非目标端口 / 非首分片 / 解析失败
+    std::uint64_t port_mismatch = 0;  // 端口不匹配丢弃数（用于自动关过滤）
     int last_errno = 0;
     std::uint16_t game_port = 0;
 };
@@ -66,9 +68,10 @@ public:
 
 private:
     void SetError(const char *format, ...);
+    bool OpenOne(int ifindex);
 
     mutable std::mutex mutex_;
-    int fd_ = -1;
+    std::vector<int> fds_;
     std::uint16_t port_ = 0;
     AfPacketStats stats_{};
     std::string error_;

@@ -54,11 +54,11 @@
 #endif
 
 #define DRIVER_LOGI(...) \
-    __android_log_print(ANDROID_LOG_INFO, "JoJo", __VA_ARGS__)
+    __android_log_print(ANDROID_LOG_INFO, "QingQingliyuan", __VA_ARGS__)
 #define DRIVER_LOGE(...) \
-    __android_log_print(ANDROID_LOG_ERROR, "JoJo", __VA_ARGS__)
+    __android_log_print(ANDROID_LOG_ERROR, "QingQingliyuan", __VA_ARGS__)
 #define DRIVER_LOGW(...) \
-    __android_log_print(ANDROID_LOG_WARN, "JoJo", __VA_ARGS__)
+    __android_log_print(ANDROID_LOG_WARN, "QingQingliyuan", __VA_ARGS__)
 
 // 单次 pwrite 上限：KO process_mem_rw_core@0x7aac 是 `cmp x25,#1,lsl#12`
 // 超过 0x1000 直接返回 -E2BIG(-7)，所以用户态必须切片。
@@ -156,48 +156,96 @@ uintptr_t FindModuleBaseInMaps(pid_t pid, const char *name)
 
 // ---------------------------------------------------------------------------
 //  fd 安装
+//  v22: 永不主动发 syscall(142, 魔数...)。
+//  aarch64 上 142 就是 __NR_reboot，游戏自保护（ACE / 内核 hook）会把
+//  「带非标准参数的 reboot」判定为异常调用：轻则杀进程，重则整机重启。
+//  真机实测：一点「允许内核抓包」就重启。
+//
+//  现在只做只读探测：遍历 /proc/self/fd，找已经被外部装好的驱动 fd
+//  （anon_inode 名字含 dfm，不区分大小写）。找到就用，找不到走 proc-mem。
+//  要主动装 fd 的场景留给外部脚本，overlay 不再偷偷发 syscall。
 // ---------------------------------------------------------------------------
+namespace
+{
+bool LooksLikeDfmFd(const char *link)
+{
+    if (link == nullptr)
+        return false;
+    const char *anon = std::strstr(link, "anon_inode:");
+    if (anon == nullptr)
+        return false;
+    for (const char *p = anon; *p != 0; ++p)
+    {
+        if ((p[0] == 'd' || p[0] == 'D') &&
+            (p[1] == 'f' || p[1] == 'F') &&
+            (p[2] == 'm' || p[2] == 'M'))
+            return true;
+    }
+    return false;
+}
+} // namespace
+
 int paradise_driver::install_dfm_fd()
 {
-    int out_fd = -1;
-    errno = 0;
-    const long result = syscall(
-        __NR_reboot,
-        static_cast<unsigned long>(DFM_INSTALL_MAGIC0),
-        static_cast<unsigned long>(DFM_INSTALL_MAGIC1),
-        0UL,
-        &out_fd);
-
-    if (out_fd < 0)
+    DIR *dir = ::opendir("/proc/self/fd");
+    if (dir == nullptr)
     {
-        DRIVER_LOGE("DFM install failed: syscall=%ld errno=%d", result, errno);
+        DRIVER_LOGE("DFM fd probe: opendir(/proc/self/fd) failed errno=%d", errno);
         return -1;
     }
 
-    // fd 有效性自检：0xC020442A dfm_capabilities，buffer {u32 op=1; ...} 共 0x20
-    // 证据：_sensor_3d5fb0.asm 0x3D6390-0x3D63B4（Q0 清零 → str w8=1 → ioctl）
+    int found = -1;
+    while (dirent *entry = ::readdir(dir))
+    {
+        if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
+            continue;
+        char path[256]{};
+        std::snprintf(path, sizeof(path), "/proc/self/fd/%s", entry->d_name);
+        char link[256]{};
+        const ssize_t len = ::readlink(path, link, sizeof(link) - 1);
+        if (len <= 0)
+            continue;
+        link[len] = 0;
+        if (!LooksLikeDfmFd(link))
+            continue;
+        found = std::atoi(entry->d_name);
+        DRIVER_LOGI("DFM fd found in /proc/self/fd: %d (%s)", found, link);
+        break;
+    }
+    ::closedir(dir);
+
+    if (found < 0)
+    {
+        DRIVER_LOGI("DFM fd probe: none in /proc/self/fd, staying on proc-mem "
+                    "(不主动发 reboot syscall，避免触发游戏自保护重启)");
+        return -1;
+    }
+
     uint8_t probe[0x20]{};
     *reinterpret_cast<uint32_t *>(probe) = 1u;
     errno = 0;
     const int probe_result =
-        static_cast<int>(syscall(__NR_ioctl, out_fd, DFM_IOCTL_DFM_CAPABILITIES, probe));
+        static_cast<int>(syscall(__NR_ioctl, found, DFM_IOCTL_DFM_CAPABILITIES, probe));
     if (probe_result != 0)
     {
-        DRIVER_LOGE("DFM capabilities probe failed: ret=%d errno=%d",
-                    probe_result, errno);
-        close(out_fd);
+        DRIVER_LOGE("DFM capabilities probe failed on fd=%d: ret=%d errno=%d",
+                    found, probe_result, errno);
         return -1;
     }
 
-    DRIVER_LOGI("DFM driver fd installed: %d", out_fd);
-    return out_fd;
+    DRIVER_LOGI("DFM driver fd adopted: %d", found);
+    return found;
 }
 
 void paradise_driver::ensure_connected()
 {
     // 与 Paradise 版的行为差异：Paradise 版默认纯 C（因为它在本内核上必失败），
     // DFM 版默认**先试内核**，失败静默回退纯 C。
-    int choice = 2;
+    // v22: 默认 proc-mem。以前默认 choice=2（先试内核），而
+    // install_dfm_fd() 内部是 syscall(142, 0x44464D50, ...) —— 真机一点就重启。
+    // 现在默认纯 proc-mem，只有显式 JOJO_DRIVER_MODE=kernel 才去
+    // /proc/self/fd 找现成 fd（仍然不发 syscall）。
+    int choice = 1;
     const char *requestedMode = std::getenv("JOJO_DRIVER_MODE");
     if (requestedMode != nullptr && *requestedMode != '\0')
     {
@@ -819,13 +867,10 @@ bool paradise_driver::udp_capture_release()
 
 long paradise_driver::udp_capture_syscall_number() const
 {
-    // TwT 的 fd 安装通道：reboot 号 syscall（aarch64 = 142）
-    // DFM 后端不使用 syscall 装 fd（用主 fd），这里仍返回同一常量供上层展示。
-#if defined(__aarch64__)
+    // v22: 只做展示，不再有任何代码路径真的发这个 syscall。
+    // 保留 142 是因为面板/日志里要靠它说明"历史上那条通道是哪条"，
+    // 方便对照旧日志。实际安装走 /proc/self/fd 只读探测。
     return 142;
-#else
-    return __NR_reboot;
-#endif
 }
 
 bool paradise_driver::udp_capture_bind(pid_t target_pid, int target_fd)
@@ -888,15 +933,17 @@ bool paradise_driver::udp_capture_available() const
 // 已确认 TwT 装不上时返回 false 并缓存 errno，避免每帧 syscall。
 bool paradise_driver::udp_capture_kernel_ready()
 {
+    // v22: 不再"没试过就算可试"。v22 起安装 fd 只走 /proc/self/fd 只读探测，
+    // 没有 syscall 可试，所以"可试"必须有真实 fd 支撑，否则面板会误报。
     if (dfm_udp_enabled_ && fd >= 0)
         return true;
     if (twt_udp_.GetStats().running)
         return true;
-    if (twt_udp_probe_failed_)
-        return false;
     if (fd >= 0)
-        return true; // 主 fd 在，DFM 抓包还没 init 但可以试
-    return !twt_udp_probe_failed_;
+        return true; // DFM 主 fd 在，UDP 还没 init 但确实能试
+    if (twt_udp_.IsOpen())
+        return true; // TwT fd 已找到，能试
+    return false;
 }
 
 // ---------------------------------------------------------------------------

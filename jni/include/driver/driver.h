@@ -135,8 +135,11 @@ typedef struct paradise_hwbp_hit_args {
 #define DFM_IOCTL_UDP_CAPTURE_BIND_FD  0xC0304429UL
 #define DFM_IOCTL_UDP_CAPTURE_STOP     0x0000441CUL
 //
-// 抓包后端优先级：TwT（kernel.h，独立 anon_inode）→ DFM 主 fd 的 0x4010441A 族。
-// 两条链路产出的包记录 ABI 一致，上层 udp_pipeline 无需区分。
+//
+// v22 安全约束：这两条后端的 fd 安装**不再**由本进程发 syscall 完成。
+// 历史实现用 syscall(142, 0x44464D50/0x114514, ...) 装 fd，aarch64 上
+// 142 = __NR_reboot，游戏自保护会把它当异常调用直接杀进程/重启机器。
+// 现在只遍历 /proc/self/fd 复用外部已经装好的 fd（只读，无 syscall）。
 
 // --- 能力查询（用于 fd 有效性自检） ---
 #define DFM_IOCTL_DFM_CAPABILITIES 0xC020442AUL

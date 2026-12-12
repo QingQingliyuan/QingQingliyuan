@@ -19,9 +19,9 @@
 #include <sys/types.h>
 
 #define AF_LOGI(...) \
-    __android_log_print(ANDROID_LOG_INFO, "JoJoUdp", __VA_ARGS__)
+    __android_log_print(ANDROID_LOG_INFO, "QingQingliyuanUdp", __VA_ARGS__)
 #define AF_LOGW(...) \
-    __android_log_print(ANDROID_LOG_WARN, "JoJoUdp", __VA_ARGS__)
+    __android_log_print(ANDROID_LOG_WARN, "QingQingliyuanUdp", __VA_ARGS__)
 
 namespace jojo::udp
 {
@@ -56,7 +56,7 @@ void AfPacketCapture::SetError(const char *format, ...)
 bool AfPacketCapture::IsOpen() const
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    return fd_ >= 0;
+    return !fds_.empty();
 }
 
 const char *AfPacketCapture::LastError() const
@@ -74,20 +74,59 @@ AfPacketStats AfPacketCapture::GetStats() const
 void AfPacketCapture::Close()
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (fd_ >= 0)
+    for (int fd : fds_)
     {
-        ::close(fd_);
-        fd_ = -1;
+        if (fd >= 0)
+            ::close(fd);
     }
+    fds_.clear();
     port_ = 0;
     stats_.opened = false;
     stats_.bound_port = false;
+    stats_.interfaces = 0;
+}
+
+bool AfPacketCapture::OpenOne(int ifindex)
+{
+    // AF_PACKET + SOCK_DGRAM：内核剥掉链路层头，read() 直接给 IP 包。
+    const int fd = ::socket(AF_PACKET, SOCK_DGRAM, htons(ETH_P_IP));
+    if (fd < 0)
+    {
+        stats_.last_errno = errno;
+        return false;
+    }
+
+    if (ifindex > 0)
+    {
+        sockaddr_ll addr{};
+        addr.sll_family = AF_PACKET;
+        addr.sll_protocol = htons(ETH_P_IP);
+        addr.sll_ifindex = ifindex;
+        if (::bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0)
+        {
+            const int err = errno;
+            AF_LOGW("AF_PACKET bind ifindex=%d 失败 errno=%d（%s）",
+                    ifindex, err, std::strerror(err));
+            ::close(fd);
+            stats_.last_errno = err;
+            return false;
+        }
+    }
+
+    timeval tv{};
+    tv.tv_sec = 0;
+    tv.tv_usec = 20000; // 20 ms
+    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    fds_.push_back(fd);
+    ++stats_.interfaces;
+    return true;
 }
 
 bool AfPacketCapture::Open(std::int32_t pid)
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (fd_ >= 0)
+    if (!fds_.empty())
         return true;
     if (pid <= 0)
     {
@@ -102,57 +141,49 @@ bool AfPacketCapture::Open(std::int32_t pid)
     if (!sockets.empty())
         port_ = sockets.front().local_port;
 
-    // 2) AF_PACKET + SOCK_DGRAM：内核剥掉链路层头，read() 直接给 IP 包。
-    //    ETH_P_IP 只收 IPv4；UDP over IPv6 走不了这条，够用且更省。
-    const int fd = ::socket(AF_PACKET, SOCK_DGRAM, htons(ETH_P_IP));
-    if (fd < 0)
-    {
-        const int err = errno;
-        stats_.last_errno = err;
-        SetError("socket(AF_PACKET) 失败 errno=%d (%s)；需要 CAP_NET_RAW（root）",
-                 err, std::strerror(err));
-        AF_LOGW("AF_PACKET open failed errno=%d (%s)", err, std::strerror(err));
-        return false;
-    }
-
-    // 3) 绑到第一个非 lo 的可用网卡。绑不上就保持未绑（内核会给所有网卡）。
-    int ifindex = 0;
-    for (unsigned int index = 1; index < 64 && ifindex == 0; ++index)
+    // 2) v22：每块网卡各开一个 socket，全部挂上。
+    //    老实现只绑「第一个非 lo 网卡」，游戏走 VPN/tun（GameViewer 串流）或
+    //    rmnet 数据口时一个包都收不到；未绑模式的 AF_PACKET 在部分内核上又
+    //    只给 ptype_all 兜底，同样会漏。多 socket 是唯一稳的写法。
+    int ifCount = 0;
+    char ifNames[64] = {};
+    for (unsigned int index = 1; index < 64; ++index)
     {
         char name[IF_NAMESIZE]{};
         if (!::if_indextoname(index, name))
             continue;
         if (std::strcmp(name, "lo") == 0)
             continue;
-        ifindex = static_cast<int>(index);
-    }
-    if (ifindex > 0)
-    {
-        sockaddr_ll addr{};
-        addr.sll_family = AF_PACKET;
-        addr.sll_protocol = htons(ETH_P_IP);
-        addr.sll_ifindex = ifindex;
-        if (::bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0)
+        if (OpenOne(static_cast<int>(index)))
         {
-            // 绑不上不致命：不绑的 raw socket 仍能收到全部网卡的包。
-            AF_LOGW("AF_PACKET bind ifindex=%d 失败 errno=%d（继续用未绑模式）",
-                    ifindex, errno);
+            ++ifCount;
+            if (std::strlen(ifNames) + std::strlen(name) + 2 < sizeof(ifNames))
+            {
+                if (ifNames[0] != '\0')
+                    std::strcat(ifNames, ",");
+                std::strcat(ifNames, name);
+            }
         }
     }
+    // 一块都没绑上（可能网卡名特殊）→ 退回未绑 socket，至少收 ptype_all。
+    if (fds_.empty())
+        (void)OpenOne(0);
+    if (fds_.empty())
+    {
+        const int err = stats_.last_errno ? stats_.last_errno : errno;
+        SetError("socket(AF_PACKET) 失败 errno=%d (%s)；需要 CAP_NET_RAW（root）",
+                 err, std::strerror(err));
+        AF_LOGW("AF_PACKET open failed errno=%d (%s)", err, std::strerror(err));
+        return false;
+    }
 
-    // 4) 设超时，避免 Read 阻塞渲染线程。
-    timeval tv{};
-    tv.tv_sec = 0;
-    tv.tv_usec = 20000; // 20 ms
-    ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-
-    fd_ = fd;
     stats_.opened = true;
     stats_.bound_port = port_ != 0;
     stats_.game_port = port_;
     error_.clear();
-    AF_LOGI("AF_PACKET opened: fd=%d ifindex=%d game_port=%u candidates=%zu",
-            fd_, ifindex, static_cast<unsigned>(port_), sockets.size());
+    AF_LOGI("AF_PACKET opened: sockets=%zu ifaces=%d[%s] game_port=%u candidates=%zu",
+            fds_.size(), ifCount, ifNames, static_cast<unsigned>(port_),
+            sockets.size());
     if (port_ == 0)
     {
         SetError("已开 AF_PACKET，但没在 /proc/%d/net/udp 里找到游戏 UDP socket（暂不过滤端口）",
@@ -165,95 +196,121 @@ std::size_t AfPacketCapture::Read(std::vector<jojo::twt::UdpCapPacket> &out,
                                   std::uint32_t max_packets)
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (fd_ < 0)
+    if (fds_.empty())
         return 0;
     if (buffer_.size() != kRecvBudget)
         buffer_.resize(kRecvBudget);
 
     std::size_t produced = 0;
-    for (std::uint32_t n = 0; n < max_packets; ++n)
+    // v22：多 socket 轮转，保证每个网卡每批都有机会被读。
+    // 端口过滤连续 4096 个包全不匹配时自动放开（游戏端口不在 /proc/net/udp
+    // 里也照样能拿到包），避免「抓到 0」的假死状态。
+    const std::uint32_t perSocket =
+        max_packets / static_cast<std::uint32_t>(fds_.size()) + 1;
+    for (int fd : fds_)
     {
-        const ssize_t got = ::recv(fd_, buffer_.data(), buffer_.size(), 0);
-        if (got < 0)
+        for (std::uint32_t n = 0; n < perSocket && produced < max_packets; ++n)
         {
-            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+            const ssize_t got = ::recv(fd, buffer_.data(), buffer_.size(), 0);
+            if (got < 0)
+            {
+                if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+                    break;
+                stats_.last_errno = errno;
+                ++stats_.dropped;
                 break;
-            stats_.last_errno = errno;
-            ++stats_.dropped;
+            }
+            if (got < 20)
+                continue;
+
+            ++stats_.read_packets;
+            const std::uint8_t *ip = buffer_.data();
+            const std::size_t ip_len = static_cast<std::size_t>(got);
+
+            // IPv4 头：version/ihl
+            const std::uint8_t version = ip[0] >> 4;
+            const std::size_t ihl = static_cast<std::size_t>(ip[0] & 0x0F) * 4;
+            if (version != 4 || ihl < 20 || ip_len < ihl + 8)
+            {
+                ++stats_.dropped;
+                continue;
+            }
+            if (ip[9] != 17) // IPPROTO_UDP
+            {
+                ++stats_.dropped;
+                continue;
+            }
+            // 非首分片没有 UDP 头，跳过
+            const std::uint16_t frag = ReadBe16(ip + 6);
+            if ((frag & 0x1FFF) != 0)
+            {
+                ++stats_.dropped;
+                continue;
+            }
+
+            const std::uint8_t *udp = ip + ihl;
+            const std::uint16_t src_port = ReadBe16(udp);
+            const std::uint16_t dst_port = ReadBe16(udp + 2);
+            const std::uint16_t udp_len = ReadBe16(udp + 4);
+            if (udp_len < 8)
+            {
+                ++stats_.dropped;
+                continue;
+            }
+            ++stats_.udp_packets;
+
+            const bool portHit =
+                port_ == 0 || src_port == port_ || dst_port == port_;
+            if (!portHit)
+            {
+                ++stats_.port_mismatch;
+                // 端口过滤连续 4096 个包全不匹配 → 判定端口找错了，放开过滤。
+                if (port_ != 0 && stats_.port_mismatch >= 4096 &&
+                    stats_.matched == 0)
+                {
+                    AF_LOGW("端口过滤 %u 连续 %llu 个包不匹配 → 关闭端口过滤",
+                            static_cast<unsigned>(port_),
+                            static_cast<unsigned long long>(stats_.port_mismatch));
+                    port_ = 0;
+                    stats_.bound_port = false;
+                }
+                else
+                {
+                    ++stats_.dropped;
+                    continue;
+                }
+            }
+
+            std::size_t payload_len = static_cast<std::size_t>(udp_len) - 8;
+            const std::size_t available = ip_len - ihl - 8;
+            if (payload_len > available)
+                payload_len = available;
+            if (payload_len == 0)
+                continue;
+
+            jojo::twt::UdpCapPacket packet{};
+            packet.src_ip = 0;
+            packet.dst_ip = 0;
+            std::memcpy(&packet.src_ip, ip + 12, 4);
+            std::memcpy(&packet.dst_ip, ip + 16, 4);
+            packet.src_port = src_port;
+            packet.dst_port = dst_port;
+            packet.flags = 0;
+            if (payload_len > jojo::twt::kUdpCapMaxPayload)
+            {
+                payload_len = jojo::twt::kUdpCapMaxPayload;
+                packet.flags |= jojo::twt::kUdpCapFlagTrunc;
+                ++stats_.truncated;
+            }
+            packet.payload_len = static_cast<std::uint16_t>(payload_len);
+            std::memcpy(packet.payload, udp + 8, payload_len);
+
+            out.push_back(packet);
+            ++stats_.matched;
+            ++produced;
+        }
+        if (produced >= max_packets)
             break;
-        }
-        if (got < 20)
-            continue;
-
-        ++stats_.read_packets;
-        const std::uint8_t *ip = buffer_.data();
-        const std::size_t ip_len = static_cast<std::size_t>(got);
-
-        // IPv4 头：version/ihl
-        const std::uint8_t version = ip[0] >> 4;
-        const std::size_t ihl = static_cast<std::size_t>(ip[0] & 0x0F) * 4;
-        if (version != 4 || ihl < 20 || ip_len < ihl + 8)
-        {
-            ++stats_.dropped;
-            continue;
-        }
-        if (ip[9] != 17) // IPPROTO_UDP
-        {
-            ++stats_.dropped;
-            continue;
-        }
-        // 非首分片没有 UDP 头，跳过
-        const std::uint16_t frag = ReadBe16(ip + 6);
-        if ((frag & 0x1FFF) != 0)
-        {
-            ++stats_.dropped;
-            continue;
-        }
-
-        const std::uint8_t *udp = ip + ihl;
-        const std::uint16_t src_port = ReadBe16(udp);
-        const std::uint16_t dst_port = ReadBe16(udp + 2);
-        const std::uint16_t udp_len = ReadBe16(udp + 4);
-        if (udp_len < 8)
-        {
-            ++stats_.dropped;
-            continue;
-        }
-        ++stats_.udp_packets;
-
-        if (port_ != 0 && src_port != port_ && dst_port != port_)
-        {
-            ++stats_.dropped;
-            continue;
-        }
-
-        std::size_t payload_len = static_cast<std::size_t>(udp_len) - 8;
-        const std::size_t available = ip_len - ihl - 8;
-        if (payload_len > available)
-            payload_len = available;
-        if (payload_len == 0)
-            continue;
-
-        jojo::twt::UdpCapPacket packet{};
-        packet.src_ip = 0;
-        packet.dst_ip = 0;
-        std::memcpy(&packet.src_ip, ip + 12, 4);
-        std::memcpy(&packet.dst_ip, ip + 16, 4);
-        packet.src_port = src_port;
-        packet.dst_port = dst_port;
-        packet.flags = 0;
-        if (payload_len > jojo::twt::kUdpCapMaxPayload)
-        {
-            payload_len = jojo::twt::kUdpCapMaxPayload;
-            packet.flags |= jojo::twt::kUdpCapFlagTrunc;
-            ++stats_.truncated;
-        }
-        packet.payload_len = static_cast<std::uint16_t>(payload_len);
-        std::memcpy(packet.payload, udp + 8, payload_len);
-
-        out.push_back(packet);
-        ++stats_.matched;
-        ++produced;
     }
     return produced;
 }

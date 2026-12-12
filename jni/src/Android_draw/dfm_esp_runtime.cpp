@@ -930,6 +930,147 @@ namespace
             }
         }
         const char *rotationSource = nullptr;
+        // v22：POV 真伪硬门 —— 这是「所有方框挤在屏幕中间」的根因修复。
+        //
+        // 实测坐标：本地 Pawn Root=(-13575,-27321,537)，scan-cache POV
+        // 位置=(-13431,-27409,536)，距离 1.7 m —— 位置是对的（第一人称）。
+        // 但同一时刻 POV 的 yaw 在 -144.9 / -105.7 / -129.1 / -151.0 之间
+        // 每秒跳 30~50°，而 ControlRotation(0x3D8) 是 183° 稳定。也就是说
+        // 命中的偏移只对了一半：位置在 Pawn 身上，旋转是别的字段。
+        //
+        // 假旋转的后果：所有实体 dot(delta, forward) < 1，Project() 走
+        // forward<1 分支 → screen = center + right，于是全部方框塌缩到屏幕
+        // 中间，距离标签却仍然「看着正常」（因为距离只用位置算）。
+        //
+        // 判据：
+        //   1) 距离 ≤ 300 cm → 第一人称，位置合格；
+        //      300~1200 cm → 第三人称，还要求 Pawn 眼点投影落在屏幕中心；
+        //      > 1200 cm → 直接判假。
+        //   2) 能读到 ControlRotation 时，POV 的 yaw/pitch 必须与之一致
+        //      （≤30°）。UE 的第一人称相机旋转就等于 ControlRotation，
+        //      不一致说明读到的是别的对象/字段。
+        // 不满足 → 丢弃该 POV、清掉缓存偏移，本帧回落到 Pawn 合成视角。
+        if (haveView && hasPawnLocation)
+        {
+            const float dx = view.Location.x - pawnLocation.x;
+            const float dy = view.Location.y - pawnLocation.y;
+            const float dz = view.Location.z - pawnLocation.z;
+            const float distance = std::sqrt(dx * dx + dy * dy + dz * dz);
+
+            bool plausible = distance <= 300.0f;
+            if (!plausible && distance <= 1200.0f)
+            {
+                DFMEspRuntime::Projection probeProjection{};
+                if (BuildProjection(view, probeProjection))
+                {
+                    const Vector3 eye{
+                        pawnLocation.x,
+                        pawnLocation.y,
+                        pawnLocation.z + 64.0f};
+                    const DFMEspRuntime::ProjectedPoint point =
+                        DFMEspRuntime::Project(eye, probeProjection);
+                    plausible =
+                        point.depth > 20.0f &&
+                        std::fabs(point.screen.x - probeProjection.centerX) <=
+                            probeProjection.centerX * 0.60f &&
+                        std::fabs(point.screen.y - probeProjection.centerY) <=
+                            probeProjection.centerY * 0.70f;
+                }
+            }
+
+            // 旋转一致性：ControlRotation 是玩家的瞄准方向，相机必须跟着它。
+            float controlYaw = 0.0f;
+            float controlPitch = 0.0f;
+            bool haveControl = false;
+            if (DFMEspRuntime::IsPointer(frame.controller))
+            {
+                static const uint32_t kControlOffsets[] = {
+                    0x3D8, 0x3E0, 0x3D0, 0x3E8};
+                for (uint32_t offset : kControlOffsets)
+                {
+                    FRotator probe{};
+                    if (!driver->read(frame.controller + offset,
+                                      &probe, sizeof(probe)))
+                        continue;
+                    if (!std::isfinite(probe.Pitch) ||
+                        !std::isfinite(probe.Yaw) ||
+                        !std::isfinite(probe.Roll))
+                        continue;
+                    if (std::fabs(probe.Pitch) > 89.0f ||
+                        std::fabs(probe.Yaw) > 720.0f)
+                        continue;
+                    if (probe.Pitch == 0.0f && probe.Yaw == 0.0f)
+                        continue;
+                    controlYaw = probe.Yaw;
+                    controlPitch = probe.Pitch;
+                    haveControl = true;
+                    break;
+                }
+            }
+            if (plausible && haveControl)
+            {
+                float dYaw = std::fabs(view.Rotation.Yaw - controlYaw);
+                if (dYaw > 180.0f)
+                    dYaw = 360.0f - dYaw;
+                const float dPitch =
+                    std::fabs(view.Rotation.Pitch - controlPitch);
+                if (dYaw > 30.0f || dPitch > 30.0f)
+                    plausible = false;
+            }
+            // 读不到 ControlRotation 时的兜底判据：相机不会原地每秒转 30°+。
+            if (plausible && !haveControl)
+            {
+                static MinimalViewInfo s_lastPov{};
+                static bool s_hasLastPov = false;
+                if (s_hasLastPov)
+                {
+                    const float dLoc =
+                        std::fabs(view.Location.x - s_lastPov.Location.x) +
+                        std::fabs(view.Location.y - s_lastPov.Location.y) +
+                        std::fabs(view.Location.z - s_lastPov.Location.z);
+                    float dYaw = std::fabs(view.Rotation.Yaw -
+                                           s_lastPov.Rotation.Yaw);
+                    if (dYaw > 180.0f)
+                        dYaw = 360.0f - dYaw;
+                    const float dPitch =
+                        std::fabs(view.Rotation.Pitch -
+                                  s_lastPov.Rotation.Pitch);
+                    if (dLoc < 600.0f && (dYaw > 20.0f || dPitch > 20.0f))
+                        plausible = false;
+                }
+                s_lastPov = view;
+                s_hasLastPov = true;
+            }
+
+            static long long lastCamLog = -1;
+            const long long now = static_cast<long long>(std::time(nullptr));
+            if (now != lastCamLog)
+            {
+                lastCamLog = now;
+                EMU_LOGI("camera-check: src=%s pawn=(%.0f,%.0f,%.0f) "
+                         "cam=(%.0f,%.0f,%.0f) dist=%.0f rot=(%.1f,%.1f,%.1f) "
+                         "ctrl=(%.1f,%.1f) plausible=%d",
+                         cameraSource ? cameraSource : "unknown",
+                         pawnLocation.x, pawnLocation.y, pawnLocation.z,
+                         view.Location.x, view.Location.y, view.Location.z,
+                         distance,
+                         view.Rotation.Pitch, view.Rotation.Yaw,
+                         view.Rotation.Roll,
+                         controlPitch, controlYaw,
+                         plausible ? 1 : 0);
+            }
+            if (!plausible)
+            {
+                // 假 POV：清掉扫描缓存，下一帧从 0x370 重新扫；
+                // 本帧直接落到 Pawn 合成视角（用 ControlRotation，稳定）。
+                g_povFoundOffset.store(0);
+                g_povFoundCamera.store(0);
+                g_povScanCursor.store(0x370);
+                haveView = false;
+                cameraSource = nullptr;
+                view = MinimalViewInfo{};
+            }
+        }
         if (!haveView &&
             BuildSyntheticView(frame.pawn, frame.controller, view,
                                &rotationSource))
@@ -1724,8 +1865,12 @@ namespace DFMEspRuntime
         }
         else
         {
-            result.screen.x = projection.centerX + right;
-            result.screen.y = projection.centerY - up;
+            // v22：点在相机后方/贴脸时，绝不能把屏幕坐标落回屏幕中心 ——
+            // 老实现返回 center+right，right 量级只有几百，于是所有背对
+            // 实体都被堆在屏幕正中，看起来就是「方框全挤在地图中间」。
+            // 这里推到屏幕外很远，depth 保持负值，调用方按 depth<1 丢弃。
+            result.screen.x = -100000.0f - std::fabs(right);
+            result.screen.y = -100000.0f - std::fabs(up);
         }
         return result;
     }

@@ -40,7 +40,7 @@ struct SelfTestReport
     bool compressed = false;
 };
 
-// 跑一次自检并写入内部「最近一次结果」缓冲（同时打 logcat: JoJoUdp）。
+// 跑一次自检并写入内部「最近一次结果」缓冲（同时打 logcat: QingQingliyuanUdp）。
 SelfTestReport RunDecoderSelfTest();
 
 // 最近一次自检的可读结论（多行文本，供 UI 直接 TextUnformatted）。

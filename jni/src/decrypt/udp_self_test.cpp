@@ -15,9 +15,9 @@
 #include <zlib.h>
 
 #define ST_LOGI(...) \
-    __android_log_print(ANDROID_LOG_INFO, "JoJoUdp", __VA_ARGS__)
+    __android_log_print(ANDROID_LOG_INFO, "QingQingliyuanUdp", __VA_ARGS__)
 #define ST_LOGW(...) \
-    __android_log_print(ANDROID_LOG_WARN, "JoJoUdp", __VA_ARGS__)
+    __android_log_print(ANDROID_LOG_WARN, "QingQingliyuanUdp", __VA_ARGS__)
 
 namespace jojo::udp
 {

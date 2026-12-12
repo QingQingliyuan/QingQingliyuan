@@ -24,8 +24,8 @@
 #define TWT_INSTALL_MAGIC1 0x1919810UL
 #define TWT_INSTALL_CMD    0x2778UL
 
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "JoJoTwT", __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "JoJoTwT", __VA_ARGS__)
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "QingQingliyuanTwT", __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "QingQingliyuanTwT", __VA_ARGS__)
 
 namespace jojo::twt
 {
@@ -73,30 +73,22 @@ int UdpCapture::OpenLocked()
     if (fd_ >= 0)
         return fd_;
 
-    int out_fd = -1;
-    errno = 0;
-    const long ret = syscall(__NR_reboot,
-                             TWT_INSTALL_MAGIC0,
-                             TWT_INSTALL_MAGIC1,
-                             TWT_INSTALL_CMD,
-                             &out_fd);
+    // v22: 绝不发 syscall(142, 0x114514, 0x1919810, 0x2778, &fd)。
+    // aarch64 上 142 = __NR_reboot，游戏自保护看到非标准 reboot 参数会
+    // 直接判定异常：轻则杀进程，重则整机重启。真机点「允许内核抓包」就重启。
+    //
+    // 只做只读探测：驱动 fd 已经由外部（insmod + 自己打开 /dev 或安装器）
+    // 装好时，/proc/self/fd 里会有 anon_inode:TwT_driver。找到就复用；
+    // 找不到就如实返回失败，让上层落用户态 AF_PACKET。
+    const int out_fd = FindDriverFd();
     if (out_fd < 0)
     {
-        // 安装失败不一定是错：驱动可能已被本进程早先装过，走 fd 兜底
-        out_fd = FindDriverFd();
-        if (out_fd < 0)
-        {
-            stats_.last_errno = errno;
-            LOGE("TwT install failed: ret=%ld errno=%d, no anon_inode fallback",
-                 ret, errno);
-            return -1;
-        }
-        LOGI("TwT fd recovered from /proc/self/fd: %d", out_fd);
+        stats_.last_errno = ENODEV;
+        LOGE("TwT fd not found in /proc/self/fd (拒绝发 reboot syscall，"
+             "避免触发游戏自保护重启)");
+        return -1;
     }
-    else
-    {
-        LOGI("TwT driver installed: fd=%d (syscall ret=%ld)", out_fd, ret);
-    }
+    LOGI("TwT fd adopted from /proc/self/fd: %d", out_fd);
 
     fd_ = out_fd;
     stats_.opened = true;

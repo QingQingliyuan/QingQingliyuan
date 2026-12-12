@@ -12,9 +12,9 @@
 #include <cstring>
 
 #define UDP_LOGI(...) \
-    __android_log_print(ANDROID_LOG_INFO, "JoJoUdp", __VA_ARGS__)
+    __android_log_print(ANDROID_LOG_INFO, "QingQingliyuanUdp", __VA_ARGS__)
 #define UDP_LOGW(...) \
-    __android_log_print(ANDROID_LOG_WARN, "JoJoUdp", __VA_ARGS__)
+    __android_log_print(ANDROID_LOG_WARN, "QingQingliyuanUdp", __VA_ARGS__)
 
 namespace jojo::udp
 {
@@ -91,6 +91,26 @@ bool Pipeline::Tick(std::int32_t game_pid, int backend, bool kernel_allowed)
             running_ = false;
             active_pid_ = 0;
         }
+        return TickUserspace(game_pid) > 0;
+    }
+
+    // v22：勾了「允许内核抓包」，但本进程根本没有可用的内核 fd
+    // （DFM 主 fd 没装、/proc/self/fd 里也没有 TwT/DFM 的 anon_inode）。
+    // 这种情况下一个 ioctl 都不发 —— 历史上这里会走 fd 安装 syscall，
+    // 在 aarch64 上等于 reboot(142)，游戏自保护直接杀进程/重启。
+    // 现在明确告知，然后老老实实走用户态 AF_PACKET。
+    if (!driver->udp_capture_kernel_ready() &&
+        !driver->is_kernel_driver_connected() &&
+        !driver->udp_capture_twt_backend())
+    {
+        if (running_)
+        {
+            driver->udp_capture_release();
+            running_ = false;
+            active_pid_ = 0;
+        }
+        std::snprintf(stats_.last_error, sizeof(stats_.last_error),
+                      "无内核驱动 fd → 用户态 AF_PACKET（零 ioctl）");
         return TickUserspace(game_pid) > 0;
     }
 

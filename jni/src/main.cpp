@@ -19,9 +19,9 @@
 #include <unwind.h>
 
 #define JOJO_LOGI(...) \
-    __android_log_print(ANDROID_LOG_INFO, "JoJo", __VA_ARGS__)
+    __android_log_print(ANDROID_LOG_INFO, "QingQingliyuan", __VA_ARGS__)
 #define JOJO_LOGE(...) \
-    __android_log_print(ANDROID_LOG_ERROR, "JoJo", __VA_ARGS__)
+    __android_log_print(ANDROID_LOG_ERROR, "QingQingliyuan", __VA_ARGS__)
 
 // Android arm64 Bionic requires PT_TLS to advertise at least 64-byte
 // alignment.  The migrated Embree/tasking archives only contribute small
@@ -89,7 +89,7 @@ int main()
     std::set_terminate(TerminateHandler);
     g_dfm_tls_alignment_anchor = 1;
     emu::InitLog();
-    EMU_LOGI("JoJo start, log=%s", emu::LogPath());
+    EMU_LOGI("QingQingliyuan start, log=%s", emu::LogPath());
     driver = new paradise_driver();
     loadConfig();
     init_game();
@@ -117,7 +117,7 @@ int main()
             return false;
 
         window = android::ANativeWindowCreator::Create(
-            "JoJoOverlay",
+            "QingQingliyuanOverlay",
             native_window_screen_x,
             native_window_screen_y,
             false);

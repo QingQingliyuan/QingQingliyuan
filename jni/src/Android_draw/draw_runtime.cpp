@@ -117,7 +117,7 @@ void screen_config()
             {
                 __android_log_print(
                     ANDROID_LOG_WARN,
-                    "JoJo",
+                    "QingQingliyuan",
                     "SurfaceComposer display probe failed; wm size fallback=%dx%d",
                     fallbackWidth,
                     fallbackHeight);
@@ -156,7 +156,7 @@ void Layout_tick_UI()
 {
     config.coordinate_mode = std::clamp(config.coordinate_mode, 0, 4);
     ImGui::Begin(
-        "JoJo内核",
+        "QingQingliyuan",
         nullptr,
         ImGuiWindowFlags_NoScrollbar |
             ImGuiWindowFlags_NoScrollWithMouse |
@@ -638,7 +638,7 @@ void DrawWatermark(ImDrawList *draw)
         std::snprintf(
             text,
             sizeof(text),
-            "JoJo内核  %04d-%02d-%02d %02d:%02d:%02d",
+            "QingQingliyuan  %04d-%02d-%02d %02d:%02d:%02d",
             local.tm_year + 1900,
             local.tm_mon + 1,
             local.tm_mday,
