@@ -14,6 +14,7 @@
 #include <android/log.h>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <cxxabi.h>
 #include <exception>
 #include <unwind.h>
@@ -91,6 +92,38 @@ int main()
     emu::InitLog();
     EMU_LOGI("QingQingliyuan start, log=%s", emu::LogPath());
     driver = new paradise_driver();
+    // v26 驱动门禁：没刷入驱动就直接退出，不再静默回落到 proc-mem。
+    // 判定顺序：/proc/self/fd 的 anon_inode:*dfm* / TwT_driver ->
+    //          /sys/module/{dfm,twt,TwT_driver} -> /proc/modules。
+    // 全程只读文件，不发 syscall(142)。
+    // 调试可跳过：export QQLY_SKIP_DRIVER_GATE=1
+    {
+        const char *const skipGate = std::getenv("QQLY_SKIP_DRIVER_GATE");
+        const bool gateSkipped = skipGate != nullptr && std::strcmp(skipGate, "1") == 0;
+        const bool driverPresent = gateSkipped ||
+            (driver != nullptr && driver->is_any_kernel_driver_present());
+        if (!driverPresent)
+        {
+            QQLY_LOGE("driver gate FAIL: 没检测到已刷入的内核驱动 "
+                      "(/proc/self/fd 无 anon_inode:*dfm*，/sys/module/dfm 与 "
+                      "/proc/modules 也没有 dfm/twt)");
+            EMU_LOGE("driver gate FAIL: 没刷入驱动");
+            std::fprintf(stderr,
+                "`n[QingQingliyuan] 没刷入驱动，退出。`n"
+                "  请先 insmod dfm61.ko（或 TwT 驱动），确认 /proc/modules 里有 dfm。`n"
+                "  检查：cat /proc/modules | grep -i dfm`n`n");
+            std::fflush(stderr);
+            delete driver;
+            driver = nullptr;
+            return 2;
+        }
+        QQLY_LOGI("driver gate OK: dfm=%s backend=%s",
+                  driver->is_kernel_driver_connected() ? "fd-ready" : "module-only",
+                  driver->backend_name());
+        EMU_LOGI("driver gate OK: dfm=%s backend=%s",
+                 driver->is_kernel_driver_connected() ? "fd-ready" : "module-only",
+                 driver->backend_name());
+    }
     loadConfig();
     init_game();
 
@@ -215,8 +248,8 @@ int main()
             const DFMPlayerEsp::Stats esp = DFMPlayerEsp::GetStats();
             EMU_LOGI("loop: fps=%.1f ready=%d world=0x%llX actors=%d "
                      "prep=%d tf=%d/%d drawn=%d screen=%d bone=%d/%d "
-                     "coord=%d/%d [A%d B%d M%d R%d U%d E%d] "
-                     "valid(R%d M%d) ABmismatch=%d max=%.0fcm method=%d | %s",
+                     "coord=%d/%d [M%d R%d U%d E%d] "
+                     "valid(R%d M%d) method=%d | %s",
                      ImGui::GetIO().Framerate,
                      gameReady ? 1 : 0,
                      static_cast<unsigned long long>(game_world()),
@@ -230,16 +263,12 @@ int main()
                      esp.boneFailure,
                      esp.coordOk,
                      esp.coordFail,
-                     esp.coordA,
-                     esp.coordB,
                      esp.coordMesh,
                      esp.coordRoot,
                      esp.coordUdp,
                      esp.coordEmu,
                      esp.coordRootValid,
                      esp.coordMeshValid,
-                     esp.coordAbMismatch,
-                     static_cast<double>(esp.coordAbMaxCm),
                      config.decrypt_method,
                      DFMEspRuntime::Status());
             nextHeartbeat = now + std::chrono::seconds(2);

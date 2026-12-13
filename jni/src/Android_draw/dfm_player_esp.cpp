@@ -182,6 +182,57 @@ uint64_t g_repEncrypted = 0;
 uint64_t g_repValid = 0;
 uint64_t g_repEncryptedSeen = 0;
 
+    // v26: [rep] 日志按 actor 去重。
+    // 旧实现是全局计数 g_repEncryptedSeen（前 8 条 + 每 256 条），而远端
+    // 真人 actor 每帧都在轮转，计数一旦跨过 8 就直接把整段静音 —— 既刷不
+    // 出问题也不给信息。改成每个 actor 只在其 Index 变化时打一行，并限制
+    // 单次统计窗口内的总行数，保证日志量可控又能看到滚动 Index。
+    struct RepCipherStamp
+    {
+        uint16_t index = 0xFFFF;
+        uint64_t hits = 0;
+        uint64_t lastMs = 0;
+    };
+    std::unordered_map<uintptr_t, RepCipherStamp> g_repCipherSeen;
+    constexpr uint64_t kRepCipherLogIntervalMs = 5000;
+    constexpr size_t kRepCipherMapLimit = 512;
+
+    uint64_t RepMonoMs()
+    {
+        using namespace std::chrono;
+        return static_cast<uint64_t>(
+            duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+    }
+
+    // 返回 true 表示这一次该打日志：该 actor 首次出现密文、Index 变了、
+    // 或距上次打印超过 5 s。
+    bool ShouldLogRepCipher(uintptr_t actor, uint16_t index, uint64_t &hits)
+    {
+        const uint64_t now = RepMonoMs();
+        auto it = g_repCipherSeen.find(actor);
+        if (it == g_repCipherSeen.end())
+        {
+            if (g_repCipherSeen.size() >= kRepCipherMapLimit)
+                g_repCipherSeen.clear();
+            RepCipherStamp stamp;
+            stamp.index = index;
+            stamp.hits = 1;
+            stamp.lastMs = now;
+            g_repCipherSeen.emplace(actor, stamp);
+            hits = 1;
+            return true;
+        }
+        ++it->second.hits;
+        hits = it->second.hits;
+        const bool indexChanged = it->second.index != index;
+        const bool stale = now - it->second.lastMs >= kRepCipherLogIntervalMs;
+        if (!indexChanged && !stale)
+            return false;
+        it->second.index = index;
+        it->second.lastMs = now;
+        return true;
+    }
+
     float CandidateDistance(const Vector3 &a, const Vector3 &b)
     {
         const float dx = a.x - b.x;
@@ -214,14 +265,12 @@ uint64_t g_repEncryptedSeen = 0;
         return true;
     }
 
-    // 「坐标解密」= 候选矩阵挑选：
-    //   1) A(+0x168) / B(+0x220) / Mesh / Root 全部作为候选；
-    //   2) 不再强制要求 A 的状态位合法（加密账号的状态位可能被改写）；
-    //   3) 有历史位置时按时间连续性选，没有历史时按离相机最近选；
-    //   4) A/B 优先，Mesh/Root 加惩罚，避免骨骼矩阵把点甩飞。
+    // v26「坐标解密」= 候选矩阵挑选（A/B 已删）：
+    //   1) RepMovement / Mesh / Root 三个候选；
+    //   2) 有历史位置时按时间连续性选，没有历史时按离相机最近选；
+    //   3) RepMovement 最低惩罚（远端真人权威坐标），Mesh/Root 加惩罚。
     bool PickDecryptedCandidate(
         uintptr_t actor,
-        const qingqingliyuan::babao::EntitySnapshot &snapshot,
         bool meshValid,
         const Vector3 &meshPosition,
         bool rootValid,
@@ -247,15 +296,6 @@ uint64_t g_repEncryptedSeen = 0;
                 return;
             candidates[count++] = {position, kind, penalty};
         };
-        if (snapshot.candidateARead)
-            addCandidate({snapshot.candidateA.x, snapshot.candidateA.y,
-                          snapshot.candidateA.z},
-                         QingQingliyuanCoordinates::Source::CandidateA, 0.0f);
-        if (snapshot.candidateBRead)
-            addCandidate(Vector3{snapshot.candidateB.x,
-                                 snapshot.candidateB.y,
-                                 snapshot.candidateB.z},
-                         QingQingliyuanCoordinates::Source::CandidateB, 0.0f);
         // v24: RepMovement 是远端真人玩家的权威坐标来源，
         // ComponentToWorld 对他们不成立。给最低惩罚（负值）。
         if (repValid)
@@ -914,12 +954,12 @@ uint64_t g_repEncryptedSeen = 0;
         ++g_coordinateDiagnostics.sampled;
         CountUnpackSample();
 
-        qingqingliyuan::babao::EntitySnapshot snapshot{};
+        std::uint64_t rawComponent = 0;
         const bool rootPointerRead = driver->read(
             actor + Offset::Actor::RootComponent,
-            &snapshot.rawComponent, sizeof(snapshot.rawComponent));
+            &rawComponent, sizeof(rawComponent));
         const uintptr_t root = static_cast<uintptr_t>(
-            qingqingliyuan::babao::ClearPointerTag(snapshot.rawComponent));
+            qingqingliyuan::babao::ClearPointerTag(rawComponent));
         const bool rootPointerValid = rootPointerRead &&
             qingqingliyuan::babao::IsValidComponent(root);
 
@@ -1046,52 +1086,7 @@ uint64_t g_repEncryptedSeen = 0;
             ++g_espStats.coordRootValid;
 
         const auto mode = static_cast<QingQingliyuanCoordinates::Mode>(
-            std::clamp(config.coordinate_mode, 0, 4));
-        const bool readA = mode == QingQingliyuanCoordinates::Mode::Automatic ||
-            mode == QingQingliyuanCoordinates::Mode::CandidateA;
-        const bool readB = mode == QingQingliyuanCoordinates::Mode::Automatic ||
-            mode == QingQingliyuanCoordinates::Mode::CandidateB;
-        if (rootPointerValid && readA)
-        {
-            ++g_coordinateDiagnostics.candidateA.attempted;
-            snapshot.candidateARead = driver->read(
-                root + Offset::Component::Position,
-                &snapshot.candidateA, sizeof(snapshot.candidateA));
-            g_coordinateDiagnostics.candidateA.readOk += snapshot.candidateARead;
-        }
-        const bool candidateAValid = snapshot.candidateARead &&
-            qingqingliyuan::babao::IsCandidateAStatusValid(snapshot.candidateA) &&
-            qingqingliyuan::babao::IsValidCoordinate(
-                {snapshot.candidateA.x, snapshot.candidateA.y, snapshot.candidateA.z});
-        g_coordinateDiagnostics.candidateA.valid += candidateAValid;
-        // v14：Automatic 也总是读 B。B 是世界坐标，A 只是相对坐标；
-        // 只读 A 会拿到「合法但偏移」的值，方框就会整体偏。
-        if (rootPointerValid && readB)
-        {
-            ++g_coordinateDiagnostics.candidateB.attempted;
-            snapshot.candidateBRead = driver->read(
-                root + Offset::Component::Position2,
-                &snapshot.candidateB, sizeof(snapshot.candidateB));
-            g_coordinateDiagnostics.candidateB.readOk += snapshot.candidateBRead;
-        }
-        const bool candidateBValid = snapshot.candidateBRead &&
-            qingqingliyuan::babao::IsValidCoordinate(snapshot.candidateB);
-        g_coordinateDiagnostics.candidateB.valid += candidateBValid;
-        // A/B 都读到且差值 >1m：说明 A 确实被改写/加密。只统计，不参与选择。
-        if (candidateAValid && candidateBValid)
-        {
-            const float dx = snapshot.candidateA.x - snapshot.candidateB.x;
-            const float dy = snapshot.candidateA.y - snapshot.candidateB.y;
-            const float dz = snapshot.candidateA.z - snapshot.candidateB.z;
-            const float deltaCm = std::sqrt(dx * dx + dy * dy + dz * dz);
-            if (deltaCm > 100.0f)
-            {
-                ++g_espStats.coordAbMismatch;
-                if (deltaCm > g_espStats.coordAbMaxCm)
-                    g_espStats.coordAbMaxCm = deltaCm;
-            }
-        }
-
+            std::clamp(config.coordinate_mode, 0, 2));
         // v24: 远端真人玩家的坐标在 AActor::ReplicatedMovement(0x9C) 里的
         // FRepMovement::Location(0x18)，带自己的 FEncHandler(+0xC)。
         // 旧代码从来没读过它，所以远端玩家只能靠 ComponentToWorld
@@ -1120,20 +1115,20 @@ uint64_t g_repEncryptedSeen = 0;
             {
                 // 这是关键事实：远端真人的 EncHandler 不是 0xFFFF。
                 ++g_repEncryptedSeen;
-                if (g_repEncryptedSeen <= 8 ||
-                    (g_repEncryptedSeen % 256) == 0)
+                uint64_t repHits = 0;
+                if (ShouldLogRepCipher(actor, repIndex, repHits))
                 {
                     std::printf("[rep] actor=0x%llX Index=0x%04X "
-                                "raw=(%.1f,%.1f,%.1f) 密文\n",
+                                "raw=(%.1f,%.1f,%.1f) 密文 (hits=%llu)\n",
                                 static_cast<unsigned long long>(actor),
                                 static_cast<unsigned>(repIndex),
-                                repPosition.x, repPosition.y, repPosition.z);
+                                repPosition.x, repPosition.y, repPosition.z,
+                                static_cast<unsigned long long>(repHits));
                 }
             }
         }
 
         QingQingliyuanCoordinates::SelectionInput input{};
-        input.snapshot = snapshot;
         input.observer = {observer.x, observer.y, observer.z};
         input.meshPosition = {component.Translation.x, component.Translation.y, component.Translation.z};
         input.rootPosition = {rootTransform.Translation.x, rootTransform.Translation.y, rootTransform.Translation.z};
@@ -1166,7 +1161,6 @@ uint64_t g_repEncryptedSeen = 0;
                 QingQingliyuanCoordinates::Source::None;
             if (PickDecryptedCandidate(
                     actor,
-                    snapshot,
                     meshPositionOk,
                     component.Translation,
                     rootTransformPositionOk,
@@ -1232,11 +1226,7 @@ uint64_t g_repEncryptedSeen = 0;
                 }
             }
             ++g_espStats.coordFail;
-            if ((snapshot.candidateARead &&
-                 !qingqingliyuan::babao::IsCandidateAStatusValid(snapshot.candidateA)) ||
-                (snapshot.candidateBRead &&
-                 !qingqingliyuan::babao::IsValidCoordinate(snapshot.candidateB)) ||
-                !rootPointerValid)
+            if (!rootPointerValid)
             {
                 ++g_espStats.coordSuspect;
             }
@@ -1266,8 +1256,6 @@ uint64_t g_repEncryptedSeen = 0;
         ++g_espStats.coordOk;
         switch (selected.source)
         {
-        case QingQingliyuanCoordinates::Source::CandidateA: ++g_espStats.coordA; break;
-        case QingQingliyuanCoordinates::Source::CandidateB: ++g_espStats.coordB; break;
         case QingQingliyuanCoordinates::Source::Mesh: ++g_espStats.coordMesh; break;
         case QingQingliyuanCoordinates::Source::Root: ++g_espStats.coordRoot; break;
         default: break;
@@ -1280,8 +1268,6 @@ uint64_t g_repEncryptedSeen = 0;
         g_coordinateDiagnostics.lastZ = selected.position.z;
         switch (selected.source)
         {
-        case QingQingliyuanCoordinates::Source::CandidateA: ++g_coordinateDiagnostics.candidateA.selected; break;
-        case QingQingliyuanCoordinates::Source::CandidateB: ++g_coordinateDiagnostics.candidateB.selected; break;
         case QingQingliyuanCoordinates::Source::Mesh: ++g_coordinateDiagnostics.mesh.selected; break;
         case QingQingliyuanCoordinates::Source::Root: ++g_coordinateDiagnostics.root.selected; break;
         default: break;

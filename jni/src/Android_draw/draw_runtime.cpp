@@ -154,7 +154,7 @@ bool drawBegin()
 
 void Layout_tick_UI()
 {
-    config.coordinate_mode = std::clamp(config.coordinate_mode, 0, 4);
+    config.coordinate_mode = std::clamp(config.coordinate_mode, 0, 2);
     ImGui::Begin(
         "QingQingliyuan",
         nullptr,
@@ -192,20 +192,16 @@ void Layout_tick_UI()
                         espStats.screenPlayers,
                         espStats.actorRecords,
                         espStats.boneSuccess);
-            ImGui::Text("坐标: ok %d / fail %d | A %d B %d 网格 %d 根 %d UDP %d 外部 %d",
+            ImGui::Text("坐标: ok %d / fail %d | 网格 %d 根 %d UDP %d 外部 %d",
                         espStats.coordOk,
                         espStats.coordFail,
-                        espStats.coordA,
-                        espStats.coordB,
                         espStats.coordMesh,
                         espStats.coordRoot,
                         espStats.coordUdp,
                         espStats.coordEmu);
-            ImGui::Text("世界坐标候选: 根 %d / 网格 %d | A/B 偏差 %d 个（最大 %.0f cm）",
+            ImGui::Text("世界坐标候选: 根 %d / 网格 %d",
                         espStats.coordRootValid,
-                        espStats.coordMeshValid,
-                        espStats.coordAbMismatch,
-                        static_cast<double>(espStats.coordAbMaxCm));
+                        espStats.coordMeshValid);
             if (espStats.coordSuspect > 0)
                 ImGui::TextColored(
                     ImVec4(1.0f, 0.45f, 0.45f, 1.0f),
@@ -458,18 +454,6 @@ void Layout_tick_UI()
                     static_cast<unsigned int>(debug.succeeded),
                     static_cast<unsigned int>(debug.failed));
                 ImGui::Text(
-                    "A 尝试 %u 读 %u 有效 %u 选中 %u",
-                    static_cast<unsigned int>(debug.candidateA.attempted),
-                    static_cast<unsigned int>(debug.candidateA.readOk),
-                    static_cast<unsigned int>(debug.candidateA.valid),
-                    static_cast<unsigned int>(debug.candidateA.selected));
-                ImGui::Text(
-                    "B 尝试 %u 读 %u 有效 %u 选中 %u",
-                    static_cast<unsigned int>(debug.candidateB.attempted),
-                    static_cast<unsigned int>(debug.candidateB.readOk),
-                    static_cast<unsigned int>(debug.candidateB.valid),
-                    static_cast<unsigned int>(debug.candidateB.selected));
-                ImGui::Text(
                     "Mesh 尝试 %u 读 %u 有效 %u 选中 %u",
                     static_cast<unsigned int>(debug.mesh.attempted),
                     static_cast<unsigned int>(debug.mesh.readOk),
@@ -673,11 +657,9 @@ void DrawWatermark(ImDrawList *draw)
     std::snprintf(
         coord,
         sizeof(coord),
-        "坐标 ok %d / fail %d ｜ A %d B %d 网格 %d 根 %d UDP %d 外部 %d",
+        "坐标 ok %d / fail %d ｜ 网格 %d 根 %d UDP %d 外部 %d",
         stats.coordOk,
         stats.coordFail,
-        stats.coordA,
-        stats.coordB,
         stats.coordMesh,
         stats.coordRoot,
         stats.coordUdp,

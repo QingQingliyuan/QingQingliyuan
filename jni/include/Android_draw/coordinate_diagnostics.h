@@ -4,12 +4,12 @@
 
 namespace QingQingliyuanCoordinates
 {
-enum class Mode : int { Automatic = 0, Original = 1, CandidateA = 2, CandidateB = 3, Mesh = 4 };
+// v26：A(+0x168 RelativeLocation) / B(+0x220) 两个候选整条链路删除。
+// 真机日志每帧 [A0 B0 M0 R24]，A/B 在远端 actor 上恒为 0，纯属白读。
+enum class Mode : int { Automatic = 0, Original = 1, Mesh = 2 };
 enum class Source : int
 {
     None = 0,
-    CandidateA = 1,
-    CandidateB = 2,
     Mesh = 3,
     Root = 4,
     Udp = 5,
@@ -32,7 +32,7 @@ struct Diagnostics
     std::uint32_t sampled = 0;
     std::uint32_t succeeded = 0;
     std::uint32_t failed = 0;
-    CandidateStats candidateA{}, candidateB{}, mesh{}, root{};
+    CandidateStats mesh{}, root{};
     Source lastSource = Source::None;
     float lastX = 0, lastY = 0, lastZ = 0;
 };

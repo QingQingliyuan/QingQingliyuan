@@ -197,8 +197,10 @@ struct Segment
 	uint64_t fileEnd = 0;
 };
 
-bool ReadElfWritableSegments(uint64_t libUE4, std::vector<Segment> &segments)
+bool ReadElfProgramSegments(uint64_t libUE4, uint32_t requiredFlags,
+						   std::vector<Segment> &segments)
 {
+	segments.clear();
 	uint8_t header[64] = {};
 	if (!ReadMem(libUE4, header, sizeof(header)))
 		return false;
@@ -231,7 +233,7 @@ bool ReadElfWritableSegments(uint64_t libUE4, std::vector<Segment> &segments)
 		std::memcpy(&vaddr, ph + 0x10, sizeof(vaddr));
 		std::memcpy(&filesz, ph + 0x20, sizeof(filesz));
 		std::memcpy(&memsz, ph + 0x28, sizeof(memsz));
-		if (type != 1 || (flags & 0x2) == 0 || memsz < 8)
+		if (type != 1 || (flags & requiredFlags) != requiredFlags || memsz < 8)
 			continue;
 		Segment segment;
 		segment.begin = libUE4 + vaddr;
@@ -239,6 +241,13 @@ bool ReadElfWritableSegments(uint64_t libUE4, std::vector<Segment> &segments)
 		segment.fileEnd = segment.begin + std::min(filesz, memsz);
 		segments.push_back(segment);
 	}
+	return true;
+}
+
+bool ReadElfWritableSegments(uint64_t libUE4, std::vector<Segment> &segments)
+{
+	if (!ReadElfProgramSegments(libUE4, 0x2, segments))
+		return false;
 	return !segments.empty();
 }
 

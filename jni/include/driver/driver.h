@@ -417,6 +417,10 @@ public:
 
     bool is_kernel_driver_connected() const { return fd >= 0; }
 
+    // v26 驱动门禁：只读扫描 /proc/self/fd，看是否存在任何已装好的内核驱动 fd。
+    // dfm61.ko -> anon_inode:*dfm*；TwT -> anon_inode:TwT_driver。
+    // 不发任何 syscall(142)，与 install_dfm_fd() 完全同源。
+    bool is_any_kernel_driver_present() const;
     const char *backend_name() const {
         return fd >= 0 ? "DFM kernel" : "proc mem (pure C)";
     }

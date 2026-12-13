@@ -420,7 +420,7 @@ public:
             config.item_price = 0;
         else if (config.item_price > 10)
             config.item_price = 10;
-        if (config.coordinate_mode < 0 || config.coordinate_mode > 4)
+        if (config.coordinate_mode < 0 || config.coordinate_mode > 2)
             config.coordinate_mode = 0;
         if (config.password_computer_distance < 0)
             config.password_computer_distance = 0;

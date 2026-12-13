@@ -1,4 +1,4 @@
-﻿[CmdletBinding()]
+[CmdletBinding()]
 param(
     [string]$NdkRoot,
     [int]$Jobs = 0,
@@ -220,6 +220,24 @@ $launcherLines = @(
     'chmod 755 "$BIN" 2>/dev/null',
     'echo "QingQingliyuan.sh: exec $BIN"',
     'export QQLY_DRIVER_MODE=${QQLY_DRIVER_MODE:-dfm}',
+    '',
+    '# v26 驱动门禁：启动前检查驱动是否真的刷入。没有就提示并退出。',
+    '# 判定顺序：/proc/self/fd 的 anon_inode:*dfm* -> /sys/module/dfm -> /proc/modules。',
+    '# 跳过：QQLY_SKIP_DRIVER_GATE=1 sh QingQingliyuan.sh',
+    'if [ "${QQLY_SKIP_DRIVER_GATE:-0}" != "1" ]; then',
+    '  drv=$(ls -l /proc/self/fd 2>/dev/null | grep -Ei "anon_inode:.*(dfm|TwT_driver)" | head -n 1)',
+    '  if [ -z "$drv" ] && [ -d /sys/module/dfm ]; then drv="module:/sys/module/dfm"; fi',
+    '  if [ -z "$drv" ] && [ -d /sys/module/twt ]; then drv="module:/sys/module/twt"; fi',
+    '  if [ -z "$drv" ] && grep -qi "^dfm " /proc/modules 2>/dev/null; then drv="module:/proc/modules:dfm"; fi',
+    '  if [ -z "$drv" ]; then',
+    '    echo "QingQingliyuan.sh: 没刷入驱动，退出。"',
+    '    echo "  请先 insmod dfm61.ko（或 TwT 驱动），确认 /proc/modules 里有 dfm。"',
+    '    echo "  检查: cat /proc/modules | grep -i dfm"',
+    '    echo "  仅调试可跳过: QQLY_SKIP_DRIVER_GATE=1 sh $0"',
+    '    exit 3',
+    '  fi',
+    '  echo "QingQingliyuan.sh: 驱动 OK -> $drv"',
+    'fi',
     'exec "$BIN" "$@"'
 )
 [System.IO.File]::WriteAllText(
@@ -227,6 +245,21 @@ $launcherLines = @(
     (($launcherLines -join "`n") + "`n"),
     [System.Text.UTF8Encoding]::new($false))
 
+
+# v26: 每次构建重算 .sha256（与 release 资产同名同格式）。
+$hashTargets = @(
+    @{ File = $output;  Side = "$output.sha256" },
+    @{ File = $launcher; Side = "$launcher.sha256" }
+)
+foreach ($target in $hashTargets) {
+    $hash = (Get-FileHash -LiteralPath $target.File -Algorithm SHA256).Hash.ToLowerInvariant()
+    $line = "$hash  $(Split-Path -Leaf $target.File)"
+    [System.IO.File]::WriteAllText(
+        $target.Side,
+        ($line + "`n"),
+        [System.Text.UTF8Encoding]::new($false))
+    Write-Host "SHA256:  $($target.Side)"
+}
 $artifact = Get-Item -LiteralPath $output
 Write-Host ""
 Write-Host "Built:   $($artifact.FullName)"

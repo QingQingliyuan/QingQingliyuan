@@ -7,7 +7,6 @@ namespace QingQingliyuanCoordinates
 {
 struct SelectionInput
 {
-    qingqingliyuan::babao::EntitySnapshot snapshot{};
     qingqingliyuan::babao::Vector3 observer{};
     qingqingliyuan::babao::Vector3 meshPosition{};
     qingqingliyuan::babao::Vector3 rootPosition{};
@@ -24,7 +23,9 @@ struct SelectionResult
     qingqingliyuan::babao::Vector3 position{};
     Source source = Source::None;
 };
-// Automatic: documented A -> B -> validated mesh -> validated root.
-// Original: validated mesh -> validated root. Forced modes never silently switch.
+// v26: A/B 候选整条链路删除。
+// Automatic: validated RepMovement -> validated root -> validated mesh.
+// Original: validated root -> validated mesh（Root 不合法时才退 RelativeLocation）。
+// Mesh: 只吃 Mesh transform。强制模式不会静默切换。
 SelectionResult Select(const SelectionInput &input, Mode mode) noexcept;
 }

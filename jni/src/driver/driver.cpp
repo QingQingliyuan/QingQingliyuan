@@ -268,6 +268,78 @@ void paradise_driver::ensure_connected()
 }
 
 // ---------------------------------------------------------------------------
+//  v26 驱动门禁：TwT fd 只读探测
+//  /proc/self/fd 里出现 anon_inode:TwT_driver 说明驱动已 insmod 且本进程已拿到 fd。
+//  与 install_dfm_fd() 一样，只遍历目录 + readlink，不发 syscall(142)。
+// ---------------------------------------------------------------------------
+bool paradise_driver::is_any_kernel_driver_present() const
+{
+    // 1) 先看有没有现成 fd（外部装好的情况下最快）。
+    DIR *dir = ::opendir("/proc/self/fd");
+    if (dir != nullptr)
+    {
+        while (dirent *entry = ::readdir(dir))
+        {
+            if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
+                continue;
+            char path[256]{};
+            std::snprintf(path, sizeof(path), "/proc/self/fd/%s", entry->d_name);
+            char link[256]{};
+            const ssize_t len = ::readlink(path, link, sizeof(link) - 1);
+            if (len <= 0)
+                continue;
+            link[len] = 0;
+            if (LooksLikeDfmFd(link) || std::strstr(link, "TwT_driver") != nullptr)
+            {
+                ::closedir(dir);
+                DRIVER_LOGI("driver gate: fd %s -> %s", entry->d_name, link);
+                return true;
+            }
+        }
+        ::closedir(dir);
+    }
+
+    // 2) fd 没有（v22 起不再发 syscall(142)，新进程必然拿不到）时，
+    //    查模块是否已 insmod。dfm61.ko 的模块名是 "dfm"（vermagic 里
+    //    name=dfm），TwT 是 "twt"/"TwT_driver"。只读文件，不动内核。
+    static const char *const kModules[] = {"dfm", "twt", "TwT_driver"};
+    for (const char *moduleName : kModules)
+    {
+        // /sys/module/<name> 存在 = 模块已加载（含内建）。
+        char sysPath[128]{};
+        std::snprintf(sysPath, sizeof(sysPath), "/sys/module/%s", moduleName);
+        if (::access(sysPath, F_OK) == 0)
+        {
+            DRIVER_LOGI("driver gate: module loaded via %s", sysPath);
+            return true;
+        }
+        // /proc/modules 兜底（部分 ROM 不挂 sysfs 子集）。
+        FILE *modules = std::fopen("/proc/modules", "r");
+        if (modules == nullptr)
+            continue;
+        char line[512]{};
+        bool hit = false;
+        while (std::fgets(line, sizeof(line), modules) != nullptr)
+        {
+            const std::size_t nameLen = std::strlen(moduleName);
+            if (std::strncmp(line, moduleName, nameLen) == 0 &&
+                (line[nameLen] == ' ' || line[nameLen] == '\t'))
+            {
+                hit = true;
+                break;
+            }
+        }
+        std::fclose(modules);
+        if (hit)
+        {
+            DRIVER_LOGI("driver gate: module %s present in /proc/modules", moduleName);
+            return true;
+        }
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
 //  构造 / 析构
 // ---------------------------------------------------------------------------
 paradise_driver::paradise_driver()

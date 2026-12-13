@@ -15,6 +15,7 @@
 #include <net/if.h>
 #include <linux/if_packet.h>
 #include <linux/if_ether.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 
@@ -29,6 +30,8 @@ namespace
 {
 
 constexpr std::size_t kRecvBudget = 64 * 1024;
+// v26：每块可读网卡单轮最多取这么多包，避免一块忙网卡吃满整批预算。
+constexpr std::uint32_t kPerFdBatch = 16;
 
 inline std::uint16_t ReadBe16(const std::uint8_t *p) noexcept
 {
@@ -113,9 +116,14 @@ bool AfPacketCapture::OpenOne(int ifindex)
         }
     }
 
+    // v26：改成完全非阻塞。旧值 SO_RCVTIMEO=20ms 是 v22 留下的，
+    // 那时 Read() 对每块网卡串行 recv，没数据就等满 20ms；设备上
+    // 十几块网卡（wlan0/rmnet/tun/dummy…）时单帧阻塞 300~450ms，
+    // 而这条路径跑在渲染线程上，FPS 直接被压到 2。
+    // 现在 0 超时 + MSG_DONTWAIT，没数据立刻 EAGAIN，由 poll() 选 fd。
     timeval tv{};
     tv.tv_sec = 0;
-    tv.tv_usec = 20000; // 20 ms
+    tv.tv_usec = 0;
     ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     fds_.push_back(fd);
@@ -201,17 +209,32 @@ std::size_t AfPacketCapture::Read(std::vector<qingqingliyuan::twt::UdpCapPacket>
     if (buffer_.size() != kRecvBudget)
         buffer_.resize(kRecvBudget);
 
-    std::size_t produced = 0;
-    // v22：多 socket 轮转，保证每个网卡每批都有机会被读。
-    // 端口过滤连续 4096 个包全不匹配时自动放开（游戏端口不在 /proc/net/udp
-    // 里也照样能拿到包），避免「抓到 0」的假死状态。
-    const std::uint32_t perSocket =
-        max_packets / static_cast<std::uint32_t>(fds_.size()) + 1;
+    // v26：先 0 超时 poll，只对真正可读的网卡 recv。
+    // 旧实现「每块网卡 × perSocket」盲调 recv，是掉帧的直接原因。
+    std::vector<struct pollfd> pfds;
+    pfds.reserve(fds_.size());
     for (int fd : fds_)
     {
-        for (std::uint32_t n = 0; n < perSocket && produced < max_packets; ++n)
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        pfds.push_back(pfd);
+    }
+    if (::poll(pfds.data(), pfds.size(), 0) <= 0)
+        return 0;
+
+    std::size_t produced = 0;
+    // 端口过滤连续 4096 个包全不匹配时自动放开（游戏端口不在 /proc/net/udp
+    // 里也照样能拿到包），避免「抓到 0」的假死状态。
+    for (std::size_t socketIndex = 0;
+         socketIndex < pfds.size() && produced < max_packets; ++socketIndex)
+    {
+        if ((pfds[socketIndex].revents & POLLIN) == 0)
+            continue;
+        const int fd = pfds[socketIndex].fd;
+        for (std::uint32_t n = 0; n < kPerFdBatch && produced < max_packets; ++n)
         {
-            const ssize_t got = ::recv(fd, buffer_.data(), buffer_.size(), 0);
+            const ssize_t got = ::recv(fd, buffer_.data(), buffer_.size(), MSG_DONTWAIT);
             if (got < 0)
             {
                 if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
@@ -309,8 +332,6 @@ std::size_t AfPacketCapture::Read(std::vector<qingqingliyuan::twt::UdpCapPacket>
             ++stats_.matched;
             ++produced;
         }
-        if (produced >= max_packets)
-            break;
     }
     return produced;
 }

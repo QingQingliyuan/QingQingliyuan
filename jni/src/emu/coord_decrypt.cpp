@@ -90,9 +90,55 @@ constexpr PlainSite kPlainSites[] = {
 	{0x160, 0x16C},
 };
 constexpr uint16_t kEncIndexPlain = 0xFFFF;
-// 同一 component 连续这么多次读到密文就不再刷日志。
-uint64_t g_encCipherComponent = 0;
-uint64_t g_encCipherHits = 0;
+// v26: 密文日志去重必须按 component 分开记。
+// 旧实现是「一个全局槽 + 一个全局计数」：真机一局里有 11 个密文 component
+// 每帧轮转，每切一次 component 就判定为“新对象”打一行，再叠加每 256 次
+// 一行 —— 07:45~07:46 两分钟刷了 32989 行（占全日志 87%）。
+// 而 emu_log 的 LogV 是 ::write(fd) 同步写 + __android_log_print，
+// 渲染线程直接被 syscall 拖到 fps=2.2。
+// 现在每个 component 各自计数：首次 + 每 30 s 一行，与轮转无关。
+struct EncCipherStamp
+{
+	uint64_t hits = 0;
+	uint64_t lastMs = 0;
+};
+std::unordered_map<uint64_t, EncCipherStamp> g_encCipherSeen;
+constexpr uint64_t kEncCipherLogIntervalMs = 30000;
+constexpr size_t kEncCipherMapLimit = 512;
+
+uint64_t MonoMs()
+{
+	using namespace std::chrono;
+	return static_cast<uint64_t>(
+		duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+// 返回 true 表示这一次该打日志（首次 / 距上次 >= 30 s）。
+bool ShouldLogCipherComponent(uint64_t component, uint64_t &hits)
+{
+	const uint64_t now = MonoMs();
+	auto it = g_encCipherSeen.find(component);
+	if (it == g_encCipherSeen.end())
+	{
+		// 上限保护：密文 component 会随 actor 复用漂移，别让 map 无限长。
+		if (g_encCipherSeen.size() >= kEncCipherMapLimit)
+			g_encCipherSeen.clear();
+		EncCipherStamp stamp;
+		stamp.hits = 1;
+		stamp.lastMs = now;
+		g_encCipherSeen.emplace(component, stamp);
+		hits = 1;
+		return true;
+	}
+	++it->second.hits;
+	hits = it->second.hits;
+	if (now - it->second.lastMs >= kEncCipherLogIntervalMs)
+	{
+		it->second.lastMs = now;
+		return true;
+	}
+	return false;
+}
 constexpr float kPlainPosMinMagnitude = 1000.0f;
 constexpr float kPlainPosToleranceRatio = 0.015f;
 constexpr float kPlainPosToleranceAbs = 64.0f;
@@ -192,15 +238,14 @@ bool ReadPlainPosition(uint64_t component, Coordinate &out)
 			continue;
 		if (index != kEncIndexPlain)
 		{
-			++g_encCipherHits;
-			if (g_encCipherComponent != component ||
-				g_encCipherHits == 1 || (g_encCipherHits % 256) == 0)
+			uint64_t hits = 0;
+			if (ShouldLogCipherComponent(component, hits))
 			{
-				g_encCipherComponent = component;
-				std::printf("[enc] component=0x%llX site=+0x%llX Index=0x%04X 密文，跳过明文直读\n",
+				std::printf("[enc] component=0x%llX site=+0x%llX Index=0x%04X 密文，跳过明文直读 (hits=%llu)\n",
 							static_cast<unsigned long long>(component),
 							static_cast<unsigned long long>(site.posOffset),
-							static_cast<unsigned>(index));
+							static_cast<unsigned>(index),
+							static_cast<unsigned long long>(hits));
 			}
 			continue;
 		}
@@ -284,6 +329,7 @@ void CloseDecryptLocked()
 	g_evidenceCandidates = 0;
 	g_componentDumped = false;
 	g_plainJumps = 0;
+	g_encCipherSeen.clear();
 }
 
 void DumpComponentOnce(uint64_t component, uint64_t keyOffset)
