@@ -92,37 +92,60 @@ int main()
     emu::InitLog();
     EMU_LOGI("QingQingliyuan start, log=%s", emu::LogPath());
     driver = new paradise_driver();
-    // v26 驱动门禁：没刷入驱动就直接退出，不再静默回落到 proc-mem。
-    // 判定顺序：/proc/self/fd 的 anon_inode:*dfm* / TwT_driver ->
-    //          /sys/module/{dfm,twt,TwT_driver} -> /proc/modules。
-    // 全程只读文件，不发 syscall(142)。
+    // v27 驱动门禁（三态）：
+    //   FdReady    -> 内核后端可用，继续
+    //   ModuleOnly -> 模块在但拿不到 fd，警告后按 proc-mem 继续（解密可能无效）
+    //   NotLoaded  -> 没刷入驱动，提示后退出（退出码 2）
     // 调试可跳过：export QQLY_SKIP_DRIVER_GATE=1
     {
         const char *const skipGate = std::getenv("QQLY_SKIP_DRIVER_GATE");
         const bool gateSkipped = skipGate != nullptr && std::strcmp(skipGate, "1") == 0;
-        const bool driverPresent = gateSkipped ||
-            (driver != nullptr && driver->is_any_kernel_driver_present());
-        if (!driverPresent)
+        DriverState state = DriverState::NotLoaded;
+        if (driver != nullptr)
+            state = driver->probe_kernel_driver();
+
+        if (gateSkipped)
+        {
+            QQLY_LOGI("driver gate SKIPPED (QQLY_SKIP_DRIVER_GATE=1), probe=%s",
+                      paradise_driver::driver_state_name(state));
+            EMU_LOGI("driver gate SKIPPED, probe=%s",
+                     paradise_driver::driver_state_name(state));
+        }
+        else if (state == DriverState::NotLoaded)
         {
             QQLY_LOGE("driver gate FAIL: 没检测到已刷入的内核驱动 "
-                      "(/proc/self/fd 无 anon_inode:*dfm*，/sys/module/dfm 与 "
+                      "(/proc/self/fd 无可用 anon_inode:*dfm*，/sys/module/dfm 与 "
                       "/proc/modules 也没有 dfm/twt)");
             EMU_LOGE("driver gate FAIL: 没刷入驱动");
             std::fprintf(stderr,
-                "`n[QingQingliyuan] 没刷入驱动，退出。`n"
-                "  请先 insmod dfm61.ko（或 TwT 驱动），确认 /proc/modules 里有 dfm。`n"
-                "  检查：cat /proc/modules | grep -i dfm`n`n");
+                "\n[QingQingliyuan] 没刷入驱动，退出。\n"
+                "  请先 insmod dfm61.ko（或 TwT 驱动），确认 /proc/modules 里有 dfm。\n"
+                "  检查：cat /proc/modules | grep -i dfm\n"
+                "  仅调试可跳过：export QQLY_SKIP_DRIVER_GATE=1\n\n");
             std::fflush(stderr);
             delete driver;
             driver = nullptr;
             return 2;
         }
-        QQLY_LOGI("driver gate OK: dfm=%s backend=%s",
-                  driver->is_kernel_driver_connected() ? "fd-ready" : "module-only",
-                  driver->backend_name());
-        EMU_LOGI("driver gate OK: dfm=%s backend=%s",
-                 driver->is_kernel_driver_connected() ? "fd-ready" : "module-only",
-                 driver->backend_name());
+        else if (state == DriverState::ModuleOnly)
+        {
+            QQLY_LOGE("driver gate WARN: 驱动模块已加载，但本进程拿不到可用 fd "
+                      "(magic install 未成功)，已回退 proc-mem，解密可能无效");
+            EMU_LOGW("driver gate WARN: module-only, falling back to proc-mem");
+            std::fprintf(stderr,
+                "\n[QingQingliyuan] 警告：驱动模块已加载，但拿不到内核 fd，"
+                "本次按 proc-mem 运行（解密可能无效）。\n\n");
+            std::fflush(stderr);
+        }
+        else
+        {
+            QQLY_LOGI("driver gate OK: fd-ready backend=%s", driver->backend_name());
+            EMU_LOGI("driver gate OK: fd-ready backend=%s", driver->backend_name());
+            std::fprintf(stderr,
+                "\n[QingQingliyuan] 驱动获取成功（fd-ready, %s），继续运行。\n\n",
+                driver->backend_name());
+            std::fflush(stderr);
+        }
     }
     loadConfig();
     init_game();

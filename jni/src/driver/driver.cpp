@@ -155,15 +155,20 @@ uintptr_t FindModuleBaseInMaps(pid_t pid, const char *name)
 } // namespace
 
 // ---------------------------------------------------------------------------
-//  fd 安装
-//  v22: 永不主动发 syscall(142, 魔数...)。
-//  aarch64 上 142 就是 __NR_reboot，游戏自保护（ACE / 内核 hook）会把
-//  「带非标准参数的 reboot」判定为异常调用：轻则杀进程，重则整机重启。
-//  真机实测：一点「允许内核抓包」就重启。
+//  fd 安装（v27）
 //
-//  现在只做只读探测：遍历 /proc/self/fd，找已经被外部装好的驱动 fd
-//  （anon_inode 名字含 dfm，不区分大小写）。找到就用，找不到走 proc-mem。
-//  要主动装 fd 的场景留给外部脚本，overlay 不再偷偷发 syscall。
+//  安全前提 —— 上一轮整机重启的根因，必须保留：
+//    aarch64 上 142 就是 __NR_reboot。dfm61.ko 用 sys_call_table 替换把它换成
+//    reboot_handler_pre（无条件 return 0）。但 KO **没挂上** 时，同样的调用会
+//    落到真 reboot 分支 —— 参数对不上返回 -EINVAL，一旦撞上就整机重启。
+//
+//  所以顺序被钉死：
+//    1) 复用 /proc/self/fd 里已经装好的 fd（纯只读，零 syscall）
+//    2) /sys/module 与 /proc/modules 都查不到模块 -> 直接放弃，一个 syscall 不发
+//    3) syscall(142, 0, 0, 0, NULL) 探针：返回 0 才说明 142 已被 KO 接管
+//    4) 只有探针通过才对 142 发魔术参数
+//    5) 142 不可用时，遍历 payload 实测的其它被替换 syscall 号
+//  每一步被拒都打印原因，日志里能直接看出卡在哪一格。
 // ---------------------------------------------------------------------------
 namespace
 {
@@ -183,17 +188,79 @@ bool LooksLikeDfmFd(const char *link)
     }
     return false;
 }
-} // namespace
 
-int paradise_driver::install_dfm_fd()
+constexpr unsigned long kDfmMagic0 = 0x44464D50UL;  // "DFMP"
+constexpr unsigned long kDfmMagic1 = 0x504D4644UL;  // "PMFD"
+constexpr int kMaxPlausibleFd = 65535;
+
+// payload _sensor_3d5fb0.asm 里 syscall_install_handler 的替换表（142 单独处理）。
+constexpr long kMagicSyscallCandidates[] = {
+    18, 38, 42, 163, 164,
+    244, 245, 246, 247, 248, 249, 250, 251, 252,
+    253, 254, 255, 256, 257, 258, 259};
+
+bool ModuleLoaded()
+{
+    static const char *const kModules[] = {"dfm", "twt", "TwT_driver"};
+    for (const char *moduleName : kModules)
+    {
+        char sysPath[128]{};
+        std::snprintf(sysPath, sizeof(sysPath), "/sys/module/%s", moduleName);
+        if (::access(sysPath, F_OK) == 0)
+            return true;
+    }
+    FILE *modules = std::fopen("/proc/modules", "r");
+    if (modules == nullptr)
+        return false;
+    char line[512]{};
+    bool hit = false;
+    while (!hit && std::fgets(line, sizeof(line), modules) != nullptr)
+    {
+        for (const char *moduleName : kModules)
+        {
+            const std::size_t len = std::strlen(moduleName);
+            if (std::strncmp(line, moduleName, len) == 0 &&
+                (line[len] == ' ' || line[len] == '\t'))
+            {
+                hit = true;
+                break;
+            }
+        }
+    }
+    std::fclose(modules);
+    return hit;
+}
+
+// 0xC020442A dfm_capabilities：buffer {u32 op=1; ...} 共 0x20，返回 0 才是真 DFM fd。
+// 证据：_sensor_3d5fb0.asm 0x3D6390-0x3D63B4（Q0 清零 -> str w8=1 -> ioctl）
+bool DfmFdIsLive(int candidate)
+{
+    if (candidate < 0 || candidate > kMaxPlausibleFd)
+        return false;
+    uint8_t probe[0x20]{};
+    *reinterpret_cast<uint32_t *>(probe) = 1u;
+    errno = 0;
+    const long rc = ::syscall(__NR_ioctl, candidate, DFM_IOCTL_DFM_CAPABILITIES, probe);
+    return rc == 0;
+}
+
+// 142 安全探针：KO 的 reboot_handler_pre 无条件 return 0；
+// 未挂钩时原生 reboot 因为 magic1 != 0xfee1dead 返回 -EINVAL。
+bool RebootSyscallHooked()
+{
+    errno = 0;
+    const long rc = ::syscall(__NR_reboot, 0UL, 0UL, 0UL, nullptr);
+    return rc == 0;
+}
+
+int FindAdoptedDfmFd()
 {
     DIR *dir = ::opendir("/proc/self/fd");
     if (dir == nullptr)
     {
-        DRIVER_LOGE("DFM fd probe: opendir(/proc/self/fd) failed errno=%d", errno);
+        DRIVER_LOGW("DFM fd probe: opendir(/proc/self/fd) failed errno=%d", errno);
         return -1;
     }
-
     int found = -1;
     while (dirent *entry = ::readdir(dir))
     {
@@ -206,80 +273,145 @@ int paradise_driver::install_dfm_fd()
         if (len <= 0)
             continue;
         link[len] = 0;
-        if (!LooksLikeDfmFd(link))
+        if (!LooksLikeDfmFd(link) && std::strstr(link, "TwT_driver") == nullptr)
             continue;
-        found = std::atoi(entry->d_name);
-        DRIVER_LOGI("DFM fd found in /proc/self/fd: %d (%s)", found, link);
+        const int candidate = std::atoi(entry->d_name);
+        if (!DfmFdIsLive(candidate))
+        {
+            DRIVER_LOGW("DFM fd candidate %d (%s) failed capabilities probe",
+                        candidate, link);
+            continue;
+        }
+        found = candidate;
+        DRIVER_LOGI("DFM fd adopted from /proc/self/fd: %d (%s)", found, link);
         break;
     }
     ::closedir(dir);
-
-    if (found < 0)
-    {
-        DRIVER_LOGI("DFM fd probe: none in /proc/self/fd, staying on proc-mem "
-                    "(不主动发 reboot syscall，避免触发游戏自保护重启)");
-        return -1;
-    }
-
-    uint8_t probe[0x20]{};
-    *reinterpret_cast<uint32_t *>(probe) = 1u;
-    errno = 0;
-    const int probe_result =
-        static_cast<int>(syscall(__NR_ioctl, found, DFM_IOCTL_DFM_CAPABILITIES, probe));
-    if (probe_result != 0)
-    {
-        DRIVER_LOGE("DFM capabilities probe failed on fd=%d: ret=%d errno=%d",
-                    found, probe_result, errno);
-        return -1;
-    }
-
-    DRIVER_LOGI("DFM driver fd adopted: %d", found);
     return found;
+}
+
+int TryMagicInstall(long nr)
+{
+    int out_fd = -1;
+    errno = 0;
+    const long rc = ::syscall(nr, kDfmMagic0, kDfmMagic1, 0UL, &out_fd);
+    if (rc != 0)
+    {
+        DRIVER_LOGI("magic install nr=%ld rejected: rc=%ld errno=%d", nr, rc, errno);
+        return -1;
+    }
+    if (out_fd < 0 || out_fd > kMaxPlausibleFd)
+    {
+        DRIVER_LOGI("magic install nr=%ld returned implausible fd=%d", nr, out_fd);
+        return -1;
+    }
+    if (!DfmFdIsLive(out_fd))
+    {
+        DRIVER_LOGI("magic install nr=%ld fd=%d failed capabilities probe", nr, out_fd);
+        ::close(out_fd);
+        return -1;
+    }
+    DRIVER_LOGI("DFM fd installed via syscall %ld: %d", nr, out_fd);
+    return out_fd;
+}
+} // namespace
+
+int paradise_driver::install_dfm_fd()
+{
+    // 1) 外部已经装好的 fd，直接复用（完全只读）
+    const int adopted = FindAdoptedDfmFd();
+    if (adopted >= 0)
+        return adopted;
+
+    // 2) 模块不在 -> 一个 syscall 都不发
+    if (!ModuleLoaded())
+    {
+        DRIVER_LOGE("DFM install skipped: /sys/module 与 /proc/modules 里都没有 "
+                    "dfm/twt，不发任何魔术 syscall");
+        return -1;
+    }
+
+    const char *const disableMagic = std::getenv("QQLY_NO_MAGIC_INSTALL");
+    if (disableMagic != nullptr && std::strcmp(disableMagic, "1") == 0)
+    {
+        DRIVER_LOGE("DFM install skipped: QQLY_NO_MAGIC_INSTALL=1");
+        return -1;
+    }
+
+    // 3) 142 安全探针：只有确认已被 KO 接管才敢发魔术
+    if (RebootSyscallHooked())
+    {
+        DRIVER_LOGI("reboot syscall 142 hooked by KO, safe to send magic");
+        const int installed = TryMagicInstall(__NR_reboot);
+        if (installed >= 0)
+            return installed;
+    }
+    else
+    {
+        DRIVER_LOGW("reboot syscall 142 not hooked (native -EINVAL), skipping 142");
+    }
+
+    // 4) payload 实测的其它替换槽
+    for (const long nr : kMagicSyscallCandidates)
+    {
+        const int installed = TryMagicInstall(nr);
+        if (installed >= 0)
+            return installed;
+    }
+
+    DRIVER_LOGE("DFM install failed: module loaded but no syscall slot accepted the magic");
+    return -1;
 }
 
 void paradise_driver::ensure_connected()
 {
-    // 与 Paradise 版的行为差异：Paradise 版默认纯 C（因为它在本内核上必失败），
-    // DFM 版默认**先试内核**，失败静默回退纯 C。
-    // v22: 默认 proc-mem。以前默认 choice=2（先试内核），而
-    // install_dfm_fd() 内部是 syscall(142, 0x44464D50, ...) —— 真机一点就重启。
-    // 现在默认纯 proc-mem，只有显式 QQLY_DRIVER_MODE=kernel 才去
-    // /proc/self/fd 找现成 fd（仍然不发 syscall）。
-    int choice = 1;
+    // 默认：模块在就试内核（v27 起魔术安装有 142 探针兜底），模块不在直接纯 C。
+    int choice = ModuleLoaded() ? 2 : 1;
     const char *requestedMode = std::getenv("QQLY_DRIVER_MODE");
     if (requestedMode != nullptr && *requestedMode != '\0')
     {
-        const bool want_kernel =
-            std::strcmp(requestedMode, "kernel") == 0 ||
-            std::strcmp(requestedMode, "dfm") == 0 ||
-            std::strcmp(requestedMode, "paradise") == 0 ||  // 旧环境变量值继续可用
-            std::strcmp(requestedMode, "2") == 0;
-        choice = want_kernel ? 2 : 1;
+        if (std::strcmp(requestedMode, "proc") == 0 ||
+            std::strcmp(requestedMode, "1") == 0)
+        {
+            choice = 1;
+        }
+        else if (std::strcmp(requestedMode, "kernel") == 0 ||
+                 std::strcmp(requestedMode, "dfm") == 0 ||
+                 std::strcmp(requestedMode, "paradise") == 0 ||
+                 std::strcmp(requestedMode, "2") == 0)
+        {
+            choice = 2;
+        }
     }
 
     fd = (choice == 2) ? install_dfm_fd() : -1;
     if (choice == 2 && fd < 0)
-    {
         DRIVER_LOGE("DFM driver unavailable, falling back to pure C mode");
-    }
 
     DRIVER_LOGI("%s memory backend selected",
                 fd >= 0 ? "dfm-kernel" : "proc-mem");
 }
 
 // ---------------------------------------------------------------------------
-//  v26 驱动门禁：TwT fd 只读探测
-//  /proc/self/fd 里出现 anon_inode:TwT_driver 说明驱动已 insmod 且本进程已拿到 fd。
-//  与 install_dfm_fd() 一样，只遍历目录 + readlink，不发 syscall(142)。
+//  v27 三态驱动探测（门禁用）
+//    fd 已在手             -> FdReady
+//    /proc/self/fd 有活 fd -> FdReady
+//    模块在但 fd 拿不到    -> ModuleOnly
+//    模块不在              -> NotLoaded
 // ---------------------------------------------------------------------------
-bool paradise_driver::is_any_kernel_driver_present() const
+DriverState paradise_driver::probe_kernel_driver() const
 {
-    // 1) 先看有没有现成 fd（外部装好的情况下最快）。
+    if (fd >= 0)
+        return DriverState::FdReady;
+
     DIR *dir = ::opendir("/proc/self/fd");
     if (dir != nullptr)
     {
+        bool live = false;
         while (dirent *entry = ::readdir(dir))
         {
+            if (live)
+                break;
             if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
                 continue;
             char path[256]{};
@@ -289,54 +421,25 @@ bool paradise_driver::is_any_kernel_driver_present() const
             if (len <= 0)
                 continue;
             link[len] = 0;
-            if (LooksLikeDfmFd(link) || std::strstr(link, "TwT_driver") != nullptr)
+            if (!LooksLikeDfmFd(link) && std::strstr(link, "TwT_driver") == nullptr)
+                continue;
+            if (DfmFdIsLive(std::atoi(entry->d_name)))
             {
-                ::closedir(dir);
-                DRIVER_LOGI("driver gate: fd %s -> %s", entry->d_name, link);
-                return true;
+                DRIVER_LOGI("driver probe: live fd %s -> %s", entry->d_name, link);
+                live = true;
             }
         }
         ::closedir(dir);
+        if (live)
+            return DriverState::FdReady;
     }
 
-    // 2) fd 没有（v22 起不再发 syscall(142)，新进程必然拿不到）时，
-    //    查模块是否已 insmod。dfm61.ko 的模块名是 "dfm"（vermagic 里
-    //    name=dfm），TwT 是 "twt"/"TwT_driver"。只读文件，不动内核。
-    static const char *const kModules[] = {"dfm", "twt", "TwT_driver"};
-    for (const char *moduleName : kModules)
-    {
-        // /sys/module/<name> 存在 = 模块已加载（含内建）。
-        char sysPath[128]{};
-        std::snprintf(sysPath, sizeof(sysPath), "/sys/module/%s", moduleName);
-        if (::access(sysPath, F_OK) == 0)
-        {
-            DRIVER_LOGI("driver gate: module loaded via %s", sysPath);
-            return true;
-        }
-        // /proc/modules 兜底（部分 ROM 不挂 sysfs 子集）。
-        FILE *modules = std::fopen("/proc/modules", "r");
-        if (modules == nullptr)
-            continue;
-        char line[512]{};
-        bool hit = false;
-        while (std::fgets(line, sizeof(line), modules) != nullptr)
-        {
-            const std::size_t nameLen = std::strlen(moduleName);
-            if (std::strncmp(line, moduleName, nameLen) == 0 &&
-                (line[nameLen] == ' ' || line[nameLen] == '\t'))
-            {
-                hit = true;
-                break;
-            }
-        }
-        std::fclose(modules);
-        if (hit)
-        {
-            DRIVER_LOGI("driver gate: module %s present in /proc/modules", moduleName);
-            return true;
-        }
-    }
-    return false;
+    return ModuleLoaded() ? DriverState::ModuleOnly : DriverState::NotLoaded;
+}
+
+bool paradise_driver::is_any_kernel_driver_present() const
+{
+    return probe_kernel_driver() != DriverState::NotLoaded;
 }
 
 // ---------------------------------------------------------------------------

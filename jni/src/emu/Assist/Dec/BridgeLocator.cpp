@@ -251,6 +251,54 @@ bool ReadElfWritableSegments(uint64_t libUE4, std::vector<Segment> &segments)
 	return !segments.empty();
 }
 
+// v27: 模块自身范围（所有 PT_LOAD 的 [min vaddr, max vaddr+memsz)）。
+// 以前拿 /proc/maps 全进程 exec 段去判 entry，按地址升序 + 64MB 预算，
+// 永远停在 libc/libart，够不到 0x7374003000 的 libUE4 —— 这就是
+// fallback heads=0 的真正原因。
+bool ComputeModuleExtent(uint64_t libUE4, uint64_t &begin, uint64_t &end)
+{
+	begin = 0;
+	end = 0;
+	if (!IsPointer(libUE4))
+		return false;
+	std::vector<Segment> segments;
+	if (!ReadElfProgramSegments(libUE4, 0, segments))
+		return false;
+	if (segments.empty())
+		return false;
+	begin = segments.front().begin;
+	end = segments.front().end;
+	for (const Segment &segment : segments)
+	{
+		begin = std::min(begin, segment.begin);
+		end = std::max(end, segment.end);
+	}
+	return end > begin;
+}
+
+// v27: 模块内可执行段（PF_X），供 exec 门与兜底扫描共用。
+bool ReadModuleExecSegments(uint64_t libUE4, std::vector<Segment> &segments,
+							uint64_t &moduleBegin, uint64_t &moduleEnd)
+{
+	moduleBegin = 0;
+	moduleEnd = 0;
+	if (!ComputeModuleExtent(libUE4, moduleBegin, moduleEnd))
+		return false;
+	if (!ReadElfProgramSegments(libUE4, 0x1, segments))
+		return false;
+	return !segments.empty();
+}
+
+bool InSegments(const std::vector<Segment> &segments, uint64_t address)
+{
+	for (const Segment &segment : segments)
+	{
+		if (address >= segment.begin && address < segment.end)
+			return true;
+	}
+	return false;
+}
+
 bool InExec(const std::vector<std::pair<uintptr_t, uintptr_t>> &regions, uint64_t address)
 {
 	for (const auto &region : regions)
@@ -334,6 +382,26 @@ uint64_t BacktrackHead(uint64_t hit)
 
 namespace coord_dec
 {
+bool ModuleExtent(uint64_t libUE4, uint64_t &begin, uint64_t &end)
+{
+	return ComputeModuleExtent(libUE4, begin, end);
+}
+
+bool ModuleExecContains(uint64_t libUE4, uint64_t address,
+						uint64_t *moduleBegin, uint64_t *moduleEnd)
+{
+	std::vector<Segment> segments;
+	uint64_t begin = 0;
+	uint64_t end = 0;
+	if (!ReadModuleExecSegments(libUE4, segments, begin, end))
+		return false;
+	if (moduleBegin)
+		*moduleBegin = begin;
+	if (moduleEnd)
+		*moduleEnd = end;
+	return InSegments(segments, Untag(address));
+}
+
 BridgeScanResult Scan(uint64_t libUE4, size_t maxCandidates)
 {
 	BridgeScanResult result;
@@ -368,6 +436,18 @@ BridgeScanResult Scan(uint64_t libUE4, size_t maxCandidates)
 	uint64_t imageHigh = libUE4;
 	for (const Segment &segment : segments)
 		imageHigh = std::max(imageHigh, segment.end);
+
+	// v27: entry 门改判「在 libUE4 模块内可执行段」，而不是全进程 exec。
+	// 真机 exec=155689 主导、候选 entry 减 libUE4 ≈ 630MB 在堆里，
+	// 旧门把这些全放过，白读几十万次 0x200 字节。
+	std::vector<Segment> moduleExec;
+	uint64_t moduleBegin = 0;
+	uint64_t moduleEnd = 0;
+	const bool moduleOk =
+		ReadModuleExecSegments(libUE4, moduleExec, moduleBegin, moduleEnd);
+	result.moduleBegin = moduleBegin;
+	result.moduleEnd = moduleEnd;
+	result.moduleExecSegments = moduleExec.size();
 
 	std::vector<BridgeCandidate> found;
 	std::unordered_set<uint64_t> seenObjects;
@@ -419,16 +499,18 @@ BridgeScanResult Scan(uint64_t libUE4, size_t maxCandidates)
 				if (seenObjects.count(pointer))
 					continue;
 
-				uint8_t object[0x100] = {};
+				// v27: 读 0x120，才能把 +0x00..+0x100 全部 8 字节槽当 entry 候选。
+				uint8_t object[0x120] = {};
 				if (!ReadMem(pointer - 8, object, sizeof(object)))
 					continue;
+				// v27: 同一个对象只判一次。以前只给「通过」的对象去重，
+				// 156k 个假候选反复读同一块内存、反复反汇编同一个 entry。
+				seenObjects.insert(pointer);
 
 				uint64_t ctx = 0;
 				uint64_t self = 0;
-				uint64_t entry = 0;
 				std::memcpy(&ctx, object + 0x00, sizeof(ctx));       // *(p - 8)
 				std::memcpy(&self, object + 0x08, sizeof(self));      // *p
-				std::memcpy(&entry, object + 0xA8, sizeof(entry));    // *(p + 0xA0)
 				++result.shapeOk;
 
 				// v18: 真机日志显示 156215 个候选的 self 全是同一个值、
@@ -443,13 +525,79 @@ BridgeScanResult Scan(uint64_t libUE4, size_t maxCandidates)
 				if (!selfBack)
 					++result.rejectSelf; // 只计数，不丢弃
 
-				// v19: 先做零成本判断。exec 是纯地址区间比较，
-				// ctx 可读性要读 0x200 字节 —— 顺序反了会白读几十 MB。
-				if (!IsPointer(Untag(entry)) || !InExec(execRegions, Untag(entry)))
+				// v27: entry 字段偏移自动探测 + 两档 exec 门。
+				// 旧版写死 +0xA0：真机 12 个假候选的 +0xA0 全是同一个
+				// 模块外堆地址，等于每个对象都白读一次。现在按槽位扫
+				// 0x00..0xF8，只认「libUE4 模块内可执行段」里的指针，
+				// 并分别统计「全进程都不 exec」与「exec 但在别的映射」。
+				uint64_t entry = 0;
+				uint32_t entryOff = 0xA0;
+				bool sawPointerSlot = false;
+				bool sawGlobalExec = false;
+
+				auto probeSlot = [&](uint32_t off) -> bool {
+					uint64_t raw = 0;
+					std::memcpy(&raw, object + 8 + off, sizeof(raw));
+					const uint64_t slotEntry = Untag(raw);
+					if (!IsPointer(slotEntry))
+						return false;
+					sawPointerSlot = true;
+					if (!InExec(execRegions, slotEntry))
+						return false;
+					sawGlobalExec = true;
+					if (moduleOk && !InSegments(moduleExec, slotEntry))
+						return false;
+					entry = raw;
+					entryOff = off;
+					return true;
+				};
+
+				bool entryOk = probeSlot(0xA0);
+				if (!entryOk)
 				{
-					++result.rejectExec;
-					Reject("exec", cursor + offset, pointer, Untag(ctx), Untag(entry), 0);
+					for (uint32_t off = 0; off <= 0xF8; off += 8)
+					{
+						if (off == 0xA0)
+							continue;
+						++result.entryOffsetProbes;
+						if (probeSlot(off))
+						{
+							entryOk = true;
+							break;
+						}
+					}
+				}
+				if (!entryOk)
+				{
+					const char *reason = "entry-shape";
+					if (!sawPointerSlot)
+					{
+						++result.rejectEntryShape;
+					}
+					else if (sawGlobalExec)
+					{
+						++result.rejectExec;
+						++result.rejectExecModule;
+						reason = "exec-module";
+					}
+					else
+					{
+						++result.rejectExec;
+						++result.rejectExecGlobal;
+						reason = "exec-global";
+					}
+					Reject(reason, cursor + offset, pointer, Untag(ctx), 0, 0);
 					continue;
+				}
+				if (entryOff != 0xA0 && result.entryOffsets.size() < 16 &&
+					std::find(result.entryOffsets.begin(), result.entryOffsets.end(),
+							  entryOff) == result.entryOffsets.end())
+				{
+					result.entryOffsets.push_back(entryOff);
+					std::printf("[bridge] entry offset +0x%X object=0x%llX entry=0x%llX\n",
+								entryOff,
+								static_cast<unsigned long long>(pointer),
+								static_cast<unsigned long long>(Untag(entry)));
 				}
 
 				if (!IsPointer(Untag(ctx)) || (Untag(ctx) & 0x7) != 0)
@@ -494,7 +642,7 @@ BridgeScanResult Scan(uint64_t libUE4, size_t maxCandidates)
 				candidate.object = pointer;
 				candidate.ctx = Untag(ctx);
 				candidate.entry = Untag(entry);
-				candidate.entryOffset = 0xA0;
+				candidate.entryOffset = entryOff;
 				candidate.score = AlgorithmScore(fp);
 				if (selfBack)
 					candidate.score += 6; // 自引用是强特征
@@ -546,9 +694,20 @@ BridgeScanResult ScanCodeFallback(uint64_t libUE4, size_t maxCandidates)
 	result.segments = segments.size();
 
 	const auto execRegions = CoordDriverBridge::GetScanRegions();
-	if (execRegions.empty())
+	// v27: 扫 libUE4 自己的 PF_X 段，而不是全进程 exec。
+	// 旧路径按地址升序 + 64MB 预算，先被 libc/libart 吃光，
+	// 永远到不了 0x7374003000 的 libUE4，heads=0 是必然结果。
+	std::vector<Segment> execSegments;
+	uint64_t moduleBegin = 0;
+	uint64_t moduleEnd = 0;
+	const bool moduleOk =
+		ReadModuleExecSegments(libUE4, execSegments, moduleBegin, moduleEnd);
+	result.moduleBegin = moduleBegin;
+	result.moduleEnd = moduleEnd;
+	result.moduleExecSegments = execSegments.size();
+	if (!moduleOk)
 	{
-		result.message = "fallback: no executable region from /proc/maps";
+		result.message = "fallback: libUE4 executable segments unreadable";
 		return result;
 	}
 
@@ -556,14 +715,14 @@ BridgeScanResult ScanCodeFallback(uint64_t libUE4, size_t maxCandidates)
 	std::vector<uint8_t> chunk(kExecChunk);
 	uint64_t scanned = 0;
 
-	for (const auto &region : execRegions)
+	for (const Segment &region : execSegments)
 	{
 		if (hits.size() >= kMaxHits || scanned >= kMaxExecScan)
 			break;
-		const uint64_t regionSize = region.second - region.first;
+		const uint64_t regionSize = region.end - region.begin;
 		const uint64_t limit = std::min<uint64_t>(regionSize, kMaxExecScan - scanned);
-		uint64_t cursor = region.first;
-		const uint64_t regionEnd = region.first + limit;
+		uint64_t cursor = region.begin;
+		const uint64_t regionEnd = region.begin + limit;
 		while (cursor < regionEnd && hits.size() < kMaxHits)
 		{
 			const size_t want = static_cast<size_t>(std::min<uint64_t>(kExecChunk, regionEnd - cursor));
@@ -620,7 +779,11 @@ BridgeScanResult ScanCodeFallback(uint64_t libUE4, size_t maxCandidates)
 		const uint64_t head = BacktrackHead(hit);
 		if (head == 0 || headSet.count(head))
 			continue;
-		if (!InExec(execRegions, head))
+		// v27: 模块内 PF_X 段是主判据；/proc/maps 的 exec 列表只做二次校验，
+		// 拿不到就跳过，不再因为列表为空把好头全丢。
+		if (!InSegments(execSegments, head))
+			continue;
+		if (!execRegions.empty() && !InExec(execRegions, head))
 			continue;
 		// v19: 回溯出来的头也过同一道算法指纹门，别再把“某个带 MADD 的
 		// 普通函数”当成解密入口。
@@ -765,6 +928,166 @@ BridgeScanResult ScanCodeFallback(uint64_t libUE4, size_t maxCandidates)
 	{
 		result.message = "fallback: heads found but no ctx table references them";
 	}
+	return result;
+}
+
+// v27: 已知 entry 反查桥对象。
+// 场景：ReadPipelineInfo 给出的 auxFn = libUE4 + 0xA7000C0 是唯一落在
+// 模块可执行段里的锚点（decryptFn 在 libtersafe，模块外 −50MB）。
+// 这时不需要“猜哪个对象像桥”，直接反查：哪个可写槽 p 指向一个对象，
+// 该对象某个 8 字节槽正好等于 entry。
+BridgeScanResult ScanForEntry(uint64_t libUE4, uint64_t entry, size_t maxCandidates,
+							  uint64_t maxBytes)
+{
+	BridgeScanResult result;
+	result.fallback = true;
+	entry = Untag(entry);
+	if (!IsPointer(libUE4) || !IsPointer(entry))
+	{
+		result.message = "entry-scan: libUE4/entry is not a pointer";
+		return result;
+	}
+	uint64_t moduleBegin = 0;
+	uint64_t moduleEnd = 0;
+	if (!ComputeModuleExtent(libUE4, moduleBegin, moduleEnd))
+	{
+		result.message = "entry-scan: module extent unreadable";
+		return result;
+	}
+	result.moduleBegin = moduleBegin;
+	result.moduleEnd = moduleEnd;
+
+	std::vector<Segment> segments;
+	if (!ReadElfWritableSegments(libUE4, segments))
+	{
+		result.message = "entry-scan: writable segments unreadable";
+		return result;
+	}
+	result.segments = segments.size();
+	if (maxBytes == 0)
+		maxBytes = kMaxTotalScan;
+	std::sort(segments.begin(), segments.end(), [](const Segment &a, const Segment &b) {
+		const bool fa = a.fileEnd > a.begin;
+		const bool fb = b.fileEnd > b.begin;
+		if (fa != fb)
+			return fa > fb;
+		return a.begin < b.begin;
+	});
+
+	std::vector<BridgeCandidate> found;
+	std::unordered_set<uint64_t> seenObjects;
+	uint64_t total = 0;
+	size_t logged = 0;
+
+	for (const Segment &segment : segments)
+	{
+		if (total >= maxBytes || found.size() >= maxCandidates)
+			break;
+		const uint64_t segmentCap = std::min<uint64_t>(segment.end - segment.begin, kMaxSegmentScan);
+		const uint64_t scanEnd = segment.begin + std::min(segmentCap, maxBytes - total);
+		total += scanEnd - segment.begin;
+		result.bytesScanned += scanEnd - segment.begin;
+
+		std::vector<uint8_t> chunk(kChunk);
+		for (uint64_t cursor = segment.begin; cursor < scanEnd; cursor += kChunk)
+		{
+			const size_t want = static_cast<size_t>(std::min<uint64_t>(kChunk, scanEnd - cursor));
+			if (!ReadMem(cursor, chunk.data(), want))
+				continue;
+			for (size_t offset = 0; offset + 8 <= want; offset += 8)
+			{
+				uint64_t raw = 0;
+				std::memcpy(&raw, chunk.data() + offset, sizeof(raw));
+				const uint64_t pointer = Untag(raw);
+				++result.slotsTested;
+				if (!IsPointer(pointer) || (pointer & 0x7) != 0)
+					continue;
+				// 桥对象在堆上；模块内的槽是重定位，不是桥。
+				if (pointer >= moduleBegin && pointer < moduleEnd)
+					continue;
+				++result.pointerLike;
+				if (seenObjects.count(pointer))
+					continue;
+				seenObjects.insert(pointer);
+
+				uint8_t object[0x120] = {};
+				if (!ReadMem(pointer - 8, object, sizeof(object)))
+				{
+					++result.rejectRead;
+					continue;
+				}
+				++result.shapeOk;
+
+				uint32_t entryOff = 0;
+				bool hit = false;
+				for (uint32_t off = 0; off <= 0xF8; off += 8)
+				{
+					uint64_t slotValue = 0;
+					std::memcpy(&slotValue, object + 8 + off, sizeof(slotValue));
+					if (Untag(slotValue) != entry)
+						continue;
+					entryOff = off;
+					hit = true;
+					break;
+				}
+				if (!hit)
+					continue;
+				++result.entryOffsetProbes;
+
+				uint64_t ctx = 0;
+				std::memcpy(&ctx, object, sizeof(ctx)); // *(p - 8)
+				ctx = Untag(ctx);
+				if (!IsPointer(ctx) || (ctx & 0x7) != 0)
+				{
+					++result.rejectAlign;
+					if (logged < kMaxRejectLog)
+					{
+						++logged;
+						std::printf("[bridge] entry-scan reject slot=0x%llX object=0x%llX "
+									"ctx=0x%llX off=+0x%X reason=align\n",
+									static_cast<unsigned long long>(cursor + offset),
+									static_cast<unsigned long long>(pointer),
+									static_cast<unsigned long long>(ctx),
+									entryOff);
+					}
+					continue;
+				}
+				uint64_t ctxHead = 0;
+				if (!ReadMem(ctx - 8, &ctxHead, sizeof(ctxHead)))
+				{
+					++result.rejectRead;
+					continue;
+				}
+
+				BridgeCandidate candidate;
+				candidate.slot = cursor + offset;
+				candidate.object = pointer;
+				candidate.ctx = ctx;
+				candidate.entry = entry;
+				candidate.entryOffset = entryOff;
+				candidate.score = 100; // 精确命中 entry，不用再比分数
+				if (result.entryOffsets.size() < 16 &&
+					std::find(result.entryOffsets.begin(), result.entryOffsets.end(),
+							  entryOff) == result.entryOffsets.end())
+					result.entryOffsets.push_back(entryOff);
+				std::printf("[bridge] entry-scan hit slot=0x%llX object=0x%llX ctx=0x%llX "
+							"entry=0x%llX off=+0x%X\n",
+							static_cast<unsigned long long>(candidate.slot),
+							static_cast<unsigned long long>(pointer),
+							static_cast<unsigned long long>(ctx),
+							static_cast<unsigned long long>(entry),
+							entryOff);
+				found.push_back(candidate);
+				if (found.size() >= maxCandidates)
+					break;
+			}
+		}
+	}
+
+	result.candidates = std::move(found);
+	result.ok = !result.candidates.empty();
+	result.message = result.ok ? "entry-scan: exact entry reference found"
+							   : "entry-scan: no writable slot references entry";
 	return result;
 }
 }

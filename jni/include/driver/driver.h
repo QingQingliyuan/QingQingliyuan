@@ -367,6 +367,19 @@ static_assert(offsetof(dfm_execute_pacga_cmd, result) == 0x18, "result 必须在
 //  对应方法一律返回 false，等下一轮补布局后再加。
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+//  v27 三态驱动探测
+//    NotLoaded  : 内核里没有 dfm/twt 模块，也没有现成 fd  -> 门禁失败，退出
+//    ModuleOnly : 模块已 insmod，但本进程拿不到可用 fd   -> 警告，回退 proc-mem
+//    FdReady    : 已有可用 DFM fd（复用或魔术安装成功）   -> 内核后端
+// ---------------------------------------------------------------------------
+enum class DriverState
+{
+    NotLoaded = 0,
+    ModuleOnly = 1,
+    FdReady = 2
+};
+
 // ===========================================================================
 //  paradise_driver
 //  public 方法与 paradise_driver 逐条同名同参同返回，调用方零改动
@@ -417,12 +430,23 @@ public:
 
     bool is_kernel_driver_connected() const { return fd >= 0; }
 
-    // v26 驱动门禁：只读扫描 /proc/self/fd，看是否存在任何已装好的内核驱动 fd。
-    // dfm61.ko -> anon_inode:*dfm*；TwT -> anon_inode:TwT_driver。
-    // 不发任何 syscall(142)，与 install_dfm_fd() 完全同源。
+    // v27 驱动门禁：三态探测。
+    //   FdReady    = fd 可用（复用 /proc/self/fd 或魔术 syscall 安装成功）
+    //   ModuleOnly = 模块在，但 fd 拿不到
+    //   NotLoaded  = 模块不在
+    // 只在模块确实存在时才发魔术 syscall；142 必先过安全探针。
+    DriverState probe_kernel_driver() const;
+    // 兼容旧调用点：NotLoaded 以外都算 present。
     bool is_any_kernel_driver_present() const;
     const char *backend_name() const {
         return fd >= 0 ? "DFM kernel" : "proc mem (pure C)";
+    }
+    static const char *driver_state_name(DriverState state) {
+        switch (state) {
+        case DriverState::FdReady:    return "fd-ready";
+        case DriverState::ModuleOnly: return "module-only";
+        default:                      return "not-loaded";
+        }
     }
 
     // 初始化目标 pid，读写前务必调用一次

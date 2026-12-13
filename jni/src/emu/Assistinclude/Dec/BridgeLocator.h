@@ -76,4 +76,21 @@ BridgeScanResult ScanCodeFallback(uint64_t libUE4, size_t maxCandidates = 8);
 // 而不是拿全进程 maps 的可执行段列表去碰运气 —— 后者按地址升序取前 64MB
 // 永远停在 libc/libart，够不到 0x7374003000 的 libUE4。
 bool ModuleExtent(uint64_t libUE4, uint64_t &begin, uint64_t &end);
+
+// v27: 单地址判定 —— address 是否落在 libUE4 自身的 PF_X 段里。
+// pipeline 锚点（auxFn = libUE4 + 0xA7000C0）与 entry 门共用这一个判据，
+// 不再各自拼 /proc/maps 的 exec 列表。
+bool ModuleExecContains(uint64_t libUE4, uint64_t address,
+						uint64_t *moduleBegin = nullptr,
+						uint64_t *moduleEnd = nullptr);
+
+// v27: 已知 entry 反查桥对象。
+// 真机日志里 auxFn = libUE4 + 0xA7000C0 是唯一落在模块内的锚点，
+// decryptFn 在 libtersafe 里（模块外 −50MB）。这里不再盲目扫 96MB 找
+// “形状像桥”的对象，而是直接问：哪个可写槽 p 满足 *p 不在模块内、
+// 且 *(p + off) == entry（off ∈ [0,0x100) 步长 8）。命中即用
+// ctx = *(p - 8)，并回填实测 entryOffset。
+BridgeScanResult ScanForEntry(uint64_t libUE4, uint64_t entry,
+							  size_t maxCandidates = 8,
+							  uint64_t maxBytes = 32ULL * 1024 * 1024);
 }

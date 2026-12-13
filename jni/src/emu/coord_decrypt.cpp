@@ -429,11 +429,16 @@ std::vector<coord_dec::BridgeCandidate> LocateCandidates(uint64_t libUE4, std::s
 	}
 
 	coord_dec::BridgeScanResult scan = coord_dec::Scan(libUE4, 12);
-	char buffer[512]{};
+	char buffer[768]{};
 	std::snprintf(buffer, sizeof(buffer),
-				  "%s segments=%llu bytes=%llu slots=%llu ptrLike=%llu cand=%zu "
-				  "reject=%llu[self=%llu align=%llu read=%llu exec=%llu madd=%llu shape=%llu]",
+				  "%s module=0x%llX..0x%llX execSegs=%llu segments=%llu bytes=%llu "
+				  "slots=%llu ptrLike=%llu cand=%zu "
+				  "reject=%llu[self=%llu align=%llu read=%llu exec=%llu(G=%llu M=%llu) "
+				  "madd=%llu shape=%llu entryShape=%llu probes=%llu]",
 				  scan.message,
+				  static_cast<unsigned long long>(scan.moduleBegin),
+				  static_cast<unsigned long long>(scan.moduleEnd),
+				  static_cast<unsigned long long>(scan.moduleExecSegments),
 				  static_cast<unsigned long long>(scan.segments),
 				  static_cast<unsigned long long>(scan.bytesScanned),
 				  static_cast<unsigned long long>(scan.slotsTested),
@@ -444,8 +449,12 @@ std::vector<coord_dec::BridgeCandidate> LocateCandidates(uint64_t libUE4, std::s
 				  static_cast<unsigned long long>(scan.rejectAlign),
 				  static_cast<unsigned long long>(scan.rejectRead),
 				  static_cast<unsigned long long>(scan.rejectExec),
+				  static_cast<unsigned long long>(scan.rejectExecGlobal),
+				  static_cast<unsigned long long>(scan.rejectExecModule),
 				  static_cast<unsigned long long>(scan.rejectNoMadd),
-				  static_cast<unsigned long long>(scan.rejectShape));
+				  static_cast<unsigned long long>(scan.rejectShape),
+				  static_cast<unsigned long long>(scan.rejectEntryShape),
+				  static_cast<unsigned long long>(scan.entryOffsetProbes));
 	detail = buffer;
 
 	if (scan.candidates.empty())
@@ -705,11 +714,26 @@ bool ResolveMemoryParam(coord_dec::param &param, std::string *detail)
 
 bool PrepareParameters(uint64_t component, uint64_t keyOffset)
 {
+	// v27 P3: keyOffset 处前 16 字节原值。component dump 里
+	// +0x1E0..+0x240 基本全 0，0x210 读出来是 0 —— 这一行直接给出
+	// 「这个偏移到底有没有东西」，不用再翻 dump。
+	uint64_t keyHead[2] = {0, 0};
+	const bool keyReadable =
+		ReadMemory(component + keyOffset, keyHead, sizeof(keyHead));
+	std::printf("[bridge] keyOff=0x%llX head=%s0x%016llX 0x%016llX\n",
+				static_cast<unsigned long long>(keyOffset),
+				keyReadable ? "" : "UNREADABLE ",
+				static_cast<unsigned long long>(keyHead[0]),
+				static_cast<unsigned long long>(keyHead[1]));
+
 	CoordDriverBridge::Environment environment{};
 	if (!CoordDriverBridge::GetGameThreadEnvironment(environment))
 	{
-		std::printf("[bridge] params FAIL keyOff=0x%llX stage=environment\n",
-					static_cast<unsigned long long>(keyOffset));
+		std::printf("[bridge] params FAIL keyOff=0x%llX stage=environment "
+					"head=0x%016llX 0x%016llX\n",
+					static_cast<unsigned long long>(keyOffset),
+					static_cast<unsigned long long>(keyHead[0]),
+					static_cast<unsigned long long>(keyHead[1]));
 		return false;
 	}
 
@@ -730,7 +754,8 @@ bool PrepareParameters(uint64_t component, uint64_t keyOffset)
 		if (first)
 		{
 			std::printf("[bridge] params FAIL keyOff=0x%llX stage=execute ret=%d "
-						"param=%s size=%u disp=%d chain=%zu varParams=%zu memParams=%zu\n",
+						"param=%s size=%u disp=%d chain=%zu varParams=%zu memParams=%zu "
+						"head=0x%016llX 0x%016llX\n",
 						static_cast<unsigned long long>(keyOffset),
 						execResult,
 						first->name.c_str(),
@@ -738,15 +763,19 @@ bool PrepareParameters(uint64_t component, uint64_t keyOffset)
 						first->disp,
 						first->offset.size(),
 						g_findDec.analyze.varParams.size(),
-						g_findDec.mem_param_list.size());
+						g_findDec.mem_param_list.size(),
+						static_cast<unsigned long long>(keyHead[0]),
+						static_cast<unsigned long long>(keyHead[1]));
 		}
 		else
 		{
 			std::printf("[bridge] params FAIL keyOff=0x%llX stage=execute ret=%d "
-						"varParams=%zu memParams=0\n",
+						"varParams=%zu memParams=0 head=0x%016llX 0x%016llX\n",
 						static_cast<unsigned long long>(keyOffset),
 						execResult,
-						g_findDec.analyze.varParams.size());
+						g_findDec.analyze.varParams.size(),
+						static_cast<unsigned long long>(keyHead[0]),
+						static_cast<unsigned long long>(keyHead[1]));
 		}
 		return false;
 	}
@@ -757,10 +786,13 @@ bool PrepareParameters(uint64_t component, uint64_t keyOffset)
 		const uint64_t rootBefore = param.value;
 		if (!ResolveMemoryParam(param, &detail))
 		{
-			std::printf("[bridge] params FAIL keyOff=0x%llX stage=resolve param=%s %s\n",
+			std::printf("[bridge] params FAIL keyOff=0x%llX stage=resolve param=%s %s "
+						"head=0x%016llX 0x%016llX\n",
 						static_cast<unsigned long long>(keyOffset),
 						param.name.c_str(),
-						detail.c_str());
+						detail.c_str(),
+						static_cast<unsigned long long>(keyHead[0]),
+						static_cast<unsigned long long>(keyHead[1]));
 			return false;
 		}
 		std::printf("[bridge] params ok keyOff=0x%llX param=%s chain=%zu root=0x%llX -> 0x%llX\n",
@@ -930,6 +962,73 @@ bool TryInitFromBridge(uint64_t context, uint64_t entry, uint64_t component)
 	return !IsPointer(component);
 }
 
+// v27: pipeline 锚点探针。
+// ReadPipelineInfo 给出 libUE4 + 0x200beb60/0x200bebb8 两个函数指针。
+// 真机实测：mode=2 decryptFn=0x7370F9AD18 在模块外（libtersafe，−50MB），
+// auxFn=0x737E7030C0 = libUE4 + 0xA7000C0 是唯一落在模块可执行段里的锚点。
+// 于是不必再盲扫 96MB：直接拿 auxFn 反查哪个可写槽引用了它，
+// 拿到的 ctx 就是桥上下文。失败也把三个槽值原样打出来，下一局不用再猜。
+bool PipelineAnchoredProbe(uint64_t libUE4, uint64_t component,
+						   coord_dec::BridgeCandidate &candidate)
+{
+	candidate = {};
+	// 直接读三个全局槽，不调 ReadPipelineInfo：那个符号在 CoordDecrypt
+	// 命名空间里且定义在本文件后半段，匿名 namespace 里用不了。
+	uint8_t modeByte = 0;
+	uint64_t decryptFn = 0;
+	uint64_t auxFn = 0;
+	if (!ReadMemory(libUE4 + 0x200beb68, &modeByte, sizeof(modeByte)) ||
+		!ReadMemory(libUE4 + 0x200beb60, &decryptFn, sizeof(decryptFn)) ||
+		!ReadMemory(libUE4 + 0x200bebb8, &auxFn, sizeof(auxFn)))
+	{
+		std::printf("[bridge] pipeline probe: pipeline slots unreadable libUE4=0x%llX\n",
+					static_cast<unsigned long long>(libUE4));
+		return false;
+	}
+	const uint64_t auxU = Untag(auxFn);
+	const uint64_t decU = Untag(decryptFn);
+	uint64_t moduleBegin = 0;
+	uint64_t moduleEnd = 0;
+	const bool auxInModule =
+		IsPointer(auxU) &&
+		coord_dec::ModuleExecContains(libUE4, auxU, &moduleBegin, &moduleEnd);
+	const bool decInModule =
+		IsPointer(decU) && coord_dec::ModuleExecContains(libUE4, decU);
+	std::printf("[bridge] pipeline mode=%u decryptFn=0x%llX auxFn=0x%llX "
+				"module=0x%llX..0x%llX auxInModule=%d decInModule=%d\n",
+				static_cast<unsigned>(modeByte),
+				static_cast<unsigned long long>(decU),
+				static_cast<unsigned long long>(auxU),
+				static_cast<unsigned long long>(moduleBegin),
+				static_cast<unsigned long long>(moduleEnd),
+				auxInModule ? 1 : 0,
+				decInModule ? 1 : 0);
+	if (!auxInModule)
+		return false;
+
+	const coord_dec::BridgeScanResult scan =
+		coord_dec::ScanForEntry(libUE4, auxU, 4);
+	std::printf("[bridge] pipeline entry-scan: %s cand=%zu slots=%llu ptrLike=%llu\n",
+				scan.message,
+				scan.candidates.size(),
+				static_cast<unsigned long long>(scan.slotsTested),
+				static_cast<unsigned long long>(scan.pointerLike));
+	if (scan.candidates.empty())
+		return false;
+
+	candidate = scan.candidates.front();
+	if (!TryInitFromBridge(candidate.ctx, candidate.entry, component))
+	{
+		std::printf("[bridge] pipeline probe: TryInitFromBridge rejected ctx=0x%llX entry=0x%llX\n",
+					static_cast<unsigned long long>(candidate.ctx),
+					static_cast<unsigned long long>(candidate.entry));
+		CloseDecryptLocked();
+		g_context.libUE4 = libUE4;
+		return false;
+	}
+	return true;
+}
+
 bool EnsureInitialized(uint64_t component)
 {
 	// v20: 明文直读优先。component 可读就直接就绪，完全不进桥扫描。
@@ -972,6 +1071,34 @@ bool EnsureInitialized(uint64_t component)
 
 	const uint64_t libUE4 = g_context.libUE4;
 	const uint64_t frame = g_context.frame;
+
+	// v27: 先走 pipeline 锚点（1 次反查，成本可忽略）。
+	// auxFn 落在模块内就直接用它反查桥对象；成功即返回，失败才落回全段扫描。
+	{
+		coord_dec::BridgeCandidate anchored;
+		if (PipelineAnchoredProbe(libUE4, component, anchored))
+		{
+			g_context.bridgeSlot = anchored.slot;
+			g_context.bridgeObject = anchored.object;
+			std::printf("[bridge] accepted via pipeline anchor slot=0x%llX object=0x%llX "
+						"ctx=0x%llX entry=0x%llX off=+0x%X\n",
+						static_cast<unsigned long long>(anchored.slot),
+						static_cast<unsigned long long>(anchored.object),
+						static_cast<unsigned long long>(anchored.ctx),
+						static_cast<unsigned long long>(anchored.entry),
+						anchored.entryOffset);
+			std::printf("[bridge] init OK: keyOff=0x%llX ringOff=0x%llX indexOff=%lld poolOff=0x%X v87=%d\n",
+						static_cast<unsigned long long>(g_context.keyOffset),
+						static_cast<unsigned long long>(g_findDec.get_ring_offset()),
+						static_cast<long long>(g_findDec.index_offset),
+						g_findDec.pool_ptr_offset,
+						g_findDec.v87_supported ? 1 : 0);
+			return true;
+		}
+		g_context.libUE4 = libUE4;
+		g_context.frame = frame;
+	}
+
 	std::string detail;
 	const auto candidates = LocateCandidates(libUE4, detail);
 	std::printf("[bridge] locate: %s\n", detail.c_str());
