@@ -1,12 +1,42 @@
-QingQingliyuan 内核 · v25（全项目改名）
+QingQingliyuan 内核 · v27（驱动门禁三态）
 =========================================================
-构建: 2026-12-13 07:51
-文件: QingQingliyuan_emu_v25_20261213（ELF）
-大小: 12764176 字节
-SHA256: C122AEB29EF0DC3D7202CE21957550CC8588A5A0E55F9547F8CEB2B223DCDAED
+构建: 2026-12-13 09:20
+文件: QingQingliyuan_emu_v27_20261213（ELF）
+大小: 12784056 字节
+SHA256: b36f05f504bf14ccb7fb739b7cef86afac073a75ab602e04edb0487aeb03ac96
 脚本: QingQingliyuan.sh
-大小: 2660 字节
-SHA256: 537D2A28B4B545B4B860283D2D9EF992FE2F772A0075DB6B0B8CB4C31E589493
+大小: 4092 字节
+SHA256: 7871bc69d1ff87ce4dda53ddcf599d3ef65e9ae38ccfb1a0623f29551eb58cc3
+
+v27 改了什么
+------------
+驱动门禁从「模块在就算 OK」改成三态，并把 v26「门禁说 OK、实际全程 proc-mem」
+的坑补上。
+
+1) 三态
+   fd-ready    -> fd 已在手，或 /proc/self/fd 里有通过 0xC020442A 能力探针的 fd
+                  打印「驱动获取成功（fd-ready, DFM kernel），继续运行。」
+   module-only -> 模块在（/sys/module/{dfm,twt,TwT_driver} 或 /proc/modules），
+                  但拿不到 fd：警告后按 proc-mem 继续（解密可能无效）
+   not-loaded  -> 模块不在，也没有现成 fd：打印「没刷入驱动，退出。」
+                  ELF 退出码 2，QingQingliyuan.sh 退出码 3
+
+2) fd 获取顺序（每一步被拒都打日志）
+   a. 复用 /proc/self/fd 里现成的 fd（纯只读，零 syscall）
+   b. 模块不在 -> 一个 syscall 都不发
+   c. syscall(142,0,0,0,NULL) == 0 探针通过，才敢对 142 发魔术参数
+      （未挂钩时原生 reboot 因 magic1 != 0xfee1dead 返回 -EINVAL，不会重启）
+   d. 142 不可用时遍历 payload 实测替换槽：18, 38, 42, 163, 164, 244..259
+   e. 每个 fd 都要过 0xC020442A 能力探针（+0x00 == 1 且返回 0）才算数
+
+3) 环境变量
+   QQLY_SKIP_DRIVER_GATE=1   跳过门禁（日志会打 probe= 实际状态）
+   QQLY_NO_MAGIC_INSTALL=1   只复用现成 fd，不发任何魔术 syscall
+   QQLY_DRIVER_MODE=proc     强制纯 proc-mem；=dfm/kernel 强制试内核
+
+4) 启动器
+   QingQingliyuan.sh 内嵌同一套三态判断，纯只读文件检查；
+   没模块就打印「没刷入驱动，退出。」并 exit 3。
 
 v25 改了什么
 ------------
