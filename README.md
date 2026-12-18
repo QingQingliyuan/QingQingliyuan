@@ -41,6 +41,10 @@ Offsets were replaced wholesale with the current-season SDK dump
 
 Runtime behavior:
 
+- **Actors (v28)**: `GetActors` keeps its snapshot API but enumeration runs in a
+  background worker; the render thread adopts a matching snapshot or keeps the
+  previous one while a refresh is in flight. Snapshots older than 5 s are not
+  exposed. The GObjects fallback only requests the existing background rescan.
 - **World**: cached global slot -> `FUObjectArray` enumeration (find a `UWorld`
   whose `+0xF8` is a readable `PersistentLevel` and `Level+0xA8` points back to
   it) -> legacy libUE4 RW slot scan as the last resort. The resolved pointer is
@@ -50,6 +54,11 @@ Runtime behavior:
   cached and logged.
 - **Names**: `BlocksBit=18` by default, auto-switch to 15 when the decoded name
   is not printable; the choice is cached.
+
+## Version notes
+
+- v28 (2026-12-19): [NOTES_v28.md](NOTES_v28.md) — async actor snapshots, less render-thread I/O, no sync GObjects fallback.
+- v28 decrypt research: [DECRYPT_DIFF_v28.md](DECRYPT_DIFF_v28.md) — static comparison with the newer external ELF; no new algorithm claimed.
 
 ## Logs
 

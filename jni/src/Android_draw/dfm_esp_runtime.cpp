@@ -18,6 +18,7 @@
 #include <unordered_set>
 #include <utility>
 #include <mutex>
+#include <thread>
 
 namespace DFMEspRuntime
 {
@@ -25,6 +26,9 @@ namespace DFMEspRuntime
     void RequireActorRecordAbi<sizeof(ActorRecord)>()
     {
     }
+
+    // v28: 后台快照线程用的带名称池/代数校验的名称解析入口。
+    std::string NameByIndexForPool(uintptr_t namePool, int index, uint64_t actorGeneration);
 }
 
 namespace
@@ -126,6 +130,8 @@ namespace
         return false;
     }
     constexpr std::chrono::milliseconds kActorRefreshInterval(900);
+    // worker 在途时继续显示上一版；超过这个上限不再暴露旧指针。
+    constexpr std::chrono::milliseconds kActorSnapshotMaxAge(5000);
     constexpr std::size_t kMaxScannedActorPointers = 200000;
     constexpr std::size_t kMaxCachedActorRecords = 65536;
 
@@ -134,11 +140,37 @@ namespace
         uintptr_t world = 0;
         uintptr_t namePool = 0;
         pid_t pid = 0;
+        std::chrono::steady_clock::time_point builtAt{};
         std::chrono::steady_clock::time_point nextRefresh{};
         std::vector<DFMEspRuntime::ActorRecord> actors;
     };
 
+    struct ActorRefreshResult
+    {
+        bool ready = false;
+        uint64_t generation = 0;
+        uintptr_t world = 0;
+        uintptr_t namePool = 0;
+        pid_t pid = 0;
+        std::chrono::steady_clock::time_point builtAt{};
+        std::vector<DFMEspRuntime::ActorRecord> actors;
+        std::string status;
+    };
+
+    // 锁只保护前台快照的换入/发布和代数；任何驱动读取都在锁外。前台
+    // vector 只由渲染线程改写，后台 worker 只接触自己的局部快照。
     ActorCache g_actorCache;
+    std::mutex g_actorSnapshotMutex;
+    ActorRefreshResult g_pendingActorSnapshot;
+    bool g_actorRefreshInFlight = false;
+    uintptr_t g_inflightActorWorld = 0;
+    uintptr_t g_inflightActorNamePool = 0;
+    pid_t g_inflightActorPid = 0;
+    uintptr_t g_desiredActorNamePool = 0;
+    pid_t g_desiredActorPid = 0;
+    std::atomic<uint64_t> g_actorGeneration{0};
+    std::atomic<uint64_t> g_nameCacheGeneration{0};
+    std::mutex g_nameCacheMutex;
     std::unordered_map<int, std::string> g_nameCache;
     int g_frameNumber = -1;
     bool g_frameValid = false;
@@ -156,6 +188,13 @@ namespace
             sizeof(g_runtimeStatus),
             "%s",
             status ? status : "unknown");
+    }
+
+    void ClearNameCache()
+    {
+        g_nameCacheGeneration.fetch_add(1, std::memory_order_acq_rel);
+        std::lock_guard<std::mutex> lock(g_nameCacheMutex);
+        g_nameCache.clear();
     }
 
     static_assert(
@@ -852,44 +891,17 @@ namespace
                 frame.world, frame, resolveDetail, sizeof(resolveDetail));
             if (!resolved)
             {
-                // 最后一道：当前 world 可能是槽扫描命中的孪生 World，
-                // 用 FUObjectArray 另找一个 UWorld 再试。10 秒最多一次。
-                static uintptr_t s_altWorld = 0;
-                static long long s_lastAltScan = -100;
+                // v28: FUObjectArray 枚举可能持续数百秒，绝不在渲染线程同步执行。
+                // 只提交现有后台 GObjects 扫描；成功后它发布新的 g_worldDirect，
+                // 下一帧按正常路径解析，不再在栈上保存可能过期的 alt world。
+                static long long s_lastAltScanRequest = -100;
                 const long long nowSec =
                     static_cast<long long>(std::time(nullptr));
-                if (nowSec - s_lastAltScan >= 10)
+                if (nowSec - s_lastAltScanRequest >= 10)
                 {
-                    s_lastAltScan = nowSec;
-                    char scanDetail[256]{};
-                    const uintptr_t altWorld = qingqingliyuan::FindWorldViaObjects(
-                        game_pid,
-                        libUE4,
-                        libUE4 + 0x40000000ULL,
-                        Offset::Module::GUObject,
-                        scanDetail,
-                        sizeof(scanDetail));
-                    if (altWorld != 0 && altWorld != frame.world)
-                    {
-                        s_altWorld = altWorld;
-                        EMU_LOGI("Frame回退: GObjects 另找 world=0x%llX | %s",
-                                 static_cast<unsigned long long>(altWorld),
-                                 scanDetail);
-                    }
-                }
-                if (s_altWorld != 0 && s_altWorld != frame.world)
-                {
-                    resolved = TryResolveGameInstance(
-                        s_altWorld, frame, resolveDetail, sizeof(resolveDetail));
-                    if (!resolved)
-                        resolved = TryResolveFromActors(
-                            s_altWorld, frame,
-                            resolveDetail, sizeof(resolveDetail));
-                    if (resolved)
-                    {
-                        frame.world = s_altWorld;
-                        EMU_LOGI("Frame回退成功(alt world): %s", resolveDetail);
-                    }
+                    s_lastAltScanRequest = nowSec;
+                    if (request_objects_rescan())
+                        EMU_LOGI("Frame回退: 已提交后台 GObjects 枚举，渲染线程继续运行");
                 }
             }
             else
@@ -901,22 +913,15 @@ namespace
             }
         }
 
-        uint32_t pawnOffset = 0;
-        uint32_t cameraOffset = 0;
-        frame.pawn = ReadPawnCandidate(frame.controller, &pawnOffset);
-        frame.cameraManager =
-            ReadCameraCandidate(frame.controller, &cameraOffset);
+        // v28: 两条解析函数都已读好 pawn/cameraManager；这里不再重复三次读取。
         if (!IsObject(frame.pawn))
         {
             char detail[128]{};
             std::snprintf(detail, sizeof(detail),
-                          "pc=0x%llX pawn=0x%llX pawnOff=0x%X "
-                          "cam=0x%llX camOff=0x%X",
+                          "pc=0x%llX pawn=0x%llX cam=0x%llX",
                           static_cast<unsigned long long>(frame.controller),
                           static_cast<unsigned long long>(frame.pawn),
-                          pawnOffset,
-                          static_cast<unsigned long long>(frame.cameraManager),
-                          cameraOffset);
+                          static_cast<unsigned long long>(frame.cameraManager));
             ReportFrameFailure("Pawn/Camera", detail);
             return false;
         }
@@ -1344,29 +1349,30 @@ namespace
     // 本赛季 ULevel 已把 Actors 搬进 ULevelActorContainer（ActorCluster）：
     //   ULevel::ActorCluster(0xC8) -> ULevelActorContainer::Actors(0x28 Data / 0x30 Num)
     // 同时保留旧赛季两条链作为兜底，命中的模式缓存下来。
+    // v28: 扫描 worker 使用局部统计，不再写全局 map；诊断只保留类名/次数。
     struct ClassStats
     {
         int count = 0;
-        int mesh = 0;
-        int state = 0;
-        int health = 0;
     };
-
-    std::unordered_map<std::string, ClassStats> g_classStats;
 
     // v11：把 Actor 类名清单输出到日志，用户据此挑可用类名。
     // v14：30 秒一次、只列前 20，避免每轮刷新都刷 1000+ 行。
-    void DumpActorClasses()
+    // v28：从后台 worker 调用；CAS 保证并发新旧 worker 也只输出一份。
+    void DumpActorClasses(
+        const std::unordered_map<std::string, ClassStats> &stats,
+        bool enabled)
     {
-        static long long lastDump = -100;
+        static std::atomic<long long> lastDump{-100};
         const long long now = static_cast<long long>(std::time(nullptr));
-        if (now - lastDump < 30)
+        long long previous = lastDump.load(std::memory_order_relaxed);
+        if (now - previous < 30)
             return;
-        lastDump = now;
-        if (!config.class_log_dump || g_classStats.empty())
+        if (!lastDump.compare_exchange_strong(previous, now))
+            return;
+        if (!enabled || stats.empty())
             return;
         std::vector<std::pair<std::string, ClassStats>> sorted(
-            g_classStats.begin(), g_classStats.end());
+            stats.begin(), stats.end());
         std::sort(sorted.begin(), sorted.end(),
                   [](const std::pair<std::string, ClassStats> &a,
                      const std::pair<std::string, ClassStats> &b) {
@@ -1378,29 +1384,11 @@ namespace
         {
             if (shown >= 20)
                 break;
-            EMU_LOGI("  class=%s count=%d mesh=%d state=%d health=%d",
+            EMU_LOGI("  class=%s count=%d",
                      entry.first.empty() ? "(none)" : entry.first.c_str(),
-                     entry.second.count, entry.second.mesh,
-                     entry.second.state, entry.second.health);
+                     entry.second.count);
             ++shown;
         }
-        std::string candidates;
-        int candidateShown = 0;
-        for (const auto &entry : sorted)
-        {
-            if (candidateShown >= 16)
-                break;
-            if (entry.second.mesh > 0 && entry.second.state > 0 &&
-                entry.second.health > 0 && !entry.first.empty())
-            {
-                if (!candidates.empty())
-                    candidates += ",";
-                candidates += entry.first;
-                ++candidateShown;
-            }
-        }
-        if (!candidates.empty())
-            EMU_LOGI("ActorClassDump: 候选玩家类名=%s", candidates.c_str());
     }
 
     // v18: 原来只有一个全局模式缓存，6 个 level 的链各不相同，每 0.9 秒
@@ -1492,11 +1480,29 @@ namespace
         return false;
     }
 
-    void RefreshActors(uintptr_t world)
+    // v28: 后台 worker 的纯局部构建函数。只有 out 属于本 worker；提交时由
+    // GetActors 在锁内校验 generation/world/namePool/pid 后换入前台快照。
+    bool BuildActorSnapshot(uintptr_t world,
+                            uintptr_t namePool,
+                            pid_t pid,
+                            bool filterUnknown,
+                            bool classLogDump,
+                            uint64_t generation,
+                            ActorRefreshResult &out)
     {
         const auto refreshStarted = std::chrono::steady_clock::now();
-        g_actorCache.actors.clear();
-        g_classStats.clear();
+        out = ActorRefreshResult{};
+        out.generation = generation;
+        out.world = world;
+        out.namePool = namePool;
+        out.pid = pid;
+        const auto cancelled = [generation]() {
+            return g_actorGeneration.load(std::memory_order_acquire) != generation;
+        };
+        if (cancelled())
+            return false;
+        std::vector<DFMEspRuntime::ActorRecord> &actors = out.actors;
+        std::unordered_map<std::string, ClassStats> classStats;
 
         std::vector<uintptr_t> levels;
         levels.reserve(32);
@@ -1525,17 +1531,17 @@ namespace
 
         std::unordered_set<uintptr_t> seen;
         seen.reserve(4096);
-        g_actorCache.actors.reserve(1024);
+        actors.reserve(1024);
         std::size_t scannedActorPointers = 0;
-        std::size_t validActors = 0, meshActors = 0, stateActors = 0, healthActors = 0;
 
         auto appendActor = [&](uintptr_t actor, uint32_t slot) {
-            if (!IsObject(actor) || !seen.emplace(actor).second)
+            (void)slot;
+            if (cancelled() || !IsObject(actor) || !seen.emplace(actor).second)
                 return;
             const int nameIndex = driver->read<int>(
                 actor + Offset::Actor::ActorID);
-            std::string className =
-                DFMEspRuntime::NameByIndex(nameIndex);
+            std::string className = DFMEspRuntime::NameByIndexForPool(
+                namePool, nameIndex, generation);
             // v14：人物只认 Character / Pawn / PlayerController，
             // 并排除同名的场景类；不再「未知类名一律当玩家」。
             bool player = IsCharacterClassName(className) &&
@@ -1546,31 +1552,22 @@ namespace
                 className.find("BP_DeathBoxScav2") != std::string::npos ||
                 className.find("BP_RewardBox") != std::string::npos ||
                 className.find("NC_BP_Inventory_DeadBody_C") != std::string::npos;
+            if (cancelled())
+                return;
             if (!player && !loot) {
                 const float category = driver->read<float>(
                     actor + Offset::InteractorBase::Category);
                 loot = category == kContainerCategory ||
                        category == kComputerCategory;
             }
-            if (IsObject(actor)) {
-                const bool hasMesh =
-                    driver->read<uintptr_t>(actor + Offset::Actor::Mesh) != 0;
-                const bool hasState =
-                    driver->read<uintptr_t>(actor + Offset::Actor::PlayerState) != 0;
-                const bool hasHealth =
-                    driver->read<uintptr_t>(actor + Offset::Actor::HealthMgrComponent) != 0;
-                if (hasMesh) ++meshActors;
-                if (hasState) ++stateActors;
-                if (hasHealth) ++healthActors;
-                ClassStats &stat = g_classStats[className];
-                ++stat.count;
-                if (hasMesh) ++stat.mesh;
-                if (hasState) ++stat.state;
-                if (hasHealth) ++stat.health;
-            }
+            if (cancelled())
+                return;
+            // v28: mesh/state/health 诊断需要每个 actor 额外三次驱动读取且
+            // 生产路径从不消费，只保留便宜且有用的类名计数。
+            ++classStats[className].count;
             // 场景/系统类直接丢弃；未知类名默认也丢，想全画可在「过滤」页
             // 打开「未知类名也画」。
-            if (!player && !loot && !config.class_filter_unknown)
+            if (!player && !loot && !filterUnknown)
                 return;
             if (player || loot) {
                 DFMEspRuntime::ActorRecord record{};
@@ -1578,21 +1575,12 @@ namespace
                 record.className = std::move(className);
                 record.player = player;
                 record.loot = loot;
-                g_actorCache.actors.push_back(std::move(record));
+                actors.push_back(std::move(record));
             }
         };
 
-        const uintptr_t gameState = driver->read<uintptr_t>(
-            world + Offset::World::GameState);
-        const uintptr_t pureArray = gameState
-            ? driver->read<uintptr_t>(
-                gameState + Offset::CurrentSeason::PureActorArray)
-            : 0;
-        const int pureCount = gameState
-            ? driver->read<int>(
-                gameState + Offset::CurrentSeason::PureActorCount)
-            : 0;
-        // 人物绘制统一使用已验证的 ULevel Actors 链。
+        // v28: GameState/PureActorArray/PureActorCount 从未被消费，移除每轮
+        // 三次固定驱动读取；人物绘制仍只使用已验证的 ULevel Actors 链。
 
         // 当前版本人物绘制主链：PersistentLevel -> ActorCluster -> Actors TArray
         // （旧链 0x98 / 0x1F0 自动兜底）。
@@ -1600,11 +1588,12 @@ namespace
         int32_t activeActorCount = 0;
         int levelIndex = 0;
         // v13: 每个 level 一行日志；v14 改为 30 秒一次，避免刷屏。
-        static long long s_lastLevelLogSec = -100;
+        // 可能有旧/新两个 worker 短暂并存，节流时间戳用原子 CAS，避免数据竞争。
+        static std::atomic<long long> s_lastLevelLogSec{-100};
         const long long levelLogNow = static_cast<long long>(std::time(nullptr));
-        const bool verboseLevelLog = levelLogNow - s_lastLevelLogSec >= 30;
-        if (verboseLevelLog)
-            s_lastLevelLogSec = levelLogNow;
+        long long previousLevelLogSec = s_lastLevelLogSec.load(std::memory_order_relaxed);
+        const bool verboseLevelLog = levelLogNow - previousLevelLogSec >= 30 &&
+            s_lastLevelLogSec.compare_exchange_strong(previousLevelLogSec, levelLogNow);
         // v19: 以前这里对 265 个 level 每个都打一行 EMU_LOGI，30 秒一次
         // 刷出 265 行（实测 03:35:27 那一秒 550 行），写盘 + 格式化直接
         // 把渲染线程拖到 9 FPS。现在只详细打前 8 个命中/前 4 个未命中，
@@ -1617,9 +1606,11 @@ namespace
         int levelLogMissTotal = 0;
         int levelLogActorsTotal = 0;
         for (uintptr_t level : levels) {
+                if (cancelled())
+                    return false;
                 const int thisLevel = levelIndex++;
                 if (scannedActorPointers >= kMaxScannedActorPointers ||
-                    g_actorCache.actors.size() >= kMaxCachedActorRecords)
+                    actors.size() >= kMaxCachedActorRecords)
                     break;
                 uintptr_t actorAddress = 0;
                 int32_t actorCount = 0;
@@ -1646,6 +1637,8 @@ namespace
                     }
                     continue;
                 }
+                if (cancelled())
+                    return false;
                 activeActorMode = actorMode;
                 ++levelLogOkTotal;
                 levelLogActorsTotal += actorCount;
@@ -1660,37 +1653,36 @@ namespace
                 for (int i = 0;
                      i < actorCount &&
                      scannedActorPointers < kMaxScannedActorPointers &&
-                     g_actorCache.actors.size() < kMaxCachedActorRecords;
+                     actors.size() < kMaxCachedActorRecords;
                      ++i, ++scannedActorPointers) {
+                    if (cancelled())
+                        return false;
                     appendActor(driver->read<uintptr_t>(
                         actorAddress + static_cast<uintptr_t>(i) * 8),
                         static_cast<uint32_t>(i));
                 }
             }
-        g_actorCache.world = world;
-        g_actorCache.namePool = GName;
-        g_actorCache.pid = game_pid;
-        g_actorCache.nextRefresh =
-            std::chrono::steady_clock::now() + kActorRefreshInterval;
+        if (cancelled())
+            return false;
         char status[128]{};
         std::snprintf(
             status,
             sizeof(status),
-            "Actors=%zu scan=%zu mesh=%zu state=%zu hp=%zu chain=%s n=%d",
-            g_actorCache.actors.size(), scannedActorPointers, meshActors, stateActors, healthActors,
+            "Actors=%zu scan=%zu chain=%s n=%d",
+            actors.size(), scannedActorPointers,
             activeActorMode >= 0 ? kLevelActorModeNames[activeActorMode] : "none",
             activeActorCount);
-        SetRuntimeStatus(status);
-        DumpActorClasses();
+        out.status = status;
+        DumpActorClasses(classStats, classLogDump);
         const long long elapsedMs =
             std::chrono::duration_cast<std::chrono::milliseconds>(
                 std::chrono::steady_clock::now() - refreshStarted)
                 .count();
         if (verboseLevelLog)
-            EMU_LOGI("RefreshActors: world=0x%llX levels=%zu actors=%zu chain=%s "
+            EMU_LOGI("RefreshActors(后台): world=0x%llX levels=%zu actors=%zu chain=%s "
                      "n=%d ms=%lld",
                      static_cast<unsigned long long>(world), levels.size(),
-                     g_actorCache.actors.size(),
+                     actors.size(),
                      activeActorMode >= 0 ? kLevelActorModeNames[activeActorMode] : "none",
                      activeActorCount, elapsedMs);
         if (verboseLevelLog && (levelLogOkTotal > kLevelLogHitCap ||
@@ -1702,12 +1694,13 @@ namespace
         }
         if (elapsedMs > 200)
         {
-            EMU_LOGW("RefreshActors 慢: %lld ms actors=%zu chain=%s n=%d",
+            EMU_LOGW("RefreshActors 后台耗时: %lld ms actors=%zu chain=%s n=%d",
                      elapsedMs,
-                     g_actorCache.actors.size(),
+                     actors.size(),
                      activeActorMode >= 0 ? kLevelActorModeNames[activeActorMode] : "none",
                      activeActorCount);
         }
+        return !cancelled();
     }
 }
 
@@ -1746,14 +1739,27 @@ namespace DFMEspRuntime
         return true;
     }
 
-    std::string NameByIndex(int index)
+    // v28: 渲染线程与后台快照可能并发调用；驱动读取绝不在名称缓存锁内。
+    // actorGeneration==0 是普通读取；后台 worker 带构建代数，取消/Reset 后
+    // 不再回填旧名称。每次修改名称表都递增 nameCacheGeneration 防陈旧插入。
+    std::string NameByIndexForPool(uintptr_t namePool, int index, uint64_t actorGeneration)
     {
         if (index < 0)
             return {};
-
-        auto found = g_nameCache.find(index);
-        if (found != g_nameCache.end())
-            return found->second;
+        const auto stillCurrent = [actorGeneration]() {
+            return actorGeneration == 0 ||
+                g_actorGeneration.load(std::memory_order_acquire) == actorGeneration;
+        };
+        if (!stillCurrent())
+            return {};
+        const uint64_t nameGeneration =
+            g_nameCacheGeneration.load(std::memory_order_acquire);
+        {
+            std::lock_guard<std::mutex> lock(g_nameCacheMutex);
+            auto found = g_nameCache.find(index);
+            if (found != g_nameCache.end())
+                return found->second;
+        }
 
         // 本赛季 SDK: BlocksBit=18；旧赛季: 15。用可打印性自动定档并缓存。
         static std::atomic<int> g_nameBlockBits{-1};
@@ -1761,12 +1767,12 @@ namespace DFMEspRuntime
         if (bits < 0)
             bits = 18;
 
-        std::string name = GetName(GName, static_cast<uint32_t>(index), bits);
+        std::string name = GetName(namePool, static_cast<uint32_t>(index), bits);
         if (!LooksPrintableName(name))
         {
             const int other = (bits == 18) ? 15 : 18;
             std::string alternate =
-                GetName(GName, static_cast<uint32_t>(index), other);
+                GetName(namePool, static_cast<uint32_t>(index), other);
             if (LooksPrintableName(alternate))
             {
                 if (g_nameBlockBits.exchange(other) != other)
@@ -1787,10 +1793,26 @@ namespace DFMEspRuntime
             g_nameBlockBits.store(bits);
         }
 
-        if (g_nameCache.size() >= 8192)
-            g_nameCache.clear();
-        g_nameCache.emplace(index, name);
+        if (!stillCurrent() ||
+            nameGeneration != g_nameCacheGeneration.load(std::memory_order_acquire))
+            return name;
+        {
+            std::lock_guard<std::mutex> lock(g_nameCacheMutex);
+            if (!stillCurrent() ||
+                nameGeneration != g_nameCacheGeneration.load(std::memory_order_acquire))
+                return name;
+            if (g_nameCache.size() >= 8192)
+                g_nameCache.clear();
+            auto inserted = g_nameCache.emplace(index, name);
+            if (!inserted.second)
+                return inserted.first->second;
+        }
         return name;
+    }
+
+    std::string NameByIndex(int index)
+    {
+        return NameByIndexForPool(GName, index, 0);
     }
 
     void AppendUtf8(std::string &text, uint32_t codePoint)
@@ -2109,20 +2131,118 @@ namespace DFMEspRuntime
             fontSize);
     }
 
+    // v28: 渲染线程只负责换入已完成的快照、保留上一版和按需启动 worker。
+    // 任何一次调用都不再执行角色枚举或 GObjects 枚举的同步驱动扫描。
     const std::vector<ActorRecord> &GetActors(uintptr_t world)
     {
         const auto now = std::chrono::steady_clock::now();
-        if (g_actorCache.world != world ||
-            g_actorCache.namePool != GName ||
-            g_actorCache.pid != game_pid ||
-            now >= g_actorCache.nextRefresh)
+        bool adopted = false;
+        std::string adoptedStatus;
+        bool startWorker = false;
+        uint64_t startGeneration = 0;
+        uintptr_t startWorld = 0;
+        uintptr_t startNamePool = 0;
+        pid_t startPid = 0;
+        bool startFilterUnknown = false;
+        bool startClassLogDump = false;
         {
-            if (g_actorCache.namePool != GName ||
-                g_actorCache.pid != game_pid)
+            std::lock_guard<std::mutex> lock(g_actorSnapshotMutex);
+            const uint64_t generation =
+                g_actorGeneration.load(std::memory_order_acquire);
+            const uintptr_t currentNamePool = GName;
+            const pid_t currentPid = game_pid;
+            if (g_desiredActorNamePool != currentNamePool ||
+                g_desiredActorPid != currentPid)
             {
-                g_nameCache.clear();
+                g_desiredActorNamePool = currentNamePool;
+                g_desiredActorPid = currentPid;
+                ClearNameCache();
             }
-            RefreshActors(world);
+            if (g_pendingActorSnapshot.ready)
+            {
+                ActorRefreshResult &pending = g_pendingActorSnapshot;
+                if (pending.generation == generation &&
+                    pending.world == world &&
+                    pending.namePool == currentNamePool &&
+                    pending.pid == currentPid)
+                {
+                    g_actorCache.world = pending.world;
+                    g_actorCache.namePool = pending.namePool;
+                    g_actorCache.pid = pending.pid;
+                    g_actorCache.builtAt = pending.builtAt;
+                    g_actorCache.nextRefresh = pending.builtAt + kActorRefreshInterval;
+                    g_actorCache.actors = std::move(pending.actors);
+                    adoptedStatus = std::move(pending.status);
+                    adopted = true;
+                }
+                pending = ActorRefreshResult{};
+            }
+            const bool frontMatches = g_actorCache.world == world &&
+                g_actorCache.namePool == currentNamePool &&
+                g_actorCache.pid == currentPid;
+            if (!frontMatches)
+            {
+                g_actorCache = ActorCache{};
+            }
+            else if (now - g_actorCache.builtAt > kActorSnapshotMaxAge)
+            {
+                // worker 卡住或驱动读超时：保留 key 和 inFlight，停止暴露旧指针。
+                g_actorCache.actors.clear();
+            }
+            const bool due = !frontMatches || now >= g_actorCache.nextRefresh;
+            const bool canScan = IsPointer(world) && currentPid > 0 &&
+                currentNamePool != 0 && driver != nullptr;
+            if (due && canScan)
+            {
+                const bool sameInflight = g_actorRefreshInFlight &&
+                    g_inflightActorWorld == world &&
+                    g_inflightActorNamePool == currentNamePool &&
+                    g_inflightActorPid == currentPid;
+                if (g_actorRefreshInFlight && !sameInflight)
+                {
+                    // 世界/进程/名称池已切换：作废旧 worker 的提交资格。
+                    g_actorGeneration.fetch_add(1, std::memory_order_acq_rel);
+                    g_actorRefreshInFlight = false;
+                }
+                if (!g_actorRefreshInFlight)
+                {
+                    startGeneration =
+                        g_actorGeneration.load(std::memory_order_acquire);
+                    g_actorRefreshInFlight = true;
+                    g_inflightActorWorld = world;
+                    g_inflightActorNamePool = currentNamePool;
+                    g_inflightActorPid = currentPid;
+                    startWorld = world;
+                    startNamePool = currentNamePool;
+                    startPid = currentPid;
+                    startFilterUnknown = config.class_filter_unknown;
+                    startClassLogDump = config.class_log_dump;
+                    startWorker = true;
+                }
+            }
+        }
+        if (adopted)
+            SetRuntimeStatus(adoptedStatus.c_str());
+        if (startWorker)
+        {
+            std::thread worker([startWorld, startNamePool, startPid,
+                                startFilterUnknown, startClassLogDump,
+                                startGeneration]() {
+                ActorRefreshResult result;
+                if (!BuildActorSnapshot(startWorld, startNamePool, startPid,
+                                        startFilterUnknown, startClassLogDump,
+                                        startGeneration, result))
+                    return;
+                result.builtAt = std::chrono::steady_clock::now();
+                std::lock_guard<std::mutex> lock(g_actorSnapshotMutex);
+                if (result.generation !=
+                    g_actorGeneration.load(std::memory_order_acquire))
+                    return;
+                result.ready = true;
+                g_pendingActorSnapshot = std::move(result);
+                g_actorRefreshInFlight = false;
+            });
+            worker.detach();
         }
         return g_actorCache.actors;
     }
@@ -2148,8 +2268,20 @@ namespace DFMEspRuntime
         g_bigMapFrameNumber = -1;
         g_bigMapValid = false;
         g_bigMapInfo = BigMapInfo{};
-        g_actorCache = ActorCache{};
-        g_nameCache.clear();
+        // v28: 作废在途 worker 及其未发布结果；不 join，Reset 不等待驱动读。
+        {
+            std::lock_guard<std::mutex> lock(g_actorSnapshotMutex);
+            g_actorGeneration.fetch_add(1, std::memory_order_acq_rel);
+            g_actorRefreshInFlight = false;
+            g_inflightActorWorld = 0;
+            g_inflightActorNamePool = 0;
+            g_inflightActorPid = 0;
+            g_desiredActorNamePool = 0;
+            g_desiredActorPid = 0;
+            g_pendingActorSnapshot = ActorRefreshResult{};
+            g_actorCache = ActorCache{};
+            ClearNameCache();
+        }
         SetRuntimeStatus("已重置");
     }
 }

@@ -269,10 +269,10 @@ void StartWorldScan(pid_t pid, uintptr_t ue4)
     worker.detach();
 }
 
-void StartObjectsScan(pid_t pid, uintptr_t ue4)
+bool StartObjectsScan(pid_t pid, uintptr_t ue4)
 {
     if (g_objectsScanRunning.exchange(true))
-        return;
+        return false;
 
     const uintptr_t arrayOffset = Offset::Module::GUObject;
     EMU_LOGI("GObjects 枚举启动: pid=%d libUE4=0x%llX UObjectArray=0x%llX（后台线程）",
@@ -334,7 +334,23 @@ void StartObjectsScan(pid_t pid, uintptr_t ue4)
         g_objectsScanRunning.store(false);
     });
     worker.detach();
+    return true;
 }
+}
+
+// v28: 渲染线程发现当前 world 解析不到 LocalPlayer 时，只提交后台重扫。
+// StartObjectsScan 自带 exchange 去重并在成功后发布 g_worldDirect；其失败
+// 回退也会在后台完成，调用者不等待任何驱动枚举。
+bool request_objects_rescan()
+{
+    if (game_pid <= 0 || libUE4 == 0 || Offset::Module::GUObject == 0)
+        return false;
+    if (g_objectsScanRunning.load())
+        return false;
+    const long long lastScanMs = g_objectsScanLastMs.load();
+    if (lastScanMs > 0 && SteadyNowMs() - lastScanMs < 10000)
+        return false;
+    return StartObjectsScan(game_pid, libUE4);
 }
 
 uintptr_t game_world()

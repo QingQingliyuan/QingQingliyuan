@@ -2,21 +2,26 @@
 //  udp_packet_decoder.h —— 大肥鱼粥（4.9）UDP 解密方式，移植为 QingQingliyuan 的一种
 //  「解密方式」。与已有的坐标解密（内存直读 + 候选校验）并列，互不干扰。
 //
-//  来源：静态还原自 大肥鱼粥4.9.sh（ELF64 aarch64，38,250,760 B）中的
-//        sub_4F9174 @0x4F9174，调用链 0x4B866C worker → 0x4BBAC0/0x4BBB64
-//        → 0x4CBFC8 → 0x4F9174。
+//  来源（v27 历史静态还原）：大肥鱼粥4.9.sh（ELF64 aarch64，38,250,760 B）的
+//        sub_4F9174 @0x4F9174；调用链记录见 udp_packet_decoder.cpp。
+//        v20 曾修正校验初值；旧注释误写“初值 2091”，实际 2091 是旧错误
+//        实现的中间量，代码从未把它当作最终初值。
 //
-//  算法（已确证，逐指令复算）：
+//  与当前实现一致的算法（v27 静态核对）：
 //    1. 包头 4 字节 LE 必须是 0x00000B00（2816），否则 status=4
 //    2. 密文 = packet[9 .. len)，长度 n = len - 9
-//    3. RC4：S 初始为恒等置换 0..255，key 16 字节，标准 KSA/PRGA
-//       —— 样本里 16 个 16 字节常量拼起来正好是 0x00..0xFF
-//    4. 明文尾部 2 字节 = 33 进制滚动校验（初值 2091 + packet[4..8]）
-//    5. packet[8] & 1 → 明文经 raw deflate 解压（0x653CA4，上限 8000）
-//    6. 解压/解密后 plain[0..3] = 0x2CA4（BE），plain[4..7] = 0x40A/0x40B（BE）
+//    3. 16 字节 key 做标准 RC4（KSA/PRGA），解密 packet[9..] 为 plain
+//    4. plain 尾部 2 字节 LE = 33 进制滚动校验的低 16 位；校验范围不含尾 2 字节：
+//         h = (le32(packet) >> 8) * 35937 + packet[4]
+//         for i in 5..8: h = 33 * h + packet[i]
+//         for b in plain_body: h = 33 * h + b
+//       （35937 = 33^3；初始段只用 packet 头，再混入 plain_body）
+//    5. packet[8] & 1 → 对 plain_body 做 raw deflate 解压（上限 8000）
+//    6. body 先解 u32 BE type ∈ {0x40A, 0x40B}，偏移 +4 的 u32 BE 才必须是 0x2CA4
 //
-//  密钥：运行时从 libapollo.so 的对象链取（见 udp_key_provider.h），
-//        没有固定常量；本模块只负责算法，不猜密钥。
+//  密钥：默认运行时从 libapollo.so 对象链取（见 udp_key_provider.h），
+//        样本不直接暴露可用固定常量；DFM_SGAME_PAYLOAD_KEY 可显式覆盖。
+//        v28 仅静态对比新版 ELF，未证明新版仍调用同一算法，详见工程文档。
 // ============================================================================
 #pragma once
 
