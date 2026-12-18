@@ -39,6 +39,7 @@
 - `jni/src/Android_draw/game_runtime.cpp.bak-lcs-20261219`
 - `jni/include/Android_draw/draw.h.bak-lcs-20261219`
 - `jni/include/decrypt/udp_packet_decoder.h.bak-lcs-20261219`
+- `build.ps1.bak-lcs-20261219`（仅用于 Linux CI 兼容性修正；Windows 原始构建脚本在首轮已成功使用）
 
 在仓库根执行（先确认工作树无其他人的改动）：
 
@@ -47,6 +48,7 @@ Copy-Item .\jni\src\Android_draw\dfm_esp_runtime.cpp.bak-lcs-20261219 .\jni\src\
 Copy-Item .\jni\src\Android_draw\game_runtime.cpp.bak-lcs-20261219 .\jni\src\Android_draw\game_runtime.cpp -Force
 Copy-Item .\jni\include\Android_draw\draw.h.bak-lcs-20261219 .\jni\include\Android_draw\draw.h -Force
 Copy-Item .\jni\include\decrypt\udp_packet_decoder.h.bak-lcs-20261219 .\jni\include\decrypt\udp_packet_decoder.h -Force
+Copy-Item .\build.ps1.bak-lcs-20261219 .\build.ps1 -Force
 ```
 
 ## 四、构建与静态核验（2026-12-19）
@@ -58,6 +60,13 @@ NDK 根：`E:\dsh\tools\android-ndk\android-ndk-r27d`。使用 `powershell.exe -
 - 通用启动器：`libs/arm64-v8a/QingQingliyuan.sh`，4,092 字节，SHA256 `7871bc69d1ff87ce4dda53ddcf599d3ef65e9ae38ccfb1a0623f29551eb58cc3`，与 v27 启动器哈希一致；是通用同名 ELF 启动器，不是另一份 ELF，因此不与 ELF 同哈希。
 - `libs/arm64-v8a/QingQingliyuan.sha256` 由构建更新并匹配上述 ELF；`.sh.sha256` 保持匹配。ELF 与 `.sh` 本体按工程既有 `.gitignore` 不纳入 Git，发版时作为 Release 资产。
 - `git diff --check` 无空白错误；逐段复查并发生命周期、名称缓存、状态消费点。状态文本仅被 `draw_runtime.cpp`/`main.cpp` 日志显示，没有依赖已删字段的解析器。
+
+### CI 跨平台兼容修正
+
+- 新增 `.github/workflows/android-native.yml`：`push`（main 或 v* 标签）和 `workflow_dispatch` 在 Ubuntu 上安装 NDK r27d、调用项目 `build.ps1`、上传 CI artifact；版本标签构建才发布 Release，手动发布仅允许新标签，避免覆盖既有已发布资产。
+- 首次远端运行在构建脚本的 NDK 查找阶段失败：Linux 没有 `LOCALAPPDATA`，直接 `Join-Path` 触发 `Cannot bind argument to parameter 'Path' because it is null`。`build.ps1` 现将该探测置于存在性判断内，并把输出/启动器路径改为跨平台的正斜杠；未改编译参数或 C++ 代码。
+- 修正后用 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -NdkRoot "…"` 本地重建退出 0。脚本必须保留 UTF-8 BOM，否则 Windows PowerShell 5.1 会按 ANSI 解析中文导致启动器乱码；恢复 BOM 后生成器输出仍为 `7871bc69…`，与发布启动器一致。
+- 该次全量重建的 ELF SHA256 为 `5f523dc886339e7db5ae9fa77856c4d8a2f60c60a885f2e295a737c5481b5cfc`，与首次发布的 `469ab0c8…` 同为 12,787,896 字节，逐字节比较仅偏移 `0x368..0x37c` 的 20 字节 GNU build-id note 不同，其余字节完全一致。链接器 build-id 使不同次构建哈希可变化；仓库 `libs` 与 Release 保留首次发布原件（`469ab0c8…`），对应 `.sha256` 也一致。
 
 ### 验证边界
 
