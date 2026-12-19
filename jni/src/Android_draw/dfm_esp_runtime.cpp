@@ -565,19 +565,14 @@ namespace
     std::atomic<uint32_t> g_povFoundOffset(0);
     std::atomic<uintptr_t> g_povFoundCamera(0);
 
-    bool ReadPovAt(uintptr_t cameraManager, uint32_t offset,
-                   MinimalViewInfo &view)
+    bool ParsePovFromBuffer(const uint8_t *raw, MinimalViewInfo &view)
     {
         Vector3 location{};
         FRotator rotation{};
         float fov = 0.0f;
-        if (!driver->read(cameraManager + offset,
-                          &location, sizeof(location)) ||
-            !driver->read(cameraManager + offset + 0x10,
-                          &rotation, sizeof(rotation)) ||
-            !driver->read(cameraManager + offset + 0x1C,
-                          &fov, sizeof(fov)))
-            return false;
+        std::memcpy(&location, raw, sizeof(location));
+        std::memcpy(&rotation, raw + 0x10, sizeof(rotation));
+        std::memcpy(&fov, raw + 0x1C, sizeof(fov));
         if (!DFMEspRuntime::IsWorldVector(location))
             return false;
         if (!std::isfinite(rotation.Pitch) ||
@@ -594,6 +589,15 @@ namespace
         view.Rotation = rotation;
         view.FOV = fov;
         return true;
+    }
+
+    bool ReadPovAt(uintptr_t cameraManager, uint32_t offset,
+                   MinimalViewInfo &view)
+    {
+        uint8_t raw[0x20]{};
+        if (!driver->read(cameraManager + offset, raw, sizeof(raw)))
+            return false;
+        return ParsePovFromBuffer(raw, view);
     }
 
     bool TryCachedCameraPov(uintptr_t cameraManager,
@@ -634,29 +638,44 @@ namespace
             cursor = 0x370;
         constexpr uint32_t kStep = 8;
         constexpr uint32_t kBudget = 128; // 每帧最多 128 个候选
-        uint32_t scanned = 0;
-        while (cursor + 0x20 <= 0x4380 && scanned < kBudget)
+        constexpr uint32_t kEndLimit = 0x4380;
+        const uint32_t remaining = (cursor + 0x20 <= kEndLimit)
+                                       ? ((kEndLimit - 0x20 - cursor) / kStep + 1)
+                                       : 0;
+        const uint32_t count = (remaining < kBudget) ? remaining : kBudget;
+        if (count == 0)
         {
-            MinimalViewInfo probe{};
-            if (ReadPovAt(cameraManager, cursor, probe))
+            g_povScanCursor.store(0x370);
+            return false;
+        }
+        // v29: 一次批量读整个候选窗口（最多 1056 字节），将 384 次/帧驱动读降至 1 次/帧
+        uint8_t chunk[kBudget * kStep + 0x20]{};
+        const uint32_t readBytes = (count - 1) * kStep + 0x20;
+        if (driver->read(cameraManager + cursor, chunk, readBytes))
+        {
+            for (uint32_t i = 0; i < count; ++i)
             {
-                const float dx = probe.Location.x - anchor.x;
-                const float dy = probe.Location.y - anchor.y;
-                const float dz = probe.Location.z - anchor.z;
-                if (dx * dx + dy * dy + dz * dz <= 2500.0f * 2500.0f)
+                const uint32_t rel = i * kStep;
+                MinimalViewInfo probe{};
+                if (ParsePovFromBuffer(chunk + rel, probe))
                 {
-                    view = probe;
-                    foundOffset = cursor;
-                    g_povFoundOffset.store(cursor);
-                    g_povFoundCamera.store(cameraManager);
-                    g_povScanCursor.store(0x370);
-                    return true;
+                    const float dx = probe.Location.x - anchor.x;
+                    const float dy = probe.Location.y - anchor.y;
+                    const float dz = probe.Location.z - anchor.z;
+                    if (dx * dx + dy * dy + dz * dz <= 2500.0f * 2500.0f)
+                    {
+                        view = probe;
+                        foundOffset = cursor + rel;
+                        g_povFoundOffset.store(foundOffset);
+                        g_povFoundCamera.store(cameraManager);
+                        g_povScanCursor.store(0x370);
+                        return true;
+                    }
                 }
             }
-            cursor += kStep;
-            ++scanned;
         }
-        g_povScanCursor.store(cursor >= 0x4380 ? 0x370 : cursor);
+        cursor += count * kStep;
+        g_povScanCursor.store(cursor >= kEndLimit ? 0x370 : cursor);
         return false;
     }
 

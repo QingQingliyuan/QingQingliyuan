@@ -136,6 +136,7 @@ std::atomic<uintptr_t> g_worldDirect{0};
 std::atomic<bool> g_objectsScanRunning{false};
 std::atomic<long long> g_objectsScanLastMs{0};
 std::atomic<long long> g_worldValidateMs{0};
+std::atomic<bool> g_worldValidating{false};
 std::atomic<int> g_worldSlotFailStreak{0};
 
 long long SteadyNowMs()
@@ -219,7 +220,7 @@ void StartWorldScan(pid_t pid, uintptr_t ue4)
         uintptr_t moduleEnd = 0;
         char detail[512]{};
         const int count = qingqingliyuan::FindGWorldSlots(pid, ue4, hits, 8, &moduleEnd,
-                                                detail, sizeof(detail));
+                                                detail, sizeof(detail), &g_worldDirect);
         if (count > 0)
         {
             EMU_LOGI("world-scan HIT: %s", detail);
@@ -366,23 +367,38 @@ uintptr_t game_world()
     if (now - g_worldValidateMs.load() < 1000)
         return world;
 
-    char detail[256]{};
-    if (!qingqingliyuan::ValidateWorld(game_pid, world, libUE4,
-                             libUE4 + 0x40000000ULL,
-                             detail, sizeof(detail)))
+    // v29: 校验下沉到后台线程，渲染线程不再每秒同步做驱动读
+    if (!g_worldValidating.exchange(true))
     {
-        EMU_LOGW("game_world 校验失败，作废指针: %s", detail);
-        g_worldDirect.store(0);
-		// v12: 缓存 world 失效（换图/重开）后自动后台重扫，不用手点“刷新进程”。
-		if (!g_objectsScanRunning.load() &&
-			now - g_objectsScanLastMs.load() >= 4000)
-		{
-			EMU_LOGW("game_world 失效，触发后台重扫");
-			StartObjectsScan(game_pid, libUE4);
-		}
-        return 0;
+        const pid_t pid = game_pid;
+        const uintptr_t ue4 = libUE4;
+        std::thread([pid, ue4, world]() {
+            char detail[256]{};
+            const bool ok = qingqingliyuan::ValidateWorld(
+                pid, world, ue4, ue4 + 0x40000000ULL, detail, sizeof(detail));
+            const long long doneMs = SteadyNowMs();
+            if (ok)
+            {
+                if (g_worldDirect.load() == world)
+                    g_worldValidateMs.store(doneMs);
+            }
+            else
+            {
+                uintptr_t expected = world;
+                if (g_worldDirect.compare_exchange_strong(expected, 0))
+                {
+                    EMU_LOGW("game_world(后台) 校验失败，作废指针: %s", detail);
+                    if (!g_objectsScanRunning.load() &&
+                        doneMs - g_objectsScanLastMs.load() >= 4000)
+                    {
+                        EMU_LOGW("game_world 失效，触发后台重扫");
+                        StartObjectsScan(pid, ue4);
+                    }
+                }
+            }
+            g_worldValidating.store(false);
+        }).detach();
     }
-    g_worldValidateMs.store(now);
     return world;
 }
 
@@ -558,7 +574,8 @@ void init_game()
         {
             StartObjectsScan(pid, ue4);
         }
-        else if (!g_worldScanRunning.load() &&
+        else if (!g_objectsScanRunning.load() &&
+                 !g_worldScanRunning.load() &&
                  now - g_worldScanLastMs.load() >= 30000)
         {
             StartWorldScan(pid, ue4);

@@ -4,10 +4,13 @@
 #include "emu/emu_log.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
@@ -240,7 +243,8 @@ int FindGWorldSlots(pid_t pid,
 					int maxHits,
 					uintptr_t *moduleEnd,
 					char *detail,
-					size_t detailSize)
+					size_t detailSize,
+					const std::atomic<uintptr_t> *abortWhenNonZero)
 {
 	if (hits == nullptr || maxHits <= 0)
 		return 0;
@@ -290,6 +294,9 @@ int FindGWorldSlots(pid_t pid,
 		return 0;
 	}
 
+	// v29: 64 KB 连续块批量读（16 页/次 ioctl）+ 失败回退单页读 + 节流让出 CPU + 命中提前退出
+	constexpr size_t kChunkPages = 16;
+	std::vector<uint8_t> chunkBuf(kChunkPages * kPageSize);
 	std::vector<uint8_t> page(kPageSize);
 	std::vector<Candidate> found;
 	uint64_t pagesScanned = 0;
@@ -311,49 +318,83 @@ int FindGWorldSlots(pid_t pid,
 	std::sort(pageList.begin(), pageList.end());
 	pageList.erase(std::unique(pageList.begin(), pageList.end()), pageList.end());
 
-	for (uintptr_t pageAddress : pageList)
+	size_t idx = 0;
+	while (idx < pageList.size())
 	{
+		if (abortWhenNonZero != nullptr && abortWhenNonZero->load() != 0)
+		{
+			EMU_LOGI("world-scan: 外部已定位 World，提前终止（已扫 %llu/%zu 页）",
+					 static_cast<unsigned long long>(pagesScanned), pageList.size());
+			break;
+		}
 		if (::time(nullptr) - started > 180)
 		{
 			EMU_LOGW("world-scan: 180s 超时，已扫 %llu/%zu 页", pagesScanned, pageList.size());
 			break;
 		}
-		if (!ReadMem(pid, pageAddress, page.data(), page.size()))
-		{
-			++pagesFailed;
-			continue;
-		}
-		++pagesScanned;
 
-		bool anyNonZero = false;
-		for (size_t i = 0; i < page.size(); i += 8)
+		// 计算从 idx 开始连续的页数（最多 kChunkPages 页）
+		size_t runLen = 1;
+		while (runLen < kChunkPages && idx + runLen < pageList.size() &&
+			   pageList[idx + runLen] == pageList[idx + runLen - 1] + kPageSize)
 		{
-			uint64_t probe = 0;
-				std::memcpy(&probe, page.data() + i, sizeof(probe));
-				if (probe != 0)
+			++runLen;
+		}
+
+		const bool chunkOk = (runLen > 1) &&
+							 ReadMem(pid, pageList[idx], chunkBuf.data(), runLen * kPageSize);
+
+		for (size_t sub = 0; sub < runLen; ++sub)
+		{
+			const uintptr_t pageAddress = pageList[idx + sub];
+			const uint8_t *pagePtr = nullptr;
+			if (chunkOk)
 			{
-				anyNonZero = true;
-				break;
+				pagePtr = chunkBuf.data() + sub * kPageSize;
 			}
-		}
-		if (!anyNonZero)
-			continue;
+			else
+			{
+				if (!ReadMem(pid, pageAddress, page.data(), page.size()))
+				{
+					++pagesFailed;
+					continue;
+				}
+				pagePtr = page.data();
+			}
+			++pagesScanned;
 
-		if ((pagesScanned % 4096) == 0)
-		{
-			EMU_LOGI("world-scan: pages=%llu/%zu failed=%llu cand=%llu vt=%llu hits=%zu",
-					 static_cast<unsigned long long>(pagesScanned),
-					 pageList.size(),
-					 static_cast<unsigned long long>(pagesFailed),
-					 static_cast<unsigned long long>(candidates),
-					 static_cast<unsigned long long>(vtableHits),
-					 found.size());
-		}
+			if ((pagesScanned % 64) == 0)
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
 
-		for (size_t offset = 0; offset + 8 <= page.size(); offset += 8)
-		{
-			uint64_t value = 0;
-			std::memcpy(&value, page.data() + offset, sizeof(value));
+			bool anyNonZero = false;
+			for (size_t i = 0; i < kPageSize; i += 8)
+			{
+				uint64_t probe = 0;
+				std::memcpy(&probe, pagePtr + i, sizeof(probe));
+				if (probe != 0)
+				{
+					anyNonZero = true;
+					break;
+				}
+			}
+			if (!anyNonZero)
+				continue;
+
+			if ((pagesScanned % 4096) == 0)
+			{
+				EMU_LOGI("world-scan: pages=%llu/%zu failed=%llu cand=%llu vt=%llu hits=%zu",
+						 static_cast<unsigned long long>(pagesScanned),
+						 pageList.size(),
+						 static_cast<unsigned long long>(pagesFailed),
+						 static_cast<unsigned long long>(candidates),
+						 static_cast<unsigned long long>(vtableHits),
+						 found.size());
+			}
+
+			for (size_t offset = 0; offset + 8 <= kPageSize; offset += 8)
+			{
+				uint64_t value = 0;
+				std::memcpy(&value, pagePtr + offset, sizeof(value));
 			if (value < kHeapLow || value >= kHeapHigh || (value & 7) != 0)
 				continue;
 			const uintptr_t world = static_cast<uintptr_t>(value);
@@ -441,6 +482,8 @@ int FindGWorldSlots(pid_t pid,
 					found.pop_back();
 			}
 		}
+		}
+		idx += runLen;
 	}
 
 	int count = 0;

@@ -57,6 +57,7 @@ Runtime behavior:
 
 ## Version notes
 
+- v29 (2026-12-19): [NOTES_v29.md](NOTES_v29.md) — batch camera POV scan (384 -> 1 ioctl/frame), async `ValidateWorld`, `init_game` scan contention guard, 64 KB chunked + throttled `FindGWorldSlots` with early abort.
 - v28 (2026-12-19): [NOTES_v28.md](NOTES_v28.md) — async actor snapshots, less render-thread I/O, no sync GObjects fallback.
 - v28 decrypt research: [DECRYPT_DIFF_v28.md](DECRYPT_DIFF_v28.md) — static comparison with the newer external ELF; no new algorithm claimed.
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <sys/types.h>
@@ -25,7 +26,8 @@ int FindGWorldSlots(pid_t pid,
 					int maxHits,
 					uintptr_t *moduleEnd,
 					char *detail,
-					size_t detailSize);
+					size_t detailSize,
+					const std::atomic<uintptr_t> *abortWhenNonZero = nullptr);
 
 // 校验一个 UWorld*：PersistentLevel(+0xF8) 可读，且 Level::OwningWorld(+0xA8)
 // 回指自身。detail 里写失败原因或命中信息。
