@@ -648,34 +648,37 @@ namespace
             g_povScanCursor.store(0x370);
             return false;
         }
-        // v29: 一次批量读整个候选窗口（最多 1056 字节），将 384 次/帧驱动读降至 1 次/帧
+        // v29/v30: 一次批量读整个候选窗口（最多 1056 字节），将 384 次/帧驱动读降至 1 次/帧；
+        // 若批量读因跨入未映射页尾失败，回退单点读避免整批 128 个偏移漏扫。
         uint8_t chunk[kBudget * kStep + 0x20]{};
         const uint32_t readBytes = (count - 1) * kStep + 0x20;
-        if (driver->read(cameraManager + cursor, chunk, readBytes))
+        const bool batchOk = driver->read(cameraManager + cursor, chunk, readBytes);
+        for (uint32_t i = 0; i < count; ++i)
         {
-            for (uint32_t i = 0; i < count; ++i)
+            const uint32_t rel = i * kStep;
+            MinimalViewInfo probe{};
+            const bool parsed = batchOk
+                                    ? ParsePovFromBuffer(chunk + rel, probe)
+                                    : ReadPovAt(cameraManager, cursor + rel, probe);
+            if (parsed)
             {
-                const uint32_t rel = i * kStep;
-                MinimalViewInfo probe{};
-                if (ParsePovFromBuffer(chunk + rel, probe))
+                const float dx = probe.Location.x - anchor.x;
+                const float dy = probe.Location.y - anchor.y;
+                const float dz = probe.Location.z - anchor.z;
+                if (dx * dx + dy * dy + dz * dz <= 2500.0f * 2500.0f)
                 {
-                    const float dx = probe.Location.x - anchor.x;
-                    const float dy = probe.Location.y - anchor.y;
-                    const float dz = probe.Location.z - anchor.z;
-                    if (dx * dx + dy * dy + dz * dz <= 2500.0f * 2500.0f)
-                    {
-                        view = probe;
-                        foundOffset = cursor + rel;
-                        g_povFoundOffset.store(foundOffset);
-                        g_povFoundCamera.store(cameraManager);
-                        g_povScanCursor.store(0x370);
-                        return true;
-                    }
+                    view = probe;
+                    foundOffset = cursor + rel;
+                    g_povFoundOffset.store(foundOffset);
+                    g_povFoundCamera.store(cameraManager);
+                    g_povScanCursor.store(0x370);
+                    return true;
                 }
             }
         }
         cursor += count * kStep;
-        g_povScanCursor.store(cursor >= kEndLimit ? 0x370 : cursor);
+        // v30: 下次 cursor + 0x20 > kEndLimit 时立即回绕，避免多浪费一帧空转。
+        g_povScanCursor.store(cursor + 0x20 > kEndLimit ? 0x370 : cursor);
         return false;
     }
 
@@ -845,12 +848,38 @@ namespace
     // v13：类名解析（定义在本文件后段），以及“无 World 兜底”的候选判定。
     std::string ObjectClassName(uintptr_t object);
 
+    struct RecoverProbeContext
+    {
+        pid_t pid = 0;
+        uintptr_t namePool = 0;
+    };
+
     bool IsPlayerLikeObject(uintptr_t object, void *ctx)
     {
-        (void)ctx;
         static const char *const kHints[] = {"PlayerController", "Character_",
                                              "Pawn", "BP_Character"};
-        const std::string name = ObjectClassName(object);
+        std::string name;
+        if (ctx != nullptr)
+        {
+            const auto *probe = static_cast<const RecoverProbeContext *>(ctx);
+            uintptr_t classPrivate = 0;
+            int nameIndex = -1;
+            if (driver != nullptr && probe->pid > 0 && probe->namePool != 0 &&
+                driver->read_process(probe->pid,
+                                     object + Offset::UObject::ClassPrivate,
+                                     &classPrivate, sizeof(classPrivate)) &&
+                DFMEspRuntime::IsPointer(classPrivate) &&
+                driver->read_process(probe->pid,
+                                     classPrivate + Offset::UObject::NamePrivate,
+                                     &nameIndex, sizeof(nameIndex)))
+            {
+                name = DFMEspRuntime::NameByIndexForPool(probe->namePool, nameIndex, 0);
+            }
+        }
+        else
+        {
+            name = ObjectClassName(object);
+        }
         if (name.empty())
             return false;
         for (const char *hint : kHints)
@@ -1586,8 +1615,14 @@ namespace
             ++classStats[className].count;
             // 场景/系统类直接丢弃；未知类名默认也丢，想全画可在「过滤」页
             // 打开「未知类名也画」。
-            if (!player && !loot && !filterUnknown)
-                return;
+            // v30: 修复 v14 起勾选「未知类名也画」(filterUnknown=true) 但未将未知非噪声类
+            // 标记为 player 导致紧接着的 if (player || loot) 仍全部丢弃的 bug。
+            if (!player && !loot)
+            {
+                if (!filterUnknown || IsNoiseClassName(className))
+                    return;
+                player = true;
+            }
             if (player || loot) {
                 DFMEspRuntime::ActorRecord record{};
                 record.actor = actor;
@@ -2266,17 +2301,29 @@ namespace DFMEspRuntime
         return g_actorCache.actors;
     }
 
-    uintptr_t RecoverWorldViaObjects(char *detail, size_t detailSize)
+    uintptr_t RecoverWorldViaObjects(pid_t pid,
+                                     uintptr_t ue4,
+                                     uintptr_t namePool,
+                                     char *detail,
+                                     size_t detailSize)
     {
-        if (game_pid <= 0 || libUE4 == 0 || Offset::Module::GUObject == 0)
+        if (pid <= 0 || ue4 == 0 || Offset::Module::GUObject == 0)
         {
             if (detail != nullptr && detailSize > 0)
                 std::snprintf(detail, detailSize, "world-recover 未就绪");
             return 0;
         }
+        const uintptr_t resolvedNamePool =
+            namePool != 0 ? namePool : (ue4 + Offset::Module::GName);
+        RecoverProbeContext probeCtx{pid, resolvedNamePool};
         return qingqingliyuan::FindWorldViaActorOuter(
-            game_pid, libUE4, libUE4 + 0x40000000ULL, Offset::Module::GUObject,
-            IsPlayerLikeObject, nullptr, detail, detailSize);
+            pid, ue4, ue4 + 0x40000000ULL, Offset::Module::GUObject,
+            IsPlayerLikeObject, &probeCtx, detail, detailSize);
+    }
+
+    uintptr_t RecoverWorldViaObjects(char *detail, size_t detailSize)
+    {
+        return RecoverWorldViaObjects(game_pid, libUE4, GName, detail, detailSize);
     }
 
     void Reset()

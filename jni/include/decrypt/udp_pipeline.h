@@ -133,6 +133,7 @@ private:
     bool running_ = false;
     bool key_ready_ = false;
     bool harvest_tried_ = false;
+    std::uint32_t bad_checksum_streak_ = 0;
     std::uint64_t last_harvest_tick_ = 0;
     std::uint64_t last_bind_tick_ = 0;
     bool bind_ok_ = false;
@@ -150,6 +151,8 @@ private:
     std::size_t TickUserspace(std::int32_t game_pid);
     // 内核 / 用户态两条后端共用的批处理：魔数过滤 → 采样 → 解密 → 密钥收割。
     void ProcessBatch(std::uint32_t got, std::int32_t game_pid);
+    // 换进程或连续校验失败时，仅作废自动收割的 ApolloChain 会话密钥（保留手动/环境变量密钥）。
+    void InvalidateApolloKeyLocked();
 };
 
 Pipeline &SharedPipeline();

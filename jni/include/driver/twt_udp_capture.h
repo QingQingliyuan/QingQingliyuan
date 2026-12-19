@@ -156,6 +156,8 @@ public:
 
     // 打开 TwT 设备。已打开则直接返回 true。
     bool Open();
+    // 借用上层 paradise_driver 已打开的 TwT fd（不接管 close 生命周期）。
+    void AttachBorrowedFd(int borrowed_fd);
     bool IsOpen() const;
     void Close();
     // 已打开的 fd（-1 表示未打开）。给同进程其它 TwT 命令（如 READ_MEM）复用。
@@ -182,6 +184,7 @@ private:
 
     mutable std::mutex mutex_;
     int fd_ = -1;
+    bool borrowed_fd_ = false;
     Stats stats_{};
 };
 

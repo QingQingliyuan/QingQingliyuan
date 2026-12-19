@@ -54,7 +54,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist
-          VERSION="v28-$(date -u +%Y%m%d)"
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            VERSION="v31-$(date -u +%Y%m%d)"
+          fi
           NAME="QingQingliyuan-${VERSION}-${GITHUB_RUN_ID}-${GITHUB_SHA::7}-arm64-v8a-ci"
           cp libs/arm64-v8a/QingQingliyuan "dist/${NAME}"
           cp libs/arm64-v8a/QingQingliyuan.sh "dist/${NAME}.sh"

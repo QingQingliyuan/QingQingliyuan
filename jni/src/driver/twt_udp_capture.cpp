@@ -1,10 +1,12 @@
 #include "driver/twt_udp_capture.h"
 
 #include <android/log.h>
+#include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/syscall.h>
@@ -32,8 +34,27 @@ namespace qingqingliyuan::twt
 namespace
 {
 
-// 与 kernel.h 的 getFd 同逻辑：遍历 /proc/self/fd，找 anon_inode:TwT_driver。
-// 驱动若已由别的进程/别的实例安装过，就走这条兜底。
+bool ContainsIgnoreCase(const char *hay, const char *needle)
+{
+    if (!hay || !needle)
+        return false;
+    const size_t nlen = strlen(needle);
+    if (nlen == 0)
+        return true;
+    for (const char *p = hay; *p; ++p)
+    {
+        size_t i = 0;
+        while (i < nlen && p[i] &&
+               tolower(static_cast<unsigned char>(p[i])) ==
+                   tolower(static_cast<unsigned char>(needle[i])))
+            ++i;
+        if (i == nlen)
+            return true;
+    }
+    return false;
+}
+
+// 与 kernel.h / twt_client.cpp 同逻辑：遍历 /proc/self/fd，找 anon_inode:TwT_driver。
 int FindDriverFd()
 {
     DIR *dir = opendir("/proc/self/fd");
@@ -41,9 +62,13 @@ int FindDriverFd()
         return -1;
 
     int found = -1;
+    const int selfFd = dirfd(dir);
     while (dirent *entry = readdir(dir))
     {
-        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
+        if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
+            continue;
+        const int cand = atoi(entry->d_name);
+        if (cand < 0 || cand == selfFd)
             continue;
 
         char path[256]{};
@@ -55,10 +80,10 @@ int FindDriverFd()
             continue;
         link[len] = '\0';
 
-        if (strstr(link, "TwT_driver") != nullptr &&
-            strstr(link, "anon_inode:") != nullptr)
+        if (strstr(link, "anon_inode:") != nullptr &&
+            ContainsIgnoreCase(link, "TwT_driver"))
         {
-            found = atoi(entry->d_name);
+            found = cand;
             break;
         }
     }
@@ -66,33 +91,92 @@ int FindDriverFd()
     return found;
 }
 
+int InjectTwtFd()
+{
+#if defined(__aarch64__)
+    const char *const disableMagic = getenv("QQLY_NO_MAGIC_INSTALL");
+    if (disableMagic != nullptr && strcmp(disableMagic, "1") == 0)
+        return -1;
+    int fd_buf[2] = {-1, 0};
+    register long x0 __asm__("x0") = static_cast<long>(TWT_INSTALL_MAGIC0);
+    register long x1 __asm__("x1") = static_cast<long>(TWT_INSTALL_MAGIC1);
+    register long x2 __asm__("x2") = static_cast<long>(TWT_INSTALL_CMD);
+    register long x3 __asm__("x3") = reinterpret_cast<long>(&fd_buf[0]);
+    register long x8 __asm__("x8") = __NR_reboot;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x1), "r"(x2), "r"(x3), "r"(x8)
+                     : "memory", "cc");
+    const int out_fd = fd_buf[0];
+    if (out_fd >= 0 && out_fd <= 65535 && fcntl(out_fd, F_GETFD) != -1)
+        return out_fd;
+    return -1;
+#else
+    return -1;
+#endif
+}
+
 } // namespace
+
+void UdpCapture::AttachBorrowedFd(int borrowed_fd)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (borrowed_fd < 0)
+        return;
+    if (fd_ >= 0 && !borrowed_fd_)
+        close(fd_);
+    fd_ = borrowed_fd;
+    borrowed_fd_ = true;
+    stats_.opened = true;
+}
 
 int UdpCapture::OpenLocked()
 {
     if (fd_ >= 0)
         return fd_;
 
-    // v22: 绝不发 syscall(142, 0x114514, 0x1919810, 0x2778, &fd)。
-    // aarch64 上 142 = __NR_reboot，游戏自保护看到非标准 reboot 参数会
-    // 直接判定异常：轻则杀进程，重则整机重启。真机点「允许内核抓包」就重启。
-    //
-    // 只做只读探测：驱动 fd 已经由外部（insmod + 自己打开 /dev 或安装器）
-    // 装好时，/proc/self/fd 里会有 anon_inode:TwT_driver。找到就复用；
-    // 找不到就如实返回失败，让上层落用户态 AF_PACKET。
-    const int out_fd = FindDriverFd();
-    if (out_fd < 0)
+    // v31: 三层安全获取 TwT fd（对齐 kernel.h / twt_client.cpp）：
+    //   1) /proc/self/fd 复用已存在的 anon_inode:TwT_driver
+    //   2) 直接 open("/dev/TwT_driver") / open("/dev/TWT")
+    //   3) aarch64 TwT 握手 svc #0 (142, 0x114514, 0x1919810, 0x2778, &fd)
+    //      （原生 sys_reboot 对 magic1 != 0xfee1dead 立即返回 -EINVAL，不会重启）
+    int out_fd = FindDriverFd();
+    if (out_fd >= 0)
     {
-        stats_.last_errno = ENODEV;
-        LOGE("TwT fd not found in /proc/self/fd (拒绝发 reboot syscall，"
-             "避免触发游戏自保护重启)");
-        return -1;
+        LOGI("TwT fd adopted from /proc/self/fd: %d", out_fd);
+        fd_ = out_fd;
+        borrowed_fd_ = true;
+        stats_.opened = true;
+        return fd_;
     }
-    LOGI("TwT fd adopted from /proc/self/fd: %d", out_fd);
 
-    fd_ = out_fd;
-    stats_.opened = true;
-    return fd_;
+    static const char *const kDevPaths[] = {"/dev/TwT_driver", "/dev/TWT"};
+    for (const char *dev : kDevPaths)
+    {
+        out_fd = open(dev, O_RDWR | O_CLOEXEC);
+        if (out_fd >= 0)
+        {
+            LOGI("TwT fd opened via %s: %d", dev, out_fd);
+            fd_ = out_fd;
+            borrowed_fd_ = false;
+            stats_.opened = true;
+            return fd_;
+        }
+    }
+
+    out_fd = InjectTwtFd();
+    if (out_fd >= 0)
+    {
+        LOGI("TwT fd installed via syscall 142 handshake: %d", out_fd);
+        fd_ = out_fd;
+        borrowed_fd_ = false;
+        stats_.opened = true;
+        return fd_;
+    }
+
+    stats_.last_errno = ENODEV;
+    LOGE("TwT fd unavailable (/proc/self/fd, /dev/TwT_driver, syscall 142 all failed)");
+    return -1;
 }
 
 bool UdpCapture::Open()
@@ -123,8 +207,10 @@ void UdpCapture::Close()
             errno = 0;
             ioctl(fd_, TWT_UDP_CAP_STOP_CMD, 0);
         }
-        close(fd_);
+        if (!borrowed_fd_)
+            close(fd_);
         fd_ = -1;
+        borrowed_fd_ = false;
     }
     stats_.opened = false;
     stats_.running = false;

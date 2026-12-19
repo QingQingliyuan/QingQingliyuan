@@ -190,11 +190,16 @@ pid_t FindMainThread(pid_t pid)
 		name[n] = '\0';
 		if (tid == pid)
 			fallback = tid;
-		if (std::strstr(name, "UE4") || std::strstr(name, "tmgp") ||
-			std::strstr(name, "com.tencent"))
+		if (std::strstr(name, "GameThread"))
 		{
 			chosen = tid;
 			break;
+		}
+		if (chosen == 0 &&
+			(std::strstr(name, "UE4") || std::strstr(name, "tmgp") ||
+			 std::strstr(name, "com.tencent")))
+		{
+			chosen = tid;
 		}
 	}
 	::closedir(dir);
@@ -235,7 +240,7 @@ bool Environment(void *user, CoordDriverBridge::Environment *out)
 			 (out->pacgaLo != 0 || out->pacgaHi != 0) ? "yes" : "no(oracle)",
 			 driver->backend_name());
 	if (out->tls == 0)
-		EMU_LOGW("tls=0：DFM 主 fd 没装好或目标线程取不到 TPIDR_EL0，参数准备会失败");
+		EMU_LOGW("tls=0：内核驱动(TwT/DFM)主 fd 没装好或目标线程取不到 TPIDR_EL0，参数准备会失败");
 	return true;
 }
 

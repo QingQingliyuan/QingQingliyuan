@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstddef>
 #include <string>
+#include <sys/types.h>
 #include <vector>
 
 namespace DFMEspRuntime
@@ -109,6 +110,13 @@ namespace DFMEspRuntime
     const std::vector<ActorRecord> &GetActors(uintptr_t world);
 
     // v13：World 定位失败时用 GObjects 反查（Actor.Outer -> ULevel -> OwningWorld）。
+    // v30：提供显式 (pid, ue4, namePool) 重载，修复冷启动 init_game() 尚未发布全局
+    // game_pid/libUE4/GName 时后台 StartObjectsScan 调反查必然返回未就绪的 bug。
+    uintptr_t RecoverWorldViaObjects(pid_t pid,
+                                     uintptr_t ue4,
+                                     uintptr_t namePool,
+                                     char *detail,
+                                     size_t detailSize);
     uintptr_t RecoverWorldViaObjects(char *detail, size_t detailSize);
 
     void Reset();

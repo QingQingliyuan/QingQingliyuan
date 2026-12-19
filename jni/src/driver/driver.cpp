@@ -172,6 +172,28 @@ uintptr_t FindModuleBaseInMaps(pid_t pid, const char *name)
 // ---------------------------------------------------------------------------
 namespace
 {
+bool ContainsIgnoreCase(const char *hay, const char *needle)
+{
+    if (!hay || !needle)
+        return false;
+    const std::size_t nlen = std::strlen(needle);
+    if (nlen == 0)
+        return true;
+    for (const char *p = hay; *p != '\0'; ++p)
+    {
+        std::size_t i = 0;
+        while (i < nlen && p[i] != '\0' &&
+               std::tolower(static_cast<unsigned char>(p[i])) ==
+                   std::tolower(static_cast<unsigned char>(needle[i])))
+        {
+            ++i;
+        }
+        if (i == nlen)
+            return true;
+    }
+    return false;
+}
+
 bool LooksLikeDfmFd(const char *link)
 {
     if (link == nullptr)
@@ -179,18 +201,26 @@ bool LooksLikeDfmFd(const char *link)
     const char *anon = std::strstr(link, "anon_inode:");
     if (anon == nullptr)
         return false;
-    for (const char *p = anon; *p != 0; ++p)
-    {
-        if ((p[0] == 'd' || p[0] == 'D') &&
-            (p[1] == 'f' || p[1] == 'F') &&
-            (p[2] == 'm' || p[2] == 'M'))
-            return true;
-    }
-    return false;
+    return ContainsIgnoreCase(anon, "dfm");
+}
+
+bool LooksLikeTwtFd(const char *link)
+{
+    if (link == nullptr)
+        return false;
+    const char *anon = std::strstr(link, "anon_inode:");
+    if (anon == nullptr)
+        return false;
+    return ContainsIgnoreCase(anon, "TwT_driver");
 }
 
 constexpr unsigned long kDfmMagic0 = 0x44464D50UL;  // "DFMP"
 constexpr unsigned long kDfmMagic1 = 0x504D4644UL;  // "PMFD"
+constexpr unsigned long kTwtMagic0 = 0x114514UL;
+constexpr unsigned long kTwtMagic1 = 0x1919810UL;
+constexpr unsigned long kTwtInstallCmd = 0x2778UL;
+constexpr uint64_t kTwtAddrMask = 0xFFFFFFFFFFFFULL;
+constexpr std::size_t kTwtMaxXfer = 4u * 1024u * 1024u;
 constexpr int kMaxPlausibleFd = 65535;
 
 // payload _sensor_3d5fb0.asm 里 syscall_install_handler 的替换表（142 单独处理）。
@@ -199,13 +229,12 @@ constexpr long kMagicSyscallCandidates[] = {
     244, 245, 246, 247, 248, 249, 250, 251, 252,
     253, 254, 255, 256, 257, 258, 259};
 
-bool ModuleLoaded()
+bool CheckModulesList(const char *const *names, std::size_t count)
 {
-    static const char *const kModules[] = {"dfm", "twt", "TwT_driver"};
-    for (const char *moduleName : kModules)
+    for (std::size_t i = 0; i < count; ++i)
     {
         char sysPath[128]{};
-        std::snprintf(sysPath, sizeof(sysPath), "/sys/module/%s", moduleName);
+        std::snprintf(sysPath, sizeof(sysPath), "/sys/module/%s", names[i]);
         if (::access(sysPath, F_OK) == 0)
             return true;
     }
@@ -216,10 +245,10 @@ bool ModuleLoaded()
     bool hit = false;
     while (!hit && std::fgets(line, sizeof(line), modules) != nullptr)
     {
-        for (const char *moduleName : kModules)
+        for (std::size_t i = 0; i < count; ++i)
         {
-            const std::size_t len = std::strlen(moduleName);
-            if (std::strncmp(line, moduleName, len) == 0 &&
+            const std::size_t len = std::strlen(names[i]);
+            if (std::strncmp(line, names[i], len) == 0 &&
                 (line[len] == ' ' || line[len] == '\t'))
             {
                 hit = true;
@@ -229,6 +258,116 @@ bool ModuleLoaded()
     }
     std::fclose(modules);
     return hit;
+}
+
+bool DfmModuleLoaded()
+{
+    static const char *const kDfmModules[] = {"dfm"};
+    return CheckModulesList(kDfmModules, 1);
+}
+
+bool TwtModuleLoaded()
+{
+    if (::access("/dev/TwT_driver", F_OK) == 0 || ::access("/dev/TWT", F_OK) == 0)
+        return true;
+    static const char *const kTwtModules[] = {"twt", "TwT_driver", "twt_driver"};
+    return CheckModulesList(kTwtModules, 3);
+}
+
+bool ModuleLoaded()
+{
+    return DfmModuleLoaded() || TwtModuleLoaded();
+}
+
+bool FdIsValidHandle(int candidate)
+{
+    if (candidate < 0 || candidate > kMaxPlausibleFd)
+        return false;
+    return ::fcntl(candidate, F_GETFD) != -1;
+}
+
+int FindAdoptedTwtFd()
+{
+    DIR *dir = ::opendir("/proc/self/fd");
+    if (dir == nullptr)
+        return -1;
+    int found = -1;
+    const int selfFd = ::dirfd(dir);
+    while (dirent *entry = ::readdir(dir))
+    {
+        if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
+            continue;
+        const int candidate = std::atoi(entry->d_name);
+        if (candidate < 0 || candidate == selfFd)
+            continue;
+        char path[256]{};
+        std::snprintf(path, sizeof(path), "/proc/self/fd/%s", entry->d_name);
+        char link[256]{};
+        const ssize_t len = ::readlink(path, link, sizeof(link) - 1);
+        if (len <= 0)
+            continue;
+        link[len] = 0;
+        if (!LooksLikeTwtFd(link))
+            continue;
+        if (!FdIsValidHandle(candidate))
+            continue;
+        found = candidate;
+        DRIVER_LOGI("TwT fd adopted from /proc/self/fd: %d (%s)", found, link);
+        break;
+    }
+    ::closedir(dir);
+    return found;
+}
+
+int InjectTwtDriverFd()
+{
+#if defined(__aarch64__)
+    const char *const disableMagic = std::getenv("QQLY_NO_MAGIC_INSTALL");
+    if (disableMagic != nullptr && std::strcmp(disableMagic, "1") == 0)
+        return -1;
+    // kernel.h 传 int* (4 字节)，同时留出 8 字节缓冲兼容 4B/8B 回写，避免高 32 位 0xFF 污染成负数
+    int fd_buf[2] = {-1, 0};
+    register long x0 __asm__("x0") = static_cast<long>(kTwtMagic0);
+    register long x1 __asm__("x1") = static_cast<long>(kTwtMagic1);
+    register long x2 __asm__("x2") = static_cast<long>(kTwtInstallCmd);
+    register long x3 __asm__("x3") = reinterpret_cast<long>(&fd_buf[0]);
+    register long x8 __asm__("x8") = __NR_reboot;
+    __asm__ volatile("svc #0"
+                     : "+r"(x0)
+                     : "r"(x1), "r"(x2), "r"(x3), "r"(x8)
+                     : "memory", "cc");
+    const int out_fd = fd_buf[0];
+    if (out_fd >= 0 && out_fd <= kMaxPlausibleFd && FdIsValidHandle(out_fd))
+    {
+        return out_fd;
+    }
+    return -1;
+#else
+    return -1;
+#endif
+}
+
+pid_t ReadTgidForTid(pid_t tid)
+{
+    if (tid <= 0)
+        return 0;
+    char path[64]{};
+    std::snprintf(path, sizeof(path), "/proc/%d/status", tid);
+    FILE *file = std::fopen(path, "r");
+    if (!file)
+        return 0;
+    char line[256]{};
+    pid_t tgid = 0;
+    while (std::fgets(line, sizeof(line), file) != nullptr)
+    {
+        if (std::strncmp(line, "Tgid:", 5) == 0)
+        {
+            tgid = static_cast<pid_t>(std::strtol(line + 5, nullptr, 10));
+            break;
+        }
+    }
+    std::fclose(file);
+    return tgid;
 }
 
 // 0xC020442A dfm_capabilities：buffer {u32 op=1; ...} 共 0x20，返回 0 才是真 DFM fd。
@@ -273,7 +412,7 @@ int FindAdoptedDfmFd()
         if (len <= 0)
             continue;
         link[len] = 0;
-        if (!LooksLikeDfmFd(link) && std::strstr(link, "TwT_driver") == nullptr)
+        if (!LooksLikeDfmFd(link))
             continue;
         const int candidate = std::atoi(entry->d_name);
         if (!DfmFdIsLive(candidate))
@@ -323,11 +462,10 @@ int paradise_driver::install_dfm_fd()
     if (adopted >= 0)
         return adopted;
 
-    // 2) 模块不在 -> 一个 syscall 都不发
-    if (!ModuleLoaded())
+    // 2) DFM 模块不在 -> 不发 DFM 魔术 syscall
+    if (!DfmModuleLoaded())
     {
-        DRIVER_LOGE("DFM install skipped: /sys/module 与 /proc/modules 里都没有 "
-                    "dfm/twt，不发任何魔术 syscall");
+        DRIVER_LOGI("DFM install skipped: /sys/module 与 /proc/modules 里没有 dfm");
         return -1;
     }
 
@@ -363,56 +501,138 @@ int paradise_driver::install_dfm_fd()
     return -1;
 }
 
+int paradise_driver::install_twt_fd(bool &owned_out)
+{
+    owned_out = false;
+
+    // 1) /proc/self/fd 复用已存在的 anon_inode:TwT_driver
+    int handle = FindAdoptedTwtFd();
+    if (handle >= 0)
+    {
+        owned_out = false;
+        return handle;
+    }
+
+    // 2) 直接打开字符设备节点（部分 TwT 构建会暴露 /dev/TwT_driver）
+    static const char *const kDevPaths[] = {"/dev/TwT_driver", "/dev/TWT"};
+    for (const char *dev : kDevPaths)
+    {
+        handle = ::open(dev, O_RDWR | O_CLOEXEC);
+        if (handle >= 0)
+        {
+            DRIVER_LOGI("TwT fd opened via %s: %d", dev, handle);
+            owned_out = true;
+            return handle;
+        }
+    }
+
+    // 3) aarch64 TwT 握手 svc #0 (142, 0x114514, 0x1919810, 0x2778, &fd)
+    //    对齐 kernel.h MY_CALL；原生 sys_reboot 见 magic1!=0xfee1dead 返回 -EINVAL。
+    handle = InjectTwtDriverFd();
+    if (handle >= 0)
+    {
+        DRIVER_LOGI("TwT fd installed via syscall 142 handshake: %d", handle);
+        owned_out = true;
+        return handle;
+    }
+
+    DRIVER_LOGI("TwT install: no fd from /proc/self/fd, /dev/TwT_driver, or syscall 142");
+    return -1;
+}
+
+bool paradise_driver::twt_ioctl_locked(unsigned long cmd, void *arg) const
+{
+    if (twt_fd < 0)
+    {
+        errno = EBADF;
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(twt_io_mutex_);
+    errno = 0;
+    return ::ioctl(twt_fd, cmd, arg) == 0;
+}
+
 void paradise_driver::ensure_connected()
 {
-    // 默认：模块在就试内核（v27 起魔术安装有 142 探针兜底），模块不在直接纯 C。
-    int choice = ModuleLoaded() ? 2 : 1;
+    // 模式：0=auto(DFM + TwT), 1=proc-only, 2=dfm-only, 3=twt-only
+    int mode = 0;
     const char *requestedMode = std::getenv("QQLY_DRIVER_MODE");
     if (requestedMode != nullptr && *requestedMode != '\0')
     {
         if (std::strcmp(requestedMode, "proc") == 0 ||
             std::strcmp(requestedMode, "1") == 0)
         {
-            choice = 1;
+            mode = 1;
+        }
+        else if (std::strcmp(requestedMode, "dfm") == 0 ||
+                 std::strcmp(requestedMode, "paradise") == 0)
+        {
+            mode = 2;
+        }
+        else if (std::strcmp(requestedMode, "twt") == 0 ||
+                 std::strcmp(requestedMode, "TWT") == 0 ||
+                 std::strcmp(requestedMode, "TwT") == 0)
+        {
+            mode = 3;
         }
         else if (std::strcmp(requestedMode, "kernel") == 0 ||
-                 std::strcmp(requestedMode, "dfm") == 0 ||
-                 std::strcmp(requestedMode, "paradise") == 0 ||
+                 std::strcmp(requestedMode, "auto") == 0 ||
                  std::strcmp(requestedMode, "2") == 0)
         {
-            choice = 2;
+            mode = 0;
         }
     }
 
-    fd = (choice == 2) ? install_dfm_fd() : -1;
-    if (choice == 2 && fd < 0)
-        DRIVER_LOGE("DFM driver unavailable, falling back to pure C mode");
+    fd = -1;
+    twt_fd = -1;
+    twt_fd_owned_ = false;
 
-    DRIVER_LOGI("%s memory backend selected",
-                fd >= 0 ? "dfm-kernel" : "proc-mem");
+    if (mode == 0 || mode == 2)
+    {
+        fd = install_dfm_fd();
+    }
+    if ((mode == 0 && fd < 0) || mode == 3)
+    {
+        twt_fd = install_twt_fd(twt_fd_owned_);
+        if (twt_fd >= 0)
+        {
+            // 共享给 UDP 抓包后端，避免二次安装与误关 fd
+            twt_udp_.AttachBorrowedFd(twt_fd);
+        }
+    }
+
+    if (mode != 1 && fd < 0 && twt_fd < 0)
+        DRIVER_LOGE("No kernel driver (DFM/TwT) connected, falling back to pure C mode");
+
+    DRIVER_LOGI("%s memory backend selected (dfm_fd=%d twt_fd=%d)",
+                backend_name(), fd, twt_fd);
 }
 
 // ---------------------------------------------------------------------------
-//  v27 三态驱动探测（门禁用）
-//    fd 已在手             -> FdReady
-//    /proc/self/fd 有活 fd -> FdReady
-//    模块在但 fd 拿不到    -> ModuleOnly
-//    模块不在              -> NotLoaded
+//  v27/v31 三态驱动探测（门禁用，同时支持 DFM 与 TwT）
+//    DFM 或 TwT fd 已在手    -> FdReady
+//    /proc/self/fd 有活 fd   -> FdReady
+//    模块/设备在但 fd 拿不到 -> ModuleOnly
+//    都不存在                -> NotLoaded
 // ---------------------------------------------------------------------------
 DriverState paradise_driver::probe_kernel_driver() const
 {
-    if (fd >= 0)
+    if (fd >= 0 || twt_fd >= 0)
         return DriverState::FdReady;
 
     DIR *dir = ::opendir("/proc/self/fd");
     if (dir != nullptr)
     {
         bool live = false;
+        const int selfFd = ::dirfd(dir);
         while (dirent *entry = ::readdir(dir))
         {
             if (live)
                 break;
             if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
+                continue;
+            const int candidate = std::atoi(entry->d_name);
+            if (candidate < 0 || candidate == selfFd)
                 continue;
             char path[256]{};
             std::snprintf(path, sizeof(path), "/proc/self/fd/%s", entry->d_name);
@@ -421,11 +641,14 @@ DriverState paradise_driver::probe_kernel_driver() const
             if (len <= 0)
                 continue;
             link[len] = 0;
-            if (!LooksLikeDfmFd(link) && std::strstr(link, "TwT_driver") == nullptr)
-                continue;
-            if (DfmFdIsLive(std::atoi(entry->d_name)))
+            if (LooksLikeDfmFd(link) && DfmFdIsLive(candidate))
             {
-                DRIVER_LOGI("driver probe: live fd %s -> %s", entry->d_name, link);
+                DRIVER_LOGI("driver probe: live DFM fd %d -> %s", candidate, link);
+                live = true;
+            }
+            else if (LooksLikeTwtFd(link) && FdIsValidHandle(candidate))
+            {
+                DRIVER_LOGI("driver probe: live TwT fd %d -> %s", candidate, link);
                 live = true;
             }
         }
@@ -448,6 +671,10 @@ bool paradise_driver::is_any_kernel_driver_present() const
 paradise_driver::paradise_driver()
     : pid(0),
       fd(-1),
+      twt_fd(-1),
+      twt_fd_owned_(false),
+      twt_read_v2_unsupported_(false),
+      twt_touch_inited_(false),
       udp_fd(-1),
       udp_syscall_number(-1),
       proc_mem_fd(-1),
@@ -459,6 +686,7 @@ paradise_driver::paradise_driver()
 
 paradise_driver::~paradise_driver()
 {
+    twt_udp_.Close();
     {
         std::lock_guard<std::mutex> lock(proc_mem_mutex);
         close_proc_mem_fd_locked();
@@ -467,6 +695,13 @@ paradise_driver::~paradise_driver()
     {
         close(udp_fd);
         udp_fd = -1;
+    }
+    if (twt_fd >= 0)
+    {
+        if (twt_fd_owned_)
+            close(twt_fd);
+        twt_fd = -1;
+        twt_fd_owned_ = false;
     }
     if (fd >= 0)
     {
@@ -560,7 +795,8 @@ int paradise_driver::ensure_proc_mem_fd(pid_t target_pid)
 void paradise_driver::initialize(pid_t target_pid)
 {
     this->pid = target_pid;
-    if (target_pid > 0)
+    // TwT 读写全走 ioctl，无需预打开 /proc/<pid>/mem
+    if (target_pid > 0 && twt_fd < 0)
         ensure_proc_mem_fd(target_pid);
 }
 
@@ -572,22 +808,36 @@ pid_t paradise_driver::get_pid(const char *name)
     if (!name || *name == '\0')
         return 0;
 
-    if (fd < 0)
-        return FindProcessByCmdline(name);
-
-    dfm_get_pid_cmd cmd{};
-    strncpy(cmd.name, name, sizeof(cmd.name) - 1);
-    cmd.pid = -1;
-
-    errno = 0;
-    const int result = static_cast<int>(
-        syscall(__NR_ioctl, fd, DFM_IOCTL_MEM_GET_PID, &cmd));
-    if (result != 0)
+    if (fd >= 0)
     {
-        DRIVER_LOGE("mem_get_pid failed: ret=%d errno=%d", result, errno);
-        return 0;
+        dfm_get_pid_cmd cmd{};
+        strncpy(cmd.name, name, sizeof(cmd.name) - 1);
+        cmd.pid = -1;
+
+        errno = 0;
+        const int result = static_cast<int>(
+            syscall(__NR_ioctl, fd, DFM_IOCTL_MEM_GET_PID, &cmd));
+        if (result == 0 && cmd.pid > 0)
+            return static_cast<pid_t>(cmd.pid);
+        DRIVER_LOGW("mem_get_pid(DFM) failed: ret=%d errno=%d, fallback /proc", result, errno);
+        return FindProcessByCmdline(name);
     }
-    return cmd.pid > 0 ? static_cast<pid_t>(cmd.pid) : 0;
+
+    if (twt_fd >= 0)
+    {
+        char buf[0x100]{};
+        std::snprintf(buf, sizeof(buf), "%s", name);
+        twt_request_cmd req{};
+        req.pid = 0;
+        req.addr = 0;
+        req.buffer = buf;
+        req.size = std::strlen(buf) + 1;
+        if (twt_ioctl_locked(TWT_IOCTL_GET_PID, &req) && req.pid > 0)
+            return req.pid;
+        return FindProcessByCmdline(name);
+    }
+
+    return FindProcessByCmdline(name);
 }
 
 uintptr_t paradise_driver::get_module_base(const char *name)
@@ -600,18 +850,18 @@ uintptr_t paradise_driver::get_module_base_process(pid_t target_pid, const char 
     if (!name || *name == '\0' || target_pid <= 0)
         return 0;
 
-    if (fd < 0)
-        return FindModuleBaseInMaps(target_pid, name);
-
-    dfm_get_module_base_cmd cmd{};
-    cmd.pid = target_pid;
-    strncpy(cmd.name, name, sizeof(cmd.name) - 1);
-
-    errno = 0;
-    const int result = static_cast<int>(
-        syscall(__NR_ioctl, fd, DFM_IOCTL_MEM_GET_MODULE_BASE, &cmd));
-    if (result != 0 || cmd.base == 0)
+    if (fd >= 0)
     {
+        dfm_get_module_base_cmd cmd{};
+        cmd.pid = target_pid;
+        strncpy(cmd.name, name, sizeof(cmd.name) - 1);
+
+        errno = 0;
+        const int result = static_cast<int>(
+            syscall(__NR_ioctl, fd, DFM_IOCTL_MEM_GET_MODULE_BASE, &cmd));
+        if (result == 0 && cmd.base != 0)
+            return static_cast<uintptr_t>(cmd.base);
+
         // DFM 的模块表不一定包含所有 so（libapollo 这类 dlopen 进来的经常缺），
         // 失败时退回 /proc/<pid>/maps 兜底：UDP 密钥链要靠 apollo 基址。
         const uintptr_t from_maps = FindModuleBaseInMaps(target_pid, name);
@@ -625,7 +875,29 @@ uintptr_t paradise_driver::get_module_base_process(pid_t target_pid, const char 
                     name, target_pid, result, errno);
         return 0;
     }
-    return static_cast<uintptr_t>(cmd.base);
+
+    if (twt_fd >= 0)
+    {
+        char buf[0x100]{};
+        std::snprintf(buf, sizeof(buf), "%s", name);
+        twt_request_cmd req{};
+        req.pid = target_pid;
+        req.addr = 0;
+        req.buffer = buf;
+        req.size = std::strlen(buf) + 1;
+        if (twt_ioctl_locked(TWT_IOCTL_MODULE_BASE, &req) && req.addr != 0)
+            return static_cast<uintptr_t>(req.addr);
+        const uintptr_t from_maps = FindModuleBaseInMaps(target_pid, name);
+        if (from_maps != 0)
+        {
+            DRIVER_LOGI("TwT module_base(%s) fallback /proc/maps = 0x%llx",
+                        name, static_cast<unsigned long long>(from_maps));
+            return from_maps;
+        }
+        return 0;
+    }
+
+    return FindModuleBaseInMaps(target_pid, name);
 }
 
 bool paradise_driver::is_process_alive(pid_t check_pid, int *alive_out)
@@ -697,6 +969,24 @@ bool paradise_driver::raw_read(pid_t target_pid, uintptr_t addr, void *buffer, s
         return false;
     }
 
+    if (twt_fd >= 0)
+    {
+        std::size_t done = 0;
+        while (done < size)
+        {
+            const std::size_t chunk = std::min(kTwtMaxXfer, size - done);
+            twt_request_cmd req{};
+            req.pid = target_pid;
+            req.addr = static_cast<uintptr_t>((static_cast<uint64_t>(addr) + done) & kTwtAddrMask);
+            req.buffer = static_cast<char *>(buffer) + done;
+            req.size = chunk;
+            if (!twt_ioctl_locked(TWT_IOCTL_READ_MEM, &req))
+                return false;
+            done += chunk;
+        }
+        return true;
+    }
+
     const int memoryFd = ensure_proc_mem_fd(target_pid);
     if (memoryFd < 0)
         return false;
@@ -737,31 +1027,68 @@ bool paradise_driver::read_fast(uintptr_t addr, void *buffer, size_t size)
     if (buffer == nullptr || size == 0 || this->pid <= 0)
         return false;
 
-    if (fd < 0)
-        return read_process(this->pid, addr, buffer, size);
+    if (fd >= 0)
+    {
+        // 0xC0204405：同 0x4403 结构，读前/读后做 dc civac（见 KO mem_read_cache@0x4f9c）
+        dfm_mem_rw_cmd cmd{};
+        cmd.pid = static_cast<uint32_t>(this->pid);
+        cmd.addr = static_cast<uint64_t>(addr);
+        cmd.len = static_cast<uint64_t>(size);
+        cmd.buf = reinterpret_cast<uint64_t>(buffer);
 
-    // 0xC0204405：同 0x4403 结构，读前/读后做 dc civac（见 KO mem_read_cache@0x4f9c）
-    dfm_mem_rw_cmd cmd{};
-    cmd.pid = static_cast<uint32_t>(this->pid);
-    cmd.addr = static_cast<uint64_t>(addr);
-    cmd.len = static_cast<uint64_t>(size);
-    cmd.buf = reinterpret_cast<uint64_t>(buffer);
+        errno = 0;
+        const int result = static_cast<int>(
+            syscall(__NR_ioctl, fd, DFM_IOCTL_MEM_READ_CACHE, &cmd));
+        if (result == 0)
+            return true;
+        return raw_read(this->pid, addr, buffer, size);
+    }
 
-    errno = 0;
-    const int result = static_cast<int>(
-        syscall(__NR_ioctl, fd, DFM_IOCTL_MEM_READ_CACHE, &cmd));
-    if (result == 0)
-        return true;
-    return raw_read(this->pid, addr, buffer, size);
+    if (twt_fd >= 0)
+    {
+        if (!twt_read_v2_unsupported_ && size <= kTwtMaxXfer)
+        {
+            twt_request_cmd req{};
+            req.pid = this->pid;
+            req.addr = static_cast<uintptr_t>(static_cast<uint64_t>(addr) & kTwtAddrMask);
+            req.buffer = buffer;
+            req.size = size;
+            if (twt_ioctl_locked(TWT_IOCTL_READ_MEM_V2, &req))
+                return true;
+            if (errno == ENOTTY || errno == EINVAL || errno == ENOSYS)
+                twt_read_v2_unsupported_ = true;
+        }
+        return raw_read(this->pid, addr, buffer, size);
+    }
+
+    return read_process(this->pid, addr, buffer, size);
 }
 
 // ---------------------------------------------------------------------------
-//  写：无 ioctl 命令 → process_mem fd + pwrite64
+//  写：TwT 走 TWT_IOCTL_WRITE_MEM；DFM/纯 C 走 process_mem fd + pwrite64
 // ---------------------------------------------------------------------------
 bool paradise_driver::raw_write(pid_t target_pid, uintptr_t addr, const void *buffer, size_t size)
 {
     if (buffer == nullptr || size == 0 || target_pid <= 0)
         return false;
+
+    if (fd < 0 && twt_fd >= 0)
+    {
+        std::size_t done = 0;
+        while (done < size)
+        {
+            const std::size_t chunk = std::min(kTwtMaxXfer, size - done);
+            twt_request_cmd req{};
+            req.pid = target_pid;
+            req.addr = static_cast<uintptr_t>((static_cast<uint64_t>(addr) + done) & kTwtAddrMask);
+            req.buffer = const_cast<char *>(static_cast<const char *>(buffer) + done);
+            req.size = chunk;
+            if (!twt_ioctl_locked(TWT_IOCTL_WRITE_MEM, &req))
+                return false;
+            done += chunk;
+        }
+        return true;
+    }
 
     const int memoryFd = ensure_proc_mem_fd(target_pid);
     if (memoryFd < 0)
@@ -813,10 +1140,26 @@ bool paradise_driver::write_fast(uintptr_t addr, void *buffer, size_t size)
 // ---------------------------------------------------------------------------
 //  降级：DFM 无对应命令
 // ---------------------------------------------------------------------------
-bool paradise_driver::gyro_update(float /*x*/, float /*y*/, uint32_t /*type_mask*/, bool /*enable*/)
+bool paradise_driver::gyro_update(float x, float y, uint32_t /*type_mask*/, bool enable)
 {
-    // TODO(DFM 无对应命令): dfm61.ko 42 条 ioctl 里没有陀螺仪注入。
-    // 0xC0204405 写的是"本进程视角的传感器缓冲"，不是把数据送进目标进程。
+    if (twt_fd >= 0)
+    {
+        static bool s_gyroInited = false;
+        if (enable && !s_gyroInited)
+        {
+            int method = 0; // 0=tracepoint
+            if (twt_ioctl_locked(TWT_IOCTL_GYRO_INIT, &method) || errno == EALREADY)
+                s_gyroInited = true;
+        }
+        twt_gyro_config_cmd cfg{};
+        cfg.enable = enable ? 1u : 0u;
+        if (enable)
+        {
+            std::memcpy(&cfg.x, &x, sizeof(float));
+            std::memcpy(&cfg.y, &y, sizeof(float));
+        }
+        return twt_ioctl_locked(TWT_IOCTL_GYRO_CONFIG, &cfg);
+    }
     return false;
 }
 
@@ -1108,42 +1451,24 @@ bool paradise_driver::udp_capture_available() const
 // 已确认 TwT 装不上时返回 false 并缓存 errno，避免每帧 syscall。
 bool paradise_driver::udp_capture_kernel_ready()
 {
-    // v22: 不再"没试过就算可试"。v22 起安装 fd 只走 /proc/self/fd 只读探测，
-    // 没有 syscall 可试，所以"可试"必须有真实 fd 支撑，否则面板会误报。
     if (dfm_udp_enabled_ && fd >= 0)
         return true;
     if (twt_udp_.GetStats().running)
         return true;
-    if (fd >= 0)
-        return true; // DFM 主 fd 在，UDP 还没 init 但确实能试
+    if (fd >= 0 || twt_fd >= 0)
+        return true;
     if (twt_udp_.IsOpen())
-        return true; // TwT fd 已找到，能试
+        return true;
     return false;
 }
 
 // ---------------------------------------------------------------------------
-//  TwT READ_MEM —— 第二条读通道
-//  kernel.h: #define READ_MEM _IOW('T', 4, _request)
-//    _request { pid_t pid; uintptr_t addr; void *buffer; size_t size; }
-//  _IOW('T',4,sizeof=32) = 0x40205404
+//  TwT READ_MEM —— 第二条读通道（_IOW('T', 4, twt_request_cmd) = 0x40205404）
 // ---------------------------------------------------------------------------
-namespace
-{
-constexpr unsigned long kTwtReadMemCmd = 0x40205404UL;
-
-struct TwtRequest
-{
-    int32_t   pid;
-    uint32_t  pad;
-    uintptr_t addr;
-    void     *buffer;
-    size_t    size;
-};
-static_assert(sizeof(TwtRequest) == 32, "TwT _request 必须是 32 字节");
-} // namespace
-
 bool paradise_driver::twt_available()
 {
+    if (twt_fd >= 0)
+        return true;
     return twt_udp_.Open();
 }
 
@@ -1152,19 +1477,46 @@ bool paradise_driver::twt_read_mem(pid_t target_pid, uintptr_t addr,
 {
     if (target_pid <= 0 || buffer == nullptr || size == 0)
         return false;
+
+    if (twt_fd >= 0)
+    {
+        std::size_t done = 0;
+        while (done < size)
+        {
+            const std::size_t chunk = std::min(kTwtMaxXfer, size - done);
+            twt_request_cmd request{};
+            request.pid = target_pid;
+            request.addr = static_cast<uintptr_t>((static_cast<uint64_t>(addr) + done) & kTwtAddrMask);
+            request.buffer = static_cast<char *>(buffer) + done;
+            request.size = chunk;
+            if (!twt_ioctl_locked(TWT_IOCTL_READ_MEM, &request))
+                return false;
+            done += chunk;
+        }
+        return true;
+    }
+
     if (!twt_udp_.Open())
         return false;
     const int handle = twt_udp_.Handle();
     if (handle < 0)
         return false;
 
-    TwtRequest request{};
-    request.pid = target_pid;
-    request.addr = addr;
-    request.buffer = buffer;
-    request.size = size;
-    errno = 0;
-    return ioctl(handle, kTwtReadMemCmd, &request) == 0;
+    std::size_t done = 0;
+    while (done < size)
+    {
+        const std::size_t chunk = std::min(kTwtMaxXfer, size - done);
+        twt_request_cmd request{};
+        request.pid = target_pid;
+        request.addr = static_cast<uintptr_t>((static_cast<uint64_t>(addr) + done) & kTwtAddrMask);
+        request.buffer = static_cast<char *>(buffer) + done;
+        request.size = chunk;
+        errno = 0;
+        if (::ioctl(handle, TWT_IOCTL_READ_MEM, &request) != 0)
+            return false;
+        done += chunk;
+    }
+    return true;
 }
 
 bool paradise_driver::hwbp_add(const HW_BP_INFO * /*info*/)
@@ -1253,30 +1605,55 @@ bool paradise_driver::execute_pacga(pid_t target_pid, uint64_t value, uint64_t m
 {
     if (status_out)
         *status_out = 0;
-    if (result_out == nullptr || target_pid <= 0 || fd < 0)
+    if (result_out == nullptr || target_pid <= 0)
         return false;
 
-    dfm_execute_pacga_cmd cmd{};
-    cmd.pid = static_cast<uint32_t>(target_pid);
-    cmd.value = value;
-    cmd.modifier = modifier;
-
-    errno = 0;
-    const int result = static_cast<int>(
-        syscall(__NR_ioctl, fd, DFM_IOCTL_MEM_EXECUTE_PACGA, &cmd));
-    if (status_out)
-        *status_out = cmd.status;
-    if (result != 0 || cmd.status == 0)
+    if (fd >= 0)
     {
-        DRIVER_LOGE("mem_execute_pacga(pid=%d) failed: ret=%d errno=%d status=%u",
-                    target_pid,
-                    result,
-                    errno,
-                    cmd.status);
-        return false;
+        dfm_execute_pacga_cmd cmd{};
+        cmd.pid = static_cast<uint32_t>(target_pid);
+        cmd.value = value;
+        cmd.modifier = modifier;
+
+        errno = 0;
+        const int result = static_cast<int>(
+            syscall(__NR_ioctl, fd, DFM_IOCTL_MEM_EXECUTE_PACGA, &cmd));
+        if (status_out)
+            *status_out = cmd.status;
+        if (result != 0 || cmd.status == 0)
+        {
+            DRIVER_LOGE("mem_execute_pacga(DFM,pid=%d) failed: ret=%d errno=%d status=%u",
+                        target_pid,
+                        result,
+                        errno,
+                        cmd.status);
+            return false;
+        }
+        *result_out = cmd.result;
+        return true;
     }
-    *result_out = cmd.result;
-    return true;
+
+    if (twt_fd >= 0)
+    {
+        twt_pacga_request_cmd req{};
+        req.pid = static_cast<int32_t>(target_pid);
+        req.value = value;
+        req.modifier = modifier;
+        if (!twt_ioctl_locked(TWT_IOCTL_EXEC_PACGA, &req) || req.ok == 0)
+        {
+            if (status_out)
+                *status_out = static_cast<uint32_t>(req.ok);
+            DRIVER_LOGE("mem_execute_pacga(TwT,pid=%d) failed: errno=%d ok=%d",
+                        target_pid, errno, req.ok);
+            return false;
+        }
+        if (status_out)
+            *status_out = static_cast<uint32_t>(req.ok);
+        *result_out = req.result_pac;
+        return true;
+    }
+
+    return false;
 }
 
 bool paradise_driver::get_thread_pacga_key(pid_t tid, uint64_t *lo, uint64_t *hi, uint32_t *algo)
@@ -1317,41 +1694,97 @@ bool paradise_driver::bind_thread_pacga_key(pid_t, pid_t)
 }
 
 // ---------------------------------------------------------------------------
-//  TLS：0xC0104408
+//  TLS：DFM 0xC0104408 / TwT TWT_IOCTL_GET_THREAD_TLS
 // ---------------------------------------------------------------------------
 uintptr_t paradise_driver::get_thread_tpidr_el0(pid_t tid)
 {
-    if (tid <= 0 || fd < 0)
+    if (tid <= 0)
         return 0;
 
-    dfm_get_tls_cmd cmd{};
-    cmd.tid = static_cast<uint32_t>(tid);
+    if (fd >= 0)
+    {
+        dfm_get_tls_cmd cmd{};
+        cmd.tid = static_cast<uint32_t>(tid);
 
-    errno = 0;
-    const int result = static_cast<int>(
-        syscall(__NR_ioctl, fd, DFM_IOCTL_MEM_GET_TLS, &cmd));
-    if (result != 0)
+        errno = 0;
+        const int result = static_cast<int>(
+            syscall(__NR_ioctl, fd, DFM_IOCTL_MEM_GET_TLS, &cmd));
+        if (result != 0)
+            return 0;
+        return static_cast<uintptr_t>(cmd.tls);
+    }
+
+    if (twt_fd >= 0)
+    {
+        pid_t ownerPid = this->pid;
+        if (ownerPid <= 0)
+            ownerPid = ReadTgidForTid(tid);
+        if (ownerPid <= 0)
+            ownerPid = tid;
+
+        twt_tls_request_cmd req{};
+        req.pid = static_cast<int32_t>(ownerPid);
+        req.tid = static_cast<int32_t>(tid);
+        if (twt_ioctl_locked(TWT_IOCTL_GET_THREAD_TLS, &req) &&
+            req.result == 0 && req.tls_value != 0)
+        {
+            return static_cast<uintptr_t>(req.tls_value);
+        }
+
+        if (ownerPid != tid)
+        {
+            twt_tls_request_cmd fallback{};
+            fallback.pid = static_cast<int32_t>(tid);
+            fallback.tid = static_cast<int32_t>(tid);
+            if (twt_ioctl_locked(TWT_IOCTL_GET_THREAD_TLS, &fallback) &&
+                fallback.result == 0 && fallback.tls_value != 0)
+            {
+                return static_cast<uintptr_t>(fallback.tls_value);
+            }
+        }
+        DRIVER_LOGW("TwT get_thread_tpidr_el0(pid=%d,tid=%d) failed: errno=%d result=%d",
+                    ownerPid, tid, errno, req.result);
         return 0;
-    return static_cast<uintptr_t>(cmd.tls);
+    }
+
+    return 0;
 }
 
 // ---------------------------------------------------------------------------
-//  触摸：0x40104407
-//  内核侧 touch_event@0x7f54 语义（逐条核对）：
-//    buf[0x00] = slot（0..9）  buf[0x04] = x  buf[0x08] = y
-//    buf[0x0C] != 0 → 按下/移动分支（0x81d8）
-//    buf[0x0C] == 0 → 抬起分支（0x81cc → sub_83F8）
+//  触摸：DFM 0x40104407 / TwT TOUCH_INIT + TOUCH_DOWN + TOUCH_UP
 // ---------------------------------------------------------------------------
 bool paradise_driver::touch_init(int screen_width, int screen_height)
 {
-    if (screen_width <= 0 || screen_height <= 0 || fd < 0)
+    if (screen_width <= 0 || screen_height <= 0)
         return false;
 
-    // TODO(布局待定: 0xc028441a touch_init, 0x28) —— enen payload 从不调用它，
-    // 触摸在未 init 的情况下照常工作（g_touch_slots_initialized 由首次事件置位）。
-    DRIVER_LOGI("touch_init(%d,%d): DFM 触摸无独立 init，已记录分辨率",
-                screen_width, screen_height);
-    return true;
+    if (fd >= 0)
+    {
+        DRIVER_LOGI("touch_init(%d,%d): DFM 触摸无独立 init，已记录分辨率",
+                    screen_width, screen_height);
+        return true;
+    }
+
+    if (twt_fd >= 0)
+    {
+        if (twt_touch_inited_)
+            return true;
+        twt_touch_event_cmd ev{};
+        ev.slot = 0; // mode=0 (fops hook)
+        ev.x = 0;    // deviceIndex=0
+        ev.y = 0;
+        if (twt_ioctl_locked(TWT_IOCTL_TOUCH_INIT, &ev) || errno == EALREADY)
+        {
+            twt_touch_inited_ = true;
+            DRIVER_LOGI("touch_init(%d,%d): TwT 触摸初始化成功", screen_width, screen_height);
+            return true;
+        }
+        DRIVER_LOGW("touch_init(%d,%d): TwT TOUCH_INIT failed errno=%d",
+                    screen_width, screen_height, errno);
+        return false;
+    }
+
+    return false;
 }
 
 namespace
@@ -1376,22 +1809,42 @@ bool DfmSendTouch(int fd, int slot, int x, int y, uint32_t down)
 
 bool paradise_driver::touch_down(int slot, int x, int y)
 {
-    return DfmSendTouch(fd, slot, x, y, 1u);
+    if (fd >= 0)
+        return DfmSendTouch(fd, slot, x, y, 1u);
+    if (twt_fd >= 0)
+    {
+        twt_touch_event_cmd ev{slot, x, y};
+        return twt_ioctl_locked(TWT_IOCTL_TOUCH_DOWN, &ev);
+    }
+    return false;
 }
 
 bool paradise_driver::touch_move(int slot, int x, int y)
 {
-    return DfmSendTouch(fd, slot, x, y, 1u);
+    if (fd >= 0)
+        return DfmSendTouch(fd, slot, x, y, 1u);
+    if (twt_fd >= 0)
+    {
+        twt_touch_event_cmd ev{slot, x, y};
+        return twt_ioctl_locked(TWT_IOCTL_TOUCH_DOWN, &ev);
+    }
+    return false;
 }
 
 bool paradise_driver::touch_up(int slot)
 {
-    // 抬起：down=0，坐标沿用内核该 slot 的上次值（内核只读 buf[0xC]）
-    return DfmSendTouch(fd, slot, 0, 0, 0u);
+    if (fd >= 0)
+        return DfmSendTouch(fd, slot, 0, 0, 0u);
+    if (twt_fd >= 0)
+    {
+        twt_touch_event_cmd ev{slot, 0, 0};
+        return twt_ioctl_locked(TWT_IOCTL_TOUCH_UP, &ev);
+    }
+    return false;
 }
 
 bool paradise_driver::touch_destroy()
 {
-    // TODO(DFM 无对应命令): 触摸槽位随进程退出由内核回收，无需显式销毁
-    return fd >= 0;
+    twt_touch_inited_ = false;
+    return fd >= 0 || twt_fd >= 0;
 }

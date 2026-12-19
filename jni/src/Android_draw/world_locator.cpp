@@ -346,6 +346,10 @@ int FindGWorldSlots(pid_t pid,
 
 		for (size_t sub = 0; sub < runLen; ++sub)
 		{
+			if (abortWhenNonZero != nullptr && abortWhenNonZero->load() != 0)
+				break;
+			if (!chunkOk && ::time(nullptr) - started > 180)
+				break;
 			const uintptr_t pageAddress = pageList[idx + sub];
 			const uint8_t *pagePtr = nullptr;
 			if (chunkOk)
@@ -366,6 +370,17 @@ int FindGWorldSlots(pid_t pid,
 			if ((pagesScanned % 64) == 0)
 				std::this_thread::sleep_for(std::chrono::milliseconds(1));
 
+			if ((pagesScanned % 4096) == 0)
+			{
+				EMU_LOGI("world-scan: pages=%llu/%zu failed=%llu cand=%llu vt=%llu hits=%zu",
+						 static_cast<unsigned long long>(pagesScanned),
+						 pageList.size(),
+						 static_cast<unsigned long long>(pagesFailed),
+						 static_cast<unsigned long long>(candidates),
+						 static_cast<unsigned long long>(vtableHits),
+						 found.size());
+			}
+
 			bool anyNonZero = false;
 			for (size_t i = 0; i < kPageSize; i += 8)
 			{
@@ -379,17 +394,6 @@ int FindGWorldSlots(pid_t pid,
 			}
 			if (!anyNonZero)
 				continue;
-
-			if ((pagesScanned % 4096) == 0)
-			{
-				EMU_LOGI("world-scan: pages=%llu/%zu failed=%llu cand=%llu vt=%llu hits=%zu",
-						 static_cast<unsigned long long>(pagesScanned),
-						 pageList.size(),
-						 static_cast<unsigned long long>(pagesFailed),
-						 static_cast<unsigned long long>(candidates),
-						 static_cast<unsigned long long>(vtableHits),
-						 found.size());
-			}
 
 			for (size_t offset = 0; offset + 8 <= kPageSize; offset += 8)
 			{

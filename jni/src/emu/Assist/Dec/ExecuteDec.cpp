@@ -15,7 +15,51 @@ namespace coord_dec {
     void close_unicorn();
 
     static uc_arm64_reg convert_reg(arm64_reg reg) {
-        return (uc_arm64_reg) (reg - (ARM64_REG_X0 - (int)UC_ARM64_REG_X0));
+        // v30: 完整映射 Capstone ARM64 寄存器到 Unicorn 枚举；
+        // Unicorn 中 X29/X30/SP/XZR 并不与 X0..X28 连续。
+        if (reg >= ARM64_REG_X0 && reg <= ARM64_REG_X28)
+            return static_cast<uc_arm64_reg>(UC_ARM64_REG_X0 + (reg - ARM64_REG_X0));
+        if (reg >= ARM64_REG_W0 && reg <= ARM64_REG_W28)
+            return static_cast<uc_arm64_reg>(UC_ARM64_REG_X0 + (reg - ARM64_REG_W0));
+        switch (reg) {
+            case ARM64_REG_FP:  return UC_ARM64_REG_X29;
+            case ARM64_REG_LR:  return UC_ARM64_REG_X30;
+            case ARM64_REG_SP:
+            case ARM64_REG_WSP: return UC_ARM64_REG_SP;
+            case ARM64_REG_XZR: return UC_ARM64_REG_XZR;
+            case ARM64_REG_WZR: return UC_ARM64_REG_WZR;
+            default:            return UC_ARM64_REG_INVALID;
+        }
+    }
+
+    static bool read_gp_reg(uc_engine *engine, uint32_t idx, bool sp_on_31, uint64_t &out) {
+        out = 0;
+        if (idx <= 28)
+            return uc_reg_read(engine, UC_ARM64_REG_X0 + idx, &out) == UC_ERR_OK;
+        if (idx == 29)
+            return uc_reg_read(engine, UC_ARM64_REG_X29, &out) == UC_ERR_OK;
+        if (idx == 30)
+            return uc_reg_read(engine, UC_ARM64_REG_X30, &out) == UC_ERR_OK;
+        if (idx == 31) {
+            if (!sp_on_31) {
+                out = 0; // XZR
+                return true;
+            }
+            return uc_reg_read(engine, UC_ARM64_REG_SP, &out) == UC_ERR_OK;
+        }
+        return false;
+    }
+
+    static bool write_gp_reg(uc_engine *engine, uint32_t idx, uint64_t value) {
+        if (idx <= 28)
+            return uc_reg_write(engine, UC_ARM64_REG_X0 + idx, &value) == UC_ERR_OK;
+        if (idx == 29)
+            return uc_reg_write(engine, UC_ARM64_REG_X29, &value) == UC_ERR_OK;
+        if (idx == 30)
+            return uc_reg_write(engine, UC_ARM64_REG_X30, &value) == UC_ERR_OK;
+        if (idx == 31)
+            return true; // writes to XZR are discarded
+        return false;
     }
 
 
@@ -405,15 +449,17 @@ namespace coord_dec {
 
             uint64_t vd = 0, vn = 0, vm = 0;
 
-            uc_reg_read(uc, UC_ARM64_REG_X0 + rn, &vn);
-            uc_reg_read(uc, UC_ARM64_REG_X0 + rm, &vm);
+            // v30: 修复 Unicorn 寄存器枚举不连续问题（X29=43, X30=44, X0..X28=241..269），
+            // 并按 ARMv8.3-A PACGA Xd, Xn, Xm|SP 规范处理 rn=31(XZR) / rm=31(SP) / rd=31(丢弃)。
+            read_gp_reg(uc, rn, false, vn);
+            read_gp_reg(uc, rm, true, vm);
 
             // APGAKEYLO/HI_EL1 是线程系统寄存器，EL0 读不到；优先用 DFM
             // 0xC020440C 在目标进程里执行 PACGA，拿不到预言机再回退本机计算。
             if (!CoordDriverBridge::ComputePacga(vn, vm, vd))
-                vd = pauth_computepac(vn, vm, {lo, hi});
+                vd = pauth_computepac(vn, vm, {lo, hi}) & 0xFFFFFFFF00000000ULL;
 
-            uc_reg_write(uc, UC_ARM64_REG_X0 + rd, &vd);
+            write_gp_reg(uc, rd, vd);
 
 
             printf("PACGA\n");
@@ -447,6 +493,7 @@ namespace coord_dec {
         if (returned_to_trampoline) {
             any = false;
             uc_hook_del(uc, hh);
+            params_hook = nullptr;
             printf("[params-for_SP] routine returned before parameter boundary\n");
             return -2;
         }
@@ -464,6 +511,7 @@ namespace coord_dec {
             if (read_err != UC_ERR_OK) {
                 any = false;
                 uc_hook_del(uc, hh);
+                params_hook = nullptr;
                 printf("[params] read stack param failed name=%s sp=0x%llx disp=%d size=%zu err=%u (%s)\n",
                        p.name.c_str(),
                        static_cast<unsigned long long>(sp),
@@ -490,10 +538,12 @@ namespace coord_dec {
                   << std::endl;
 
         begin_emulation_stage();
-        err = uc_emu_start(uc, v87_compute_start, all_params_exec_end, 0, 0);
+        // v30: 补充 10 秒超时上限，防止混淆控制流死循环永久卡死后台线程。
+        err = uc_emu_start(uc, v87_compute_start, all_params_exec_end, 1000 * 1000 * 10, 0);
         if (err) {
             any = false;
             uc_hook_del(uc, hh);
+            params_hook = nullptr;
             uint64_t pc;
             uint64_t lr;
             uc_reg_read(uc, UC_ARM64_REG_PC, &pc);
@@ -508,12 +558,14 @@ namespace coord_dec {
         if (returned_to_trampoline) {
             any = false;
             uc_hook_del(uc, hh);
+            params_hook = nullptr;
             printf("[param-for_X?] routine returned before parameter boundary\n");
             return -2;
         }
 
         any = false;
         uc_hook_del(uc, hh);
+        params_hook = nullptr;
 
         return 0;
     }

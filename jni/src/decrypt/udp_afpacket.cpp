@@ -204,6 +204,9 @@ std::size_t AfPacketCapture::Read(std::vector<qingqingliyuan::twt::UdpCapPacket>
                                   std::uint32_t max_packets)
 {
     std::lock_guard<std::mutex> lock(mutex_);
+    // v30: 必须先清空输出容器。旧实现直接 push_back，而调用方先前 resize(32)
+    // 导致所有真实抓到的 UDP 包被追加到 index 32 之后，ProcessBatch(got) 只读到前 got 个全 0 空槽。
+    out.clear();
     if (fds_.empty())
         return 0;
     if (buffer_.size() != kRecvBudget)

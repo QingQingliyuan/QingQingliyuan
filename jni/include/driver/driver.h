@@ -368,10 +368,71 @@ static_assert(offsetof(dfm_execute_pacga_cmd, result) == 0x18, "result 必须在
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-//  v27 三态驱动探测
+//  v31: TwT 驱动完整协议常量与结构体（对齐 kernel.h / twt_client.hpp）
+// ---------------------------------------------------------------------------
+#pragma pack(push, 8)
+struct twt_request_cmd {
+    pid_t     pid;
+    uintptr_t addr;
+    void     *buffer;
+    size_t    size;
+};
+static_assert(sizeof(twt_request_cmd) == 32, "twt_request_cmd 必须是 32 字节");
+
+struct twt_touch_event_cmd {
+    int slot;
+    int x;
+    int y;
+};
+static_assert(sizeof(twt_touch_event_cmd) == 12, "twt_touch_event_cmd 必须是 12 字节");
+
+struct twt_gyro_config_cmd {
+    uint32_t enable;
+    uint32_t x;
+    uint32_t y;
+};
+static_assert(sizeof(twt_gyro_config_cmd) == 12, "twt_gyro_config_cmd 必须是 12 字节");
+
+struct twt_tls_request_cmd {
+    int32_t  pid;
+    int32_t  tid;
+    uint64_t tls_value;
+    int32_t  result;
+    uint32_t reserved;
+};
+static_assert(sizeof(twt_tls_request_cmd) == 24, "twt_tls_request_cmd 必须是 24 字节");
+
+struct twt_pacga_request_cmd {
+    int32_t  pid;
+    uint32_t reserved0;
+    uint64_t value;
+    uint64_t modifier;
+    uint64_t result_pac;
+    int32_t  ok;
+    uint32_t reserved1;
+};
+static_assert(sizeof(twt_pacga_request_cmd) == 40, "twt_pacga_request_cmd 必须是 40 字节");
+#pragma pack(pop)
+
+#define TWT_IOCTL_GET_PID        _IOW('T', 0, twt_request_cmd)
+#define TWT_IOCTL_MODULE_BASE    _IOW('T', 1, twt_request_cmd)
+#define TWT_IOCTL_MODULE_BSS     _IOW('T', 3, twt_request_cmd)
+#define TWT_IOCTL_READ_MEM       _IOW('T', 4, twt_request_cmd)
+#define TWT_IOCTL_WRITE_MEM      _IOW('T', 5, twt_request_cmd)
+#define TWT_IOCTL_TOUCH_INIT     _IOW('T', 6, twt_touch_event_cmd)
+#define TWT_IOCTL_TOUCH_DOWN     _IOW('T', 7, twt_touch_event_cmd)
+#define TWT_IOCTL_TOUCH_UP       _IOW('T', 8, twt_touch_event_cmd)
+#define TWT_IOCTL_GYRO_INIT      _IOW('T', 9, int)
+#define TWT_IOCTL_GYRO_CONFIG    _IOWR('T', 10, twt_gyro_config_cmd)
+#define TWT_IOCTL_READ_MEM_V2    _IOW('T', 11, twt_request_cmd)
+#define TWT_IOCTL_GET_THREAD_TLS _IOWR('T', 12, twt_tls_request_cmd)
+#define TWT_IOCTL_EXEC_PACGA     _IOWR('T', 13, twt_pacga_request_cmd)
+
+// ---------------------------------------------------------------------------
+//  v27/v31 三态驱动探测
 //    NotLoaded  : 内核里没有 dfm/twt 模块，也没有现成 fd  -> 门禁失败，退出
 //    ModuleOnly : 模块已 insmod，但本进程拿不到可用 fd   -> 警告，回退 proc-mem
-//    FdReady    : 已有可用 DFM fd（复用或魔术安装成功）   -> 内核后端
+//    FdReady    : 已有可用 DFM 或 TwT fd                 -> 内核后端
 // ---------------------------------------------------------------------------
 enum class DriverState
 {
@@ -388,6 +449,11 @@ class paradise_driver {
 private:
     pid_t pid;
     int   fd;                 // DFM 主 fd（drv_fops）
+    int   twt_fd;             // v31: TwT 主 fd（anon_inode:TwT_driver / /dev/TwT_driver）
+    bool  twt_fd_owned_ = false;
+    bool  twt_read_v2_unsupported_ = false;
+    bool  twt_touch_inited_ = false;
+    mutable std::mutex twt_io_mutex_;
     int   udp_fd;             // 保留字段（TwT 的 fd 由 qingqingliyuan::twt::UdpCapture 持有）
     long  udp_syscall_number; // 保留字段（恒 -1）
 
@@ -415,9 +481,11 @@ private:
     std::mutex proc_mem_mutex;
 
     int  install_dfm_fd();
+    int  install_twt_fd(bool &owned_out);
     int  ensure_proc_mem_fd(pid_t target_pid);
     void close_proc_mem_fd_locked();
     void ensure_connected();
+    bool twt_ioctl_locked(unsigned long cmd, void *arg) const;
 
     // 内部：不做参数校验的裸读写（供 read/write/read_fast/write_fast 复用）
     bool raw_read(pid_t target_pid, uintptr_t addr, void *buffer, size_t size);
@@ -428,18 +496,17 @@ public:
     paradise_driver();
     ~paradise_driver();
 
-    bool is_kernel_driver_connected() const { return fd >= 0; }
+    bool is_kernel_driver_connected() const { return fd >= 0 || twt_fd >= 0; }
+    bool is_twt_connected() const { return twt_fd >= 0; }
 
-    // v27 驱动门禁：三态探测。
-    //   FdReady    = fd 可用（复用 /proc/self/fd 或魔术 syscall 安装成功）
-    //   ModuleOnly = 模块在，但 fd 拿不到
-    //   NotLoaded  = 模块不在
-    // 只在模块确实存在时才发魔术 syscall；142 必先过安全探针。
+    // v27/v31 驱动门禁：三态探测（同时支持 DFM 与 TwT 驱动）。
     DriverState probe_kernel_driver() const;
     // 兼容旧调用点：NotLoaded 以外都算 present。
     bool is_any_kernel_driver_present() const;
     const char *backend_name() const {
-        return fd >= 0 ? "DFM kernel" : "proc mem (pure C)";
+        if (fd >= 0) return "DFM kernel";
+        if (twt_fd >= 0) return "TwT kernel";
+        return "proc mem (pure C)";
     }
     static const char *driver_state_name(DriverState state) {
         switch (state) {

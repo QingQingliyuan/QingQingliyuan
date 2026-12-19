@@ -114,14 +114,14 @@ int main()
         else if (state == DriverState::NotLoaded)
         {
             QQLY_LOGE("driver gate FAIL: 没检测到已刷入的内核驱动 "
-                      "(/proc/self/fd 无可用 anon_inode:*dfm*，/sys/module/dfm 与 "
-                      "/proc/modules 也没有 dfm/twt)");
+                      "(TwT /dev/TwT_driver 与 syscall 142 握手均未命中，DFM 也未加载)");
             EMU_LOGE("driver gate FAIL: 没刷入驱动");
             std::fprintf(stderr,
-                "\n[QingQingliyuan] 没刷入驱动，退出。\n"
-                "  请先 insmod dfm61.ko（或 TwT 驱动），确认 /proc/modules 里有 dfm。\n"
-                "  检查：cat /proc/modules | grep -i dfm\n"
-                "  仅调试可跳过：export QQLY_SKIP_DRIVER_GATE=1\n\n");
+                "\n[QingQingliyuan] 没检测到已刷入的内核驱动（TwT / DFM），退出。\n"
+                "  请先刷入 TwT 驱动（或 insmod dfm61.ko），并确保以 root 权限运行。\n"
+                "  检查：cat /proc/modules | grep -iE 'twt|dfm' 或 ls -l /dev/TwT_driver\n"
+                "  强制指定后端：export QQLY_DRIVER_MODE=twt（或 dfm / proc）\n"
+                "  仅调试可跳过门禁：export QQLY_SKIP_DRIVER_GATE=1\n\n");
             std::fflush(stderr);
             delete driver;
             driver = nullptr;

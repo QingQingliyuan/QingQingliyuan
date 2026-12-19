@@ -169,6 +169,8 @@ bool Pipeline::Tick(std::int32_t game_pid, int backend, bool kernel_allowed)
         }
         samples_.clear();
         harvest_tried_ = false;
+        if (active_pid_ != 0 && active_pid_ != game_pid)
+            InvalidateApolloKeyLocked();
         key_ready_ = keys_.HasKey();
         // v21：内核优先。以前这里先看 is_kernel_driver_connected()（只反映
         // DFM 主 fd），主 fd 装不上就把整条内核链路短路掉，TwT 永远轮不到。
@@ -279,7 +281,8 @@ bool Pipeline::Tick(std::int32_t game_pid, int backend, bool kernel_allowed)
 
 void Pipeline::ProcessBatch(std::uint32_t got, std::int32_t game_pid)
 {
-    for (std::uint32_t i = 0; i < got; ++i)
+    const std::size_t limit = std::min<std::size_t>(got, read_buffer_.size());
+    for (std::size_t i = 0; i < limit; ++i)
     {
         const qingqingliyuan::twt::UdpCapPacket &packet = read_buffer_[i];
         ++stats_.packets_seen;
@@ -329,6 +332,7 @@ void Pipeline::ProcessBatch(std::uint32_t got, std::int32_t game_pid)
         if (keys_.Harvest(apollo, reader, samples_))
         {
             key_ready_ = true;
+            bad_checksum_streak_ = 0;
             Shared().SetKey(keys_.Get());
             UDP_LOGI("UDP key harvested: %s", KeySourceName(keys_.Source()));
         }
@@ -357,6 +361,13 @@ void Pipeline::ProcessBatch(std::uint32_t got, std::int32_t game_pid)
 // 只做 socket 收发 + 复用同一套魔数过滤/采样/解密/密钥收割。
 std::size_t Pipeline::TickUserspace(std::int32_t game_pid)
 {
+    if (userspace_mode_ && active_pid_ != 0 && active_pid_ != game_pid)
+    {
+        userspace_.Close();
+        userspace_mode_ = false;
+        active_pid_ = 0;
+        InvalidateApolloKeyLocked();
+    }
     if (!userspace_mode_ || !userspace_.IsOpen())
     {
         if (!userspace_.Open(game_pid))
@@ -371,21 +382,17 @@ std::size_t Pipeline::TickUserspace(std::int32_t game_pid)
         active_pid_ = game_pid;
         samples_.clear();
         harvest_tried_ = false;
+        bad_checksum_streak_ = 0;
         key_ready_ = keys_.HasKey();
         UDP_LOGI("UDP pipeline started (userspace AF_PACKET): pid=%d port=%u key=%s",
                  game_pid,
                  static_cast<unsigned>(userspace_.GetStats().game_port),
                  key_ready_ ? KeySourceName(keys_.Source()) : "none");
     }
-    if (active_pid_ != game_pid)
-    {
-        userspace_.Close();
-        userspace_mode_ = false;
-        return 0;
-    }
 
-    if (read_buffer_.size() != kUserspaceBatch)
-        read_buffer_.resize(kUserspaceBatch);
+    // v30: AfPacketCapture::Read 会清空并 push_back，此处仅 reserve，避免预填零元素。
+    read_buffer_.clear();
+    read_buffer_.reserve(kUserspaceBatch);
     const std::size_t got = userspace_.Read(read_buffer_, kUserspaceBatch);
 
     const AfPacketStats af = userspace_.GetStats();
@@ -439,7 +446,25 @@ Outcome Pipeline::FeedLocked(const std::uint8_t *data, std::size_t size)
 
     Outcome outcome = decoder.Decode(data, size);
     if (!outcome.ok)
+    {
+        // v30: 仅当密钥来自自动收割的 ApolloChain 且连续校验失败达到阈值时，
+        // 作废旧会话密钥并重新采样收割（换局/重连后会话 key 会变）。
+        if (outcome.status == Status::BadChecksum &&
+            keys_.Source() == KeySource::ApolloChain)
+        {
+            if (++bad_checksum_streak_ >= 16)
+            {
+                UDP_LOGW("UDP ApolloChain key 连续 %u 次校验失败，作废并重新收割",
+                         bad_checksum_streak_);
+                InvalidateApolloKeyLocked();
+                if (data && size >= kPacketHeaderSize && samples_.size() < kMaxSamples)
+                    samples_.emplace_back(data, data + size);
+            }
+        }
         return outcome;
+    }
+
+    bad_checksum_streak_ = 0;
 
     ++stats_.decoded;
     stats_.decoded_bytes += outcome.plain.size();
@@ -481,6 +506,21 @@ Outcome Pipeline::FeedLocked(const std::uint8_t *data, std::size_t size)
     return outcome;
 }
 
+void Pipeline::InvalidateApolloKeyLocked()
+{
+    bad_checksum_streak_ = 0;
+    if (keys_.Source() == KeySource::ApolloChain)
+    {
+        keys_.Clear();
+        Shared().ClearKey();
+        key_ready_ = false;
+        harvest_tried_ = false;
+        last_harvest_tick_ = 0;
+        samples_.clear();
+        stats_.key_source = KeySource::None;
+    }
+}
+
 void Pipeline::Stop()
 {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -490,9 +530,11 @@ void Pipeline::Stop()
     userspace_mode_ = false;
     running_ = false;
     active_pid_ = 0;
+    bad_checksum_streak_ = 0;
     init_failures_ = 0;
     init_disabled_ = false;
     next_init_tick_ = 0;
+    stats_.capture_userspace = false;
     stats_.last_error[0] = '\0';
     stats_.state = PipelineState::Idle;
 }
@@ -500,7 +542,9 @@ void Pipeline::Stop()
 bool Pipeline::Running() const
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    return running_;
+    // v30: 用户态 AF_PACKET 模式下 running_ 为 false，必须同时检查 userspace_mode_，
+    // 否则关闭 config.udp_decrypt 时 Stop() 永不被调用，导致原始套接字泄露。
+    return running_ || userspace_mode_;
 }
 
 PipelineStats Pipeline::GetStats() const

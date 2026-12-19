@@ -137,6 +137,7 @@ std::atomic<bool> g_objectsScanRunning{false};
 std::atomic<long long> g_objectsScanLastMs{0};
 std::atomic<long long> g_worldValidateMs{0};
 std::atomic<bool> g_worldValidating{false};
+std::atomic<uint64_t> g_gameSessionGen{1};
 std::atomic<int> g_worldSlotFailStreak{0};
 
 long long SteadyNowMs()
@@ -215,12 +216,19 @@ void StartWorldScan(pid_t pid, uintptr_t ue4)
              static_cast<int>(pid),
              static_cast<unsigned long long>(ue4));
 
-    std::thread worker([pid, ue4]() {
+    const uint64_t sessionGen = g_gameSessionGen.load(std::memory_order_acquire);
+    std::thread worker([pid, ue4, sessionGen]() {
         qingqingliyuan::WorldSlot hits[8]{};
         uintptr_t moduleEnd = 0;
         char detail[512]{};
         const int count = qingqingliyuan::FindGWorldSlots(pid, ue4, hits, 8, &moduleEnd,
                                                 detail, sizeof(detail), &g_worldDirect);
+        if (g_gameSessionGen.load(std::memory_order_acquire) != sessionGen)
+        {
+            g_worldScanLastMs.store(SteadyNowMs());
+            g_worldScanRunning.store(false);
+            return;
+        }
         if (count > 0)
         {
             EMU_LOGI("world-scan HIT: %s", detail);
@@ -276,12 +284,13 @@ bool StartObjectsScan(pid_t pid, uintptr_t ue4)
         return false;
 
     const uintptr_t arrayOffset = Offset::Module::GUObject;
+    const uint64_t sessionGen = g_gameSessionGen.load(std::memory_order_acquire);
     EMU_LOGI("GObjects 枚举启动: pid=%d libUE4=0x%llX UObjectArray=0x%llX（后台线程）",
              static_cast<int>(pid),
              static_cast<unsigned long long>(ue4),
              static_cast<unsigned long long>(arrayOffset));
 
-    std::thread worker([pid, ue4, arrayOffset]() {
+    std::thread worker([pid, ue4, arrayOffset, sessionGen]() {
         char detail[512]{};
         uintptr_t world = 0;
         if (arrayOffset != 0)
@@ -294,14 +303,24 @@ bool StartObjectsScan(pid_t pid, uintptr_t ue4)
             std::snprintf(detail, sizeof(detail), "UObjectArray 偏移为 0");
         }
 
+        if (g_gameSessionGen.load(std::memory_order_acquire) != sessionGen)
+        {
+            g_objectsScanLastMs.store(SteadyNowMs());
+            g_objectsScanRunning.store(false);
+            return;
+        }
+
         char check[256]{};
         if (world != 0 &&
             qingqingliyuan::ValidateWorld(pid, world, ue4, ue4 + 0x40000000ULL,
                                 check, sizeof(check)))
         {
             EMU_LOGI("objects-scan HIT: %s | %s", detail, check);
-            g_worldDirect.store(world);
-            g_worldValidateMs.store(SteadyNowMs());
+            if (g_gameSessionGen.load(std::memory_order_acquire) == sessionGen)
+            {
+                g_worldDirect.store(world);
+                g_worldValidateMs.store(SteadyNowMs());
+            }
         }
         else
         {
@@ -310,11 +329,19 @@ bool StartObjectsScan(pid_t pid, uintptr_t ue4)
                          static_cast<unsigned long long>(world), check);
             else
                 EMU_LOGW("objects-scan MISS: %s", detail);
-            // v13：GObjects 没找到活 World 时，用 Actor.Outer 反查一次。
+            // v13/v30：GObjects 没找到活 World 时，显式传入 pid/ue4/namePool 反查一次
+            // （修复冷启动 init_game 尚未写入全局 game_pid/libUE4/GName 时永远报未就绪的 bug）。
             char recoverDetail[256]{};
             const uintptr_t recovered =
-                DFMEspRuntime::RecoverWorldViaObjects(recoverDetail,
-                                                      sizeof(recoverDetail));
+                DFMEspRuntime::RecoverWorldViaObjects(
+                    pid, ue4, ue4 + Offset::Module::GName,
+                    recoverDetail, sizeof(recoverDetail));
+            if (g_gameSessionGen.load(std::memory_order_acquire) != sessionGen)
+            {
+                g_objectsScanLastMs.store(SteadyNowMs());
+                g_objectsScanRunning.store(false);
+                return;
+            }
             char recoverCheck[192]{};
             if (recovered != 0 &&
                 qingqingliyuan::ValidateWorld(pid, recovered, ue4, ue4 + 0x40000000ULL,
@@ -367,32 +394,36 @@ uintptr_t game_world()
     if (now - g_worldValidateMs.load() < 1000)
         return world;
 
-    // v29: 校验下沉到后台线程，渲染线程不再每秒同步做驱动读
+    // v29/v30: 校验下沉到后台线程，并绑定 g_gameSessionGen 防止进程切换后旧线程误作废或用旧 PID 重扫
     if (!g_worldValidating.exchange(true))
     {
         const pid_t pid = game_pid;
         const uintptr_t ue4 = libUE4;
-        std::thread([pid, ue4, world]() {
+        const uint64_t sessionGen = g_gameSessionGen.load(std::memory_order_acquire);
+        std::thread([pid, ue4, world, sessionGen]() {
             char detail[256]{};
             const bool ok = qingqingliyuan::ValidateWorld(
                 pid, world, ue4, ue4 + 0x40000000ULL, detail, sizeof(detail));
             const long long doneMs = SteadyNowMs();
-            if (ok)
+            if (g_gameSessionGen.load(std::memory_order_acquire) == sessionGen)
             {
-                if (g_worldDirect.load() == world)
-                    g_worldValidateMs.store(doneMs);
-            }
-            else
-            {
-                uintptr_t expected = world;
-                if (g_worldDirect.compare_exchange_strong(expected, 0))
+                if (ok)
                 {
-                    EMU_LOGW("game_world(后台) 校验失败，作废指针: %s", detail);
-                    if (!g_objectsScanRunning.load() &&
-                        doneMs - g_objectsScanLastMs.load() >= 4000)
+                    if (g_worldDirect.load() == world)
+                        g_worldValidateMs.store(doneMs);
+                }
+                else
+                {
+                    uintptr_t expected = world;
+                    if (g_worldDirect.compare_exchange_strong(expected, 0))
                     {
-                        EMU_LOGW("game_world 失效，触发后台重扫");
-                        StartObjectsScan(pid, ue4);
+                        EMU_LOGW("game_world(后台) 校验失败，作废指针: %s", detail);
+                        if (!g_objectsScanRunning.load() &&
+                            doneMs - g_objectsScanLastMs.load() >= 4000)
+                        {
+                            EMU_LOGW("game_world 失效，触发后台重扫");
+                            StartObjectsScan(pid, ue4);
+                        }
                     }
                 }
             }
@@ -419,6 +450,8 @@ void init_game()
     DFMEspRuntime::Reset();
     DFMPlayerEsp::Reset();
 
+    const pid_t prevPid = game_pid;
+    const uintptr_t prevUe4 = libUE4;
     game_pid = 0;
     libUE4 = 0;
     libtersafe = 0;
@@ -480,6 +513,14 @@ void init_game()
     // read_process 已经带目标 PID，不依赖当前 initialize 状态；
     // 这里同时初始化默认读写路径，兼容旧版 Paradise 驱动实现。
     driver->initialize(pid);
+
+    // v30: 仅当目标进程/基址确实变化时才递增会话代数并作废旧 world，
+    // 避免 init_game() 周期性重试等待后台扫描时误取消正在进行中的同类扫描。
+    if (prevPid != 0 && (prevPid != pid || prevUe4 != ue4))
+    {
+        g_gameSessionGen.fetch_add(1, std::memory_order_acq_rel);
+        g_worldDirect.store(0);
+    }
 
     const uintptr_t scannedOffset = g_worldScanOffset.load();
     if (scannedOffset != 0 && Offset::Module::GWorld != scannedOffset)
