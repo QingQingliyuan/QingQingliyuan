@@ -13,10 +13,12 @@
 #include <algorithm>
 #include <android/log.h>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cxxabi.h>
 #include <exception>
+#include <unistd.h>
 #include <unwind.h>
 
 #define QQLY_LOGI(...) \
@@ -113,19 +115,72 @@ int main()
         }
         else if (state == DriverState::NotLoaded)
         {
-            QQLY_LOGE("driver gate FAIL: 没检测到已刷入的内核驱动 "
-                      "(TwT /dev/TwT_driver 与 syscall 142 握手均未命中，DFM 也未加载)");
-            EMU_LOGE("driver gate FAIL: 没刷入驱动");
+            // v38: 不再硬退。旧逻辑在这里 return 2，窗口来不及创建，
+            // 表现就是「刷了驱动、点了没反应、没有悬浮窗」。
+            // 探测为 not-loaded 的常见原因：模块名带后缀（dfm61）、
+            // 本进程 /proc/self/fd 里还没有 anon_inode、142 未被 KO 接管。
+            // 这些都不该让界面起不来 —— 改成按 proc-mem 继续，并打印探测细节。
+            QQLY_LOGE("driver gate WARN: 未探测到内核驱动（TwT / DFM），"
+                      "按 proc-mem 继续运行");
+            EMU_LOGW("driver gate WARN: not-loaded, continuing with proc-mem");
+            {
+                const bool devTwt = ::access("/dev/TwT_driver", F_OK) == 0;
+                const bool devTwtShort = ::access("/dev/TWT", F_OK) == 0;
+                const bool sysDfm = ::access("/sys/module/dfm", F_OK) == 0;
+                char hits[256] = {};
+                std::size_t used = 0;
+                int total = 0;
+                FILE *mods = std::fopen("/proc/modules", "r");
+                if (mods != nullptr)
+                {
+                    char line[512]{};
+                    while (std::fgets(line, sizeof(line), mods) != nullptr)
+                    {
+                        ++total;
+                        bool match = false;
+                        for (const char *p = line; *p != '\0'; ++p)
+                        {
+                            if (std::tolower(static_cast<unsigned char>(p[0])) == 't' &&
+                                std::tolower(static_cast<unsigned char>(p[1])) == 'w' &&
+                                std::tolower(static_cast<unsigned char>(p[2])) == 't')
+                            {
+                                match = true;
+                                break;
+                            }
+                            if (std::tolower(static_cast<unsigned char>(p[0])) == 'd' &&
+                                std::tolower(static_cast<unsigned char>(p[1])) == 'f' &&
+                                std::tolower(static_cast<unsigned char>(p[2])) == 'm')
+                            {
+                                match = true;
+                                break;
+                            }
+                        }
+                        if (!match)
+                            continue;
+                        std::size_t n = 0;
+                        while (line[n] != '\0' && line[n] != ' ' && line[n] != '\t')
+                            ++n;
+                        if (n == 0 || used + n + 2 >= sizeof(hits))
+                            continue;
+                        if (used != 0)
+                            hits[used++] = ',';
+                        std::memcpy(hits + used, line, n);
+                        used += n;
+                        hits[used] = '\0';
+                    }
+                    std::fclose(mods);
+                }
+                EMU_LOGW("driver probe detail: /dev/TwT_driver=%d /dev/TWT=%d "
+                         "/sys/module/dfm=%d modules(all=%d twt/dfm=[%s])",
+                         devTwt ? 1 : 0, devTwtShort ? 1 : 0, sysDfm ? 1 : 0,
+                         total, used != 0 ? hits : "none");
+            }
             std::fprintf(stderr,
-                "\n[QingQingliyuan] 没检测到已刷入的内核驱动（TwT / DFM），退出。\n"
-                "  请先刷入 TwT 驱动（或 insmod dfm61.ko），并确保以 root 权限运行。\n"
+                "\n[QingQingliyuan] 警告：没探测到内核驱动（TwT / DFM），"
+                "本次按 proc-mem 运行（解密可能无效）。\n"
                 "  检查：cat /proc/modules | grep -iE 'twt|dfm' 或 ls -l /dev/TwT_driver\n"
-                "  强制指定后端：export QQLY_DRIVER_MODE=twt（或 dfm / proc）\n"
-                "  仅调试可跳过门禁：export QQLY_SKIP_DRIVER_GATE=1\n\n");
+                "  强制指定后端：export QQLY_DRIVER_MODE=twt（或 dfm / proc）\n\n");
             std::fflush(stderr);
-            delete driver;
-            driver = nullptr;
-            return 2;
         }
         else if (state == DriverState::ModuleOnly)
         {

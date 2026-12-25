@@ -245,11 +245,36 @@ bool CheckModulesList(const char *const *names, std::size_t count)
     bool hit = false;
     while (!hit && std::fgets(line, sizeof(line), modules) != nullptr)
     {
+        // 取第一列模块名。内核里的名字常是 dfm61 / twt_driver 这类带后缀的，
+        // 旧实现要求「名字后紧跟空格」，dfm61 直接被漏判 —— 于是刷了驱动
+        // 仍然报 not-loaded，界面根本起不来。现在按前缀（忽略大小写）匹配。
+        char token[64]{};
+        std::size_t n = 0;
+        while (n + 1 < sizeof(token) && line[n] != '\0' && line[n] != ' ' &&
+               line[n] != '\t' && line[n] != '\n')
+        {
+            token[n] = line[n];
+            ++n;
+        }
+        token[n] = '\0';
+        if (n == 0)
+            continue;
         for (std::size_t i = 0; i < count; ++i)
         {
             const std::size_t len = std::strlen(names[i]);
-            if (std::strncmp(line, names[i], len) == 0 &&
-                (line[len] == ' ' || line[len] == '\t'))
+            if (len == 0 || n < len)
+                continue;
+            bool prefix = true;
+            for (std::size_t k = 0; k < len; ++k)
+            {
+                if (std::tolower(static_cast<unsigned char>(token[k])) !=
+                    std::tolower(static_cast<unsigned char>(names[i][k])))
+                {
+                    prefix = false;
+                    break;
+                }
+            }
+            if (prefix)
             {
                 hit = true;
                 break;
