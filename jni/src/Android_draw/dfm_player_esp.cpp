@@ -265,6 +265,76 @@ uint64_t g_repEncryptedSeen = 0;
         return true;
     }
 
+    // v36: 普通坐标解密的密文门禁。
+    // USceneComponent 的三处坐标副本各自带一个 FEncHandler：
+    //   +0x220 ComponentToWorld.Translation -> handler +0x238
+    //   +0x148 FEncVector                   -> handler +0x154
+    //   +0x160 副本                         -> handler +0x16C
+    // uint16 Index == 0xFFFF 才是明文。以前只有 RepMovement 看了 Index，
+    // mesh/root 完全没看，密文三个 float 被当世界坐标直接送进 W2S，
+    // 表现就是「框有、位置全对不上或全挤在地图中心」。
+    // 单个站点读到非 0xFFFF 有可能只是那 2 字节不是 handler，
+    // 所以要求至少 2 个站点同时命中才判定密文。
+    // 判据必须是完整 FEncHandler（4 字节），而不是「低 16 位不是 0xFFFF」。
+    // 实测 component dump（emu_component 0x714C584720）：
+    //   +0x154 = 66 00 01 07 -> Index=0x0066 bEncrypted=1 flags=0x07  (真 handler)
+    //   +0x238 = 04 00 01 0F -> Index=0x0004 bEncrypted=1 flags=0x0F  (真 handler)
+    //   +0x16C = EC 44 31 43 -> 不是 handler（落在坐标尾巴上）
+    // 只看 Index != 0xFFFF 会让 +0x16C 恒真，明文组件被误判成密文后
+    // 整帧坐标被丢干净，表现成「开了坐标解密反而一个框都没有」。
+    // 现在要求 Index != 0xFFFF 且 bEncrypted == 1，两处同时命中才算密文。
+    int CountEncryptedSites(uintptr_t component)
+    {
+        if (!driver || !IsPointer(component))
+            return 0;
+        struct EncHandlerBytes
+        {
+            uint16_t index;
+            int8_t bEncrypted;
+            uint8_t flags;
+        };
+        static_assert(sizeof(EncHandlerBytes) == 4, "FEncHandler 必须是 4 字节");
+        static constexpr uintptr_t kHandlerOffsets[] = {0x238, 0x154, 0x16C};
+        int hits = 0;
+        for (uintptr_t offset : kHandlerOffsets)
+        {
+            EncHandlerBytes handler{};
+            if (!driver->read(component + offset, &handler, sizeof(handler)))
+                continue;
+            if (handler.index != 0xFFFF && handler.bEncrypted == 1)
+                ++hits;
+        }
+        return hits;
+    }
+
+    // 每个 component 30 s 最多一行：密文 component 会让整帧框全错位，
+    // 日志里必须能看出是哪个组件被判成密文，否则无从排查。
+    std::unordered_map<uintptr_t, uint64_t> g_componentCipherSeen;
+    void MaybeLogComponentCipher(uintptr_t actor, uintptr_t component, const char *tag)
+    {
+        constexpr uint64_t kIntervalMs = 30000;
+        constexpr size_t kLimit = 256;
+        const uint64_t now = RepMonoMs();
+        auto it = g_componentCipherSeen.find(component);
+        if (it != g_componentCipherSeen.end())
+        {
+            if (now - it->second < kIntervalMs)
+                return;
+            it->second = now;
+        }
+        else
+        {
+            if (g_componentCipherSeen.size() >= kLimit)
+                g_componentCipherSeen.clear();
+            g_componentCipherSeen.emplace(component, now);
+        }
+        std::printf("[enc] %s actor=0x%llX component=0x%llX FEncHandler 命中 2+ 处"
+                    "（bEncrypted=1，密文；已从普通坐标解密剔除）\n",
+                    tag,
+                    static_cast<unsigned long long>(actor),
+                    static_cast<unsigned long long>(component));
+    }
+
     // v26「坐标解密」= 候选矩阵挑选（A/B 已删）：
     //   1) RepMovement / Mesh / Root 三个候选；
     //   2) 有历史位置时按时间连续性选，没有历史时按离相机最近选；
@@ -1048,8 +1118,13 @@ uint64_t g_repEncryptedSeen = 0;
             meshTransformOk = false;
         // v14：世界坐标只看平移是否合理。四元数/缩放被改写时 basis 会失败，
         // 但 Translation 仍然是引擎算好的世界坐标，不该跟着一起丢。
+        // v36: 但密文必须丢 —— 先看 FEncHandler，再看平移。
+        const int meshCipherSites = meshReadOk ? CountEncryptedSites(mesh) : 0;
+        const bool meshCipher = meshCipherSites >= 2;
+        if (meshCipher)
+            MaybeLogComponentCipher(actor, mesh, "mesh");
         const bool meshTranslationOk =
-            meshReadOk && IsWorldVector(component.Translation);
+            meshReadOk && !meshCipher && IsWorldVector(component.Translation);
         const bool meshPositionOk = meshTransformOk && meshTranslationOk;
         g_coordinateDiagnostics.mesh.valid += meshPositionOk;
         if (meshTranslationOk)
@@ -1072,12 +1147,17 @@ uint64_t g_repEncryptedSeen = 0;
             driver->read(root + Offset::Component::Transform,
                 &rootTransform, sizeof(rootTransform));
         g_coordinateDiagnostics.root.readOk += rootReadOk;
+        // v36: root 侧同样的密文门禁（声明必须在 rootReadOk 之后）。
+        const int rootCipherSites = rootReadOk ? CountEncryptedSites(root) : 0;
+        const bool rootCipher = rootCipherSites >= 2;
+        if (rootCipher)
+            MaybeLogComponentCipher(actor, root, "root");
         const bool rootTransformBasisOk =
             rootReadOk &&
             IsFiniteTransformBasis(rootTransform);
 
         const bool rootTranslationOk =
-            rootReadOk && IsWorldVector(rootTransform.Translation);
+            rootReadOk && !rootCipher && IsWorldVector(rootTransform.Translation);
         const bool rootTransformPositionOk =
             rootTransformBasisOk &&
             rootTranslationOk;

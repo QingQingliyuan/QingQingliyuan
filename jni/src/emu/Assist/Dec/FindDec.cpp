@@ -885,6 +885,7 @@ namespace coord_dec {
 		hash_end_madd = 0;
 		index_offset = 0;
 		pool_ptr_offset = 0;
+		last_error.clear();
 
 
 		finder f;
@@ -894,6 +895,7 @@ namespace coord_dec {
 		// before reaching the first executable return path.
 		entry = binary_.create_method("entry", entry_address, f, 20000);
 		if (!entry) {
+			last_error = "create_method(20000) failed: 入口不在可执行窗口，或首条 ret 超出 20000 条指令";
 			std::cout << "creat method entry failed" << std::endl;
 			return -1;
 		}
@@ -914,6 +916,7 @@ namespace coord_dec {
 		}
 
 		if (!analyze_hash_binary_search()) {
+			last_error = "hash_binary_search failed: MADD/SMADDL + STP/STR[sp] 链未闭合（二分查找块或 pool 指针未定位）";
 			std::cout << "analyze hash binary search failed" << std::endl;
 			return -1;
 		}
@@ -922,10 +925,12 @@ namespace coord_dec {
 
 
 		if (!analyze_index_calc()) {
+			last_error = "index_calc failed: ring stride 48 / pool 载入 / ring index 表达式关系不唯一（版本结构变了）";
 			std::cout << "analyze index calc failed" << std::endl;
 			return -1;
 		}
 		if (!patch()) {
+			last_error = "patch failed: 未找到可替换的 blr/svc 指令（入口函数形态不同）";
 			std::cout << "patch failed" << std::endl;
 			return -1;
 		}
@@ -961,4 +966,3 @@ namespace coord_dec {
 		return 0;
 	}
 }
-

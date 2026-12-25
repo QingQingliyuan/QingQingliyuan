@@ -55,6 +55,9 @@ namespace coord_dec {
         std::vector<param> mem_param_list;
         int64_t index_offset = 0;
         int32_t pool_ptr_offset = 0;
+        // v36: find_dec 失败时说明断在哪一级（create_method / 二分查找 /
+        // index_calc / patch），直接写进 dec.txt 与主日志，不再只有一行 madd=N。
+        std::string last_error;
 
         uint32_t get_ring_offset() {
             return ring_offset;

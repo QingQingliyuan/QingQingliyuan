@@ -527,7 +527,14 @@ int paradise_driver::install_twt_fd(bool &owned_out)
     }
 
     // 3) aarch64 TwT 握手 svc #0 (142, 0x114514, 0x1919810, 0x2778, &fd)
-    //    对齐 kernel.h MY_CALL；原生 sys_reboot 见 magic1!=0xfee1dead 返回 -EINVAL。
+    //    对齐 kernel.h MY_CALL。v36: 必须先过 RebootSyscallHooked() 探针。
+    //    旧实现无条件发：KO 没挂钩时 142 落到厂商 reboot 实现，部分内核
+    //    不校验 magic 直接重启整机 —— 「进内核模式就重启」的根因之一。
+    if (!RebootSyscallHooked())
+    {
+        DRIVER_LOGW("TwT handshake skipped: reboot syscall 142 not hooked by KO");
+        return -1;
+    }
     handle = InjectTwtDriverFd();
     if (handle >= 0)
     {
@@ -1220,7 +1227,10 @@ bool paradise_driver::udp_capture_init(pid_t target_pid, uint32_t queue_bytes,
             twt_udp_enabled_ = false;
         }
 
-        if (twt_udp_.Enable(target_pid))
+        // v36: 「仅 TwT」是用户显式选择，允许走 reboot 号 syscall 握手；
+        // 握手内部另有 TwtSyscallHooked() 探针 + QQLY_TWT_HANDSHAKE=1 双重门禁，
+        // 未挂钩的内核上只会返回 ENOSYS，不会再落到厂商 reboot 实现。
+        if (twt_udp_.Enable(target_pid, 0, 0, true))
         {
             twt_udp_pid_ = target_pid;
             twt_udp_enabled_ = true;
@@ -1243,8 +1253,9 @@ bool paradise_driver::udp_capture_init(pid_t target_pid, uint32_t queue_bytes,
                         twt_udp_probe_errno_);
             return false;
         }
-        DRIVER_LOGI("UDP capture auto: no DFM fd, probing TwT");
-        if (twt_udp_.Enable(target_pid))
+        DRIVER_LOGI("UDP capture auto: no DFM fd, probing TwT (no handshake)");
+        // v36: auto 后端永不发 reboot 号 syscall，只用 /proc/self/fd 与 /dev。
+        if (twt_udp_.Enable(target_pid, 0, 0, false))
         {
             twt_udp_pid_ = target_pid;
             twt_udp_enabled_ = true;

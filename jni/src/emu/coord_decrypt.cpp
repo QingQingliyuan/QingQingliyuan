@@ -981,14 +981,22 @@ bool TryInitFromBridge(uint64_t context, uint64_t entry, uint64_t component)
 					static_cast<unsigned long long>(methodSize),
 					methodInsns,
 					maddCount);
+		// v36: find_dec 断在哪一级（create_method / hash_binary_search /
+		// index_calc / patch）必须落到日志。旧实现只打 size/madd，
+		// 面板只有一句「外部模拟失败」，等于没给排查信息。
+		const char *findDecReason =
+			g_findDec.last_error.empty() ? "unknown" : g_findDec.last_error.c_str();
+		std::printf("[bridge] find_dec reason: %s\n", findDecReason);
+		AppendEvidenceLine("[stage] find_dec reason=%s", findDecReason);
 		AppendEvidenceLine("[stage] find_dec analysis=0x%llX end=0x%llX size=0x%llX insns=%u madd=%u",
 						   static_cast<unsigned long long>(analysisEntry),
 						   static_cast<unsigned long long>(methodEnd),
 						   static_cast<unsigned long long>(methodSize),
 						   methodInsns,
 						   maddCount);
-		emu::SetLastError("外部模拟：find_dec 失败 size=0x%llX madd=%u",
-						  static_cast<unsigned long long>(methodSize),
+		// 面板状态行只有 160 字节，中文原因会被截断；这里给短结论，
+		// 完整原因看 QingQingliyuan_emu.log 与 dec.txt 的 find_dec reason 行。
+		emu::SetLastError("外部模拟：find_dec 失败 madd=%u，原因见日志 find_dec reason",
 						  maddCount);
 		if (g_evidenceCandidates < 6)
 		{

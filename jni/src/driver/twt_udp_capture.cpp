@@ -1,6 +1,7 @@
 #include "driver/twt_udp_capture.h"
 
 #include <android/log.h>
+#include <atomic>
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
@@ -130,16 +131,19 @@ void UdpCapture::AttachBorrowedFd(int borrowed_fd)
     stats_.opened = true;
 }
 
-int UdpCapture::OpenLocked()
+int UdpCapture::OpenLocked(bool allowHandshake)
 {
     if (fd_ >= 0)
         return fd_;
 
-    // v31: 三层安全获取 TwT fd（对齐 kernel.h / twt_client.cpp）：
+    // v35: 三层获取 TwT fd，第 3 层（reboot 号 syscall 握手）默认关闭。
     //   1) /proc/self/fd 复用已存在的 anon_inode:TwT_driver
     //   2) 直接 open("/dev/TwT_driver") / open("/dev/TWT")
-    //   3) aarch64 TwT 握手 svc #0 (142, 0x114514, 0x1919810, 0x2778, &fd)
-    //      （原生 sys_reboot 对 magic1 != 0xfee1dead 立即返回 -EINVAL，不会重启）
+    //   3) aarch64 握手 svc #0 (142, 0x114514, 0x1919810, 0x2778, &fd)
+    //      只有 allowHandshake 为真、且 QQLY_TWT_HANDSHAKE=1 才发。
+    // 旧实现第 3 层无条件执行：KO 没挂钩时 142 落到厂商 reboot 实现，
+    // 部分内核对 magic2 不做校验，于是「点开内核抓包」直接重启整机。
+    // 现在默认路径一个 syscall 都不发，拿不到 fd 就回落用户态 AF_PACKET。
     int out_fd = FindDriverFd();
     if (out_fd >= 0)
     {
@@ -164,6 +168,33 @@ int UdpCapture::OpenLocked()
         }
     }
 
+    // ---- 第 3 层：reboot 号 syscall 握手（默认禁止） ----
+    // 必须同时满足三个条件才发：
+    //   a) 调用方显式允许（allowHandshake，仅「仅 TwT」后端传 true）
+    //   b) TwtSyscallHooked() 探针确认该 syscall 已被 KO 接管
+    //   c) 环境变量 QQLY_TWT_HANDSHAKE=1 二次确认
+    // 只满足 a 不满足 b，就等于对未挂钩的原生 reboot 发魔术参数 ——
+    // 那正是「点开内核抓包就重启」的来源。
+    if (!allowHandshake)
+    {
+        stats_.last_errno = ENODEV;
+        LOGE("TwT fd unavailable; handshake disabled (allowHandshake=0)");
+        return -1;
+    }
+    if (!TwtSyscallHooked())
+    {
+        stats_.last_errno = ENOSYS;
+        LOGE("TwT handshake skipped: reboot syscall not hooked by KO");
+        return -1;
+    }
+    const char *const handshakeEnv = getenv("QQLY_TWT_HANDSHAKE");
+    if (handshakeEnv == nullptr || strcmp(handshakeEnv, "1") != 0)
+    {
+        stats_.last_errno = ENOSYS;
+        LOGE("TwT handshake skipped: set QQLY_TWT_HANDSHAKE=1 to opt in");
+        return -1;
+    }
+
     out_fd = InjectTwtFd();
     if (out_fd >= 0)
     {
@@ -182,7 +213,28 @@ int UdpCapture::OpenLocked()
 bool UdpCapture::Open()
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    return OpenLocked() >= 0;
+    // v35: Open() 是旧的无条件入口，永久禁止握手。
+    return OpenLocked(false) >= 0;
+}
+
+bool UdpCapture::OpenWithoutHandshake()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return OpenLocked(false) >= 0;
+}
+
+bool TwtSyscallHooked()
+{
+    // 与 driver.cpp 的 RebootSyscallHooked() 同判据：KO 的 reboot_handler_pre
+    // 无条件 return 0；未挂钩时原生 reboot 因 magic1 != 0xfee1dead 返回 -EINVAL。
+    // 只有返回 0 才说明该 syscall 已被接管，可以安全发魔术参数。
+#if defined(__aarch64__)
+    errno = 0;
+    const long rc = ::syscall(__NR_reboot, 0UL, 0UL, 0UL, nullptr);
+    return rc == 0;
+#else
+    return false;
+#endif
 }
 
 bool UdpCapture::IsOpen() const
@@ -222,10 +274,11 @@ UdpCapture::~UdpCapture()
     Close();
 }
 
-bool UdpCapture::Enable(pid_t target_pid, uint16_t min_payload, uint16_t max_payload)
+bool UdpCapture::Enable(pid_t target_pid, uint16_t min_payload, uint16_t max_payload,
+                        bool allow_handshake)
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (OpenLocked() < 0)
+    if (OpenLocked(allow_handshake) < 0)
         return false;
     if (target_pid <= 0)
     {

@@ -695,6 +695,18 @@ void SetLastError(const char *format, ...)
 	va_start(args, format);
 	std::vsnprintf(g_lastError, sizeof(g_lastError), format, args);
 	va_end(args);
+	// v36: 错误同时落主日志（同一句话 30 s 内只记一次）。
+	// 旧实现只改面板状态行，日志里查不到「外部模拟为什么失败」，
+	// 只能去 /sdcard/QingQingliyuan_dec.txt 的 [stage] 行逐条倒推。
+	static uint64_t lastLogMs = 0;
+	static char lastLogged[160] = {};
+	const uint64_t now = NowMs();
+	if (std::strcmp(lastLogged, g_lastError) != 0 || now - lastLogMs >= 30000)
+	{
+		lastLogMs = now;
+		std::snprintf(lastLogged, sizeof(lastLogged), "%s", g_lastError);
+		EMU_LOGW("emu error: %s", g_lastError);
+	}
 }
 
 void Tick(pid_t pid, uintptr_t libUE4)

@@ -156,6 +156,9 @@ public:
 
     // 打开 TwT 设备。已打开则直接返回 true。
     bool Open();
+    // v35: 只复用 /proc/self/fd 与 /dev 节点，绝不发 reboot 号 syscall。
+    // 自动后端（backend==0）必须走这条，避免未挂钩时触发厂商 reboot 路径。
+    bool OpenWithoutHandshake();
     // 借用上层 paradise_driver 已打开的 TwT fd（不接管 close 生命周期）。
     void AttachBorrowedFd(int borrowed_fd);
     bool IsOpen() const;
@@ -164,7 +167,13 @@ public:
     int  Handle() const;
 
     // 开始抓包。pid 用来取 uid；min/max_payload 为长度过滤（0=默认）。
-    bool Enable(pid_t target_pid, uint16_t min_payload = 0, uint16_t max_payload = 0);
+    // v35: allow_handshake 默认 false。只有用户显式选「仅 TwT」才允许走
+    // reboot 号 syscall 安装 fd（且还要先过 TwtSyscallHooked() 门禁）；
+    // 自动后端一律只用 /proc/self/fd 与 /dev 节点。旧实现无条件握手，
+    // 未挂钩时等价于直接对厂商 reboot 实现发魔术参数，表现为
+    // 「点开内核抓包就重启」。
+    bool Enable(pid_t target_pid, uint16_t min_payload = 0,
+                uint16_t max_payload = 0, bool allow_handshake = false);
 
     // 绑定到目标进程的某个 socket fd（精确匹配）。失败不影响 uid 粗匹配。
     bool BindFd(pid_t target_pid, int target_fd);
@@ -180,7 +189,9 @@ public:
     void  ResetStats();
 
 private:
-    int OpenLocked();
+    // v35: allowHandshake=false 时只用 /proc/self/fd 与 /dev 节点，
+    // 绝不发 reboot 号 syscall（未挂钩内核上会直接重启整机）。
+    int OpenLocked(bool allowHandshake);
 
     mutable std::mutex mutex_;
     int fd_ = -1;
@@ -190,5 +201,11 @@ private:
 
 // 进程内单例（与 driver 全局对象解耦，UDP 链路可独立启停）
 UdpCapture &Shared();
+
+// v35: reboot 号 syscall 是否已被 KO 接管。
+// 只有返回 true 才允许发 0x114514/0x1919810/0x2778 握手；
+// 未挂钩时原生 sys_reboot 走厂商实现，部分内核会直接重启整机。
+// driver.cpp 与 twt_udp_capture.cpp 共用这一份探针，禁止各写一套。
+bool TwtSyscallHooked();
 
 } // namespace qingqingliyuan::twt
