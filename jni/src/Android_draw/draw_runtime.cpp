@@ -16,10 +16,13 @@
 
 #include <algorithm>
 #include <android/log.h>
+#include <cctype>
+#include <cerrno>
 #include <cfloat>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <cmath>
@@ -27,6 +30,9 @@
 #include <vector>
 
 bool running_flag = true;
+bool g_menu_collapsed = false;
+ImVec2 g_fab_pos(0.0f, 0.0f);
+bool g_fab_pos_init = false;
 std::unique_ptr<AndroidImgui> graphics;
 ANativeWindow *window = nullptr;
 android::ANativeWindowCreator::DisplayInfo displayInfo;
@@ -150,7 +156,7 @@ void DrawTopBar(float fps)
         const float closeH = 36.0f;
         const float gap = 8.0f;
 
-        const float rightTotalW = fpsBadgeW + gap + pidBadgeW + gap + closeW;
+        const float rightTotalW = fpsBadgeW + gap + pidBadgeW + gap + closeW + gap + closeW;
         const float rightStartX = std::max(innerPos.x + 160.0f, innerPos.x + availW - rightTotalW);
         const float badgeY = innerPos.y + (availH - badgeH) * 0.5f;
         const float closeY = innerPos.y + (availH - closeH) * 0.5f;
@@ -162,6 +168,10 @@ void DrawTopBar(float fps)
         qqly::ui::Badge(pidBadge, pidColor);
 
         ImGui::SetCursorScreenPos(ImVec2(rightStartX + fpsBadgeW + gap + pidBadgeW + gap, closeY));
+        if (qqly::ui::GhostButton("—##topbar_min", ImVec2(closeW, closeH)))
+            g_menu_collapsed = true;
+
+        ImGui::SetCursorScreenPos(ImVec2(rightStartX + fpsBadgeW + gap + pidBadgeW + gap + closeW + gap, closeY));
         if (qqly::ui::GhostButton("x##topbar_close", ImVec2(closeW, closeH)))
             running_flag = false;
     }
@@ -246,6 +256,7 @@ void DrawTabOverview(float fps)
                       espStats.coordRootValid,
                       espStats.coordMeshValid);
         qqly::ui::KpiRow("世界坐标候选", buf);
+        qqly::ui::KpiRow("投影", DFMEspRuntime::ProjectionDiag());
 
         if (espStats.coordSuspect > 0)
         {
@@ -384,6 +395,52 @@ void DrawTabDecrypt()
 
             if (es.lastError[0] != '\0' && std::strcmp(es.lastError, "-") != 0)
                 qqly::ui::KpiRow("最近错误", es.lastError, &dangerCol);
+
+            static char emuHint[32]{};
+            static bool emuHintInvalid = false;
+            ImGui::Dummy(ImVec2(0.0f, 4.0f));
+            ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x * 0.68f, 160.0f));
+            if (ImGui::InputText("组件地址##emuhint", emuHint, sizeof(emuHint)))
+                emuHintInvalid = false;
+            if (qqly::ui::GhostButton("应用组件##emuhint"))
+            {
+                const char *p = emuHint;
+                while (*p != '\0' && std::isspace(static_cast<unsigned char>(*p)))
+                    ++p;
+                char *end = nullptr;
+                errno = 0;
+                const unsigned long long v = (*p != '\0') ? std::strtoull(p, &end, 16) : 0ULL;
+                if (end != nullptr)
+                {
+                    while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end)))
+                        ++end;
+                }
+                const bool valid =
+                    (*p != '\0') &&
+                    errno == 0 &&
+                    end != nullptr &&
+                    end != p &&
+                    *end == '\0' &&
+                    v >= 0x10000000ULL &&
+                    v <= 0x0000FFFFFFFFFFFFULL &&
+                    (v & 0x7ULL) == 0ULL;
+                if (valid)
+                {
+                    emuHintInvalid = false;
+                    emu::SetLastError("应用组件: 0x%llX", v);
+                    emu::SetComponentHint(static_cast<uint64_t>(v));
+                    emu::RetryNow();
+                }
+                else
+                {
+                    emuHintInvalid = true;
+                }
+            }
+            if (emuHintInvalid)
+            {
+                ImGui::SameLine(0.0f, 8.0f);
+                qqly::ui::Badge("地址无效", qqly::ui::Danger());
+            }
         }
         qqly::ui::EndCard();
     }
@@ -677,6 +734,10 @@ void DrawTabPlayer()
         qqly::ui::ToggleRow("装备", &config.equipment);
         qqly::ui::ToggleRow("屏外箭头", &config.outofscreen);
         qqly::ui::ToggleRow("重量", &config.weight);
+
+        static float fovScale = DFMEspRuntime::GetFovScale();
+        if (qqly::ui::SliderRowFloat("视野校准", &fovScale, 0.50f, 2.00f, "%.2f"))
+            DFMEspRuntime::SetFovScale(fovScale);
     }
     qqly::ui::EndCard();
 }
@@ -878,6 +939,76 @@ void Layout_tick_UI()
 {
     config.coordinate_mode = std::clamp(config.coordinate_mode, 0, 2);
 
+    if (g_menu_collapsed)
+    {
+        static bool s_fab_dragged = false;
+        if (!g_fab_pos_init)
+        {
+            g_fab_pos = ImVec2(
+                static_cast<float>(abs_ScreenX) - 120.0f,
+                static_cast<float>(abs_ScreenY) - 260.0f);
+            g_fab_pos_init = true;
+        }
+        const float maxX = std::max(0.0f, static_cast<float>(abs_ScreenX) - 80.0f);
+        const float minY = std::min(200.0f, std::max(0.0f, static_cast<float>(abs_ScreenY) - 80.0f));
+        const float maxY = std::max(minY, static_cast<float>(abs_ScreenY) - 80.0f);
+        g_fab_pos.x = std::clamp(g_fab_pos.x, 0.0f, maxX);
+        g_fab_pos.y = std::clamp(g_fab_pos.y, minY, maxY);
+
+        ImGui::SetNextWindowPos(g_fab_pos, ImGuiCond_Always);
+        ImGui::SetNextWindowSize(ImVec2(0.0f, 0.0f));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(2.0f, 2.0f));
+        const ImGuiWindowFlags fabFlags =
+            ImGuiWindowFlags_NoTitleBar |
+            ImGuiWindowFlags_NoResize |
+            ImGuiWindowFlags_NoScrollbar |
+            ImGuiWindowFlags_NoScrollWithMouse |
+            ImGuiWindowFlags_NoBackground |
+            ImGuiWindowFlags_NoSavedSettings |
+            ImGuiWindowFlags_AlwaysAutoResize;
+        const bool fabOpen = ImGui::Begin("##qqly_fab", nullptr, fabFlags);
+        ImGui::PopStyleVar();
+        if (fabOpen)
+        {
+            const bool clicked = ImGui::InvisibleButton("##fab_hit", ImVec2(76.0f, 76.0f));
+            const ImVec2 bMin = ImGui::GetItemRectMin();
+            const ImVec2 bMax = ImGui::GetItemRectMax();
+
+            if (ImGui::IsItemActive() && ImGui::IsMouseDragging(0))
+            {
+                s_fab_dragged = true;
+                const ImVec2 delta = ImGui::GetIO().MouseDelta;
+                g_fab_pos.x += delta.x;
+                g_fab_pos.y += delta.y;
+                g_fab_pos.x = std::clamp(g_fab_pos.x, 0.0f, maxX);
+                g_fab_pos.y = std::clamp(g_fab_pos.y, minY, maxY);
+            }
+            else if (clicked)
+            {
+                if (!s_fab_dragged)
+                    g_menu_collapsed = false;
+                s_fab_dragged = false;
+            }
+            else if (!ImGui::IsItemActive() && !ImGui::IsMouseDown(0))
+            {
+                s_fab_dragged = false;
+            }
+
+            ImDrawList *dl = ImGui::GetWindowDrawList();
+            dl->AddRectFilled(bMin, bMax, ImGui::GetColorU32(qqly::ui::CardBg()), 14.0f);
+            dl->AddRect(bMin, bMax, ImGui::GetColorU32(qqly::ui::BorderColor()), 14.0f, 0, 1.0f);
+            const char *fabLabel = "菜单";
+            const ImVec2 textSize = ImGui::CalcTextSize(fabLabel);
+            const ImVec2 textPos(
+                bMin.x + (76.0f - textSize.x) * 0.5f,
+                bMin.y + (76.0f - textSize.y) * 0.5f);
+            dl->AddText(textPos, ImGui::GetColorU32(qqly::ui::Accent()), fabLabel);
+            g_window = ImGui::GetCurrentWindow();
+        }
+        ImGui::End();
+        return;
+    }
+
     ImGui::SetNextWindowSizeConstraints(
         ImVec2(480.0f, 560.0f),
         ImVec2(FLT_MAX, FLT_MAX));
@@ -1060,11 +1191,14 @@ void DrawWatermark(ImDrawList *draw)
     }
 
     // 计算文本块外接框，先绘制圆角半透明底板与 1px 描边
+    // v33: 行距必须按实际字体行高算。v32 写死 22px，而 27px 字体行高约 33px，
+    // 真机上四行会互相压叠；这里改成从最底一行向上按 lineStep 堆叠。
     const float baseX = 168.0f;
+    const float lineStep = ImGui::GetTextLineHeight() + 4.0f;
     const float yTime = static_cast<float>(abs_ScreenY - 70);
-    const float yCounts = static_cast<float>(abs_ScreenY - 92);
-    const float yCoord = static_cast<float>(abs_ScreenY - 114);
-    const float yFourth = static_cast<float>(abs_ScreenY - 136);
+    const float yCounts = yTime - lineStep;
+    const float yCoord = yCounts - lineStep;
+    const float yFourth = yCoord - lineStep;
 
     const ImVec2 szTime = ImGui::CalcTextSize(text);
     const ImVec2 szCounts = ImGui::CalcTextSize(counts);

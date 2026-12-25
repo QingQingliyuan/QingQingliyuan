@@ -8,6 +8,7 @@
 #include "config.h"
 #include "driver/driver.h"
 
+#include <cctype>
 #include <cerrno>
 #include <cmath>
 #include <cstdarg>
@@ -313,18 +314,55 @@ uint64_t LoadComponentHint()
 		FILE *file = std::fopen(path, "r");
 		if (!file)
 			continue;
-		char text[64]{};
+		char text[128]{};
 		const size_t n = std::fread(text, 1, sizeof(text) - 1, file);
 		std::fclose(file);
 		text[n] = '\0';
-		char *end = nullptr;
-		const unsigned long long value = std::strtoull(text, &end, 0);
-		if (end != text && value != 0)
+
+		char *start = text;
+		while (*start != '\0' && std::isspace(static_cast<unsigned char>(*start)))
+			++start;
+		size_t len = std::strlen(start);
+		while (len > 0 && std::isspace(static_cast<unsigned char>(start[len - 1])))
+			start[--len] = '\0';
+
+		if (len == 0)
 		{
-			EMU_LOGI("component hint from %s = 0x%llX", path, value);
-			return static_cast<uint64_t>(value);
+			EMU_LOGW("component hint file %s 为空，跳过", path);
+			continue;
 		}
-		EMU_LOGW("component hint file %s 存在但解析失败: \"%s\"", path, text);
+
+		const char *hexStart = start;
+		if (hexStart[0] == '0' && (hexStart[1] == 'x' || hexStart[1] == 'X'))
+			hexStart += 2;
+		if (*hexStart == '\0')
+		{
+			EMU_LOGW("component hint file %s 存在但解析失败: \"%s\"", path, start);
+			continue;
+		}
+
+		errno = 0;
+		char *end = nullptr;
+		const unsigned long long value = std::strtoull(hexStart, &end, 16);
+		if (errno != 0 || end == hexStart || *end != '\0')
+		{
+			EMU_LOGW("component hint file %s 存在但解析失败: \"%s\"", path, start);
+			continue;
+		}
+		if (value < 0x10000000ULL || value > 0x0000FFFFFFFFFFFFULL || (value & 0x7ULL) != 0ULL)
+		{
+			EMU_LOGW("component hint file %s 值越界或未 8 字节对齐: 0x%llX", path, value);
+			continue;
+		}
+
+		EMU_LOGI("component hint from %s = 0x%llX", path, value);
+		FILE *ev = std::fopen("/sdcard/QingQingliyuan_dec.txt", "a");
+		if (ev)
+		{
+			std::fprintf(ev, "[hint] path=%s value=0x%llX\n", path, value);
+			std::fclose(ev);
+		}
+		return static_cast<uint64_t>(value);
 	}
 	return 0;
 }
@@ -504,7 +542,7 @@ void RunDiscovery()
 			{
 				g_candidates = 0;
 				++g_scanFailStreak;
-				emu::SetLastError("scan: no bridge candidate (%s)", scan.message);
+				emu::SetLastError("外部模拟：手动兜底未扫到桥候选 (%s)", scan.message);
 				return;
 			}
 		}
@@ -519,7 +557,7 @@ void RunDiscovery()
 				EMU_LOGW("scan given up after %d empty rounds; 点「重新探测」可重试",
 						 g_scanFailStreak);
 			}
-			emu::SetLastError("scan: no bridge candidates (%s)", scan.message);
+			emu::SetLastError("外部模拟：未扫到桥候选 (%s)", scan.message);
 			return;
 		}
 	}
@@ -546,6 +584,7 @@ void RunDiscovery()
 	EMU_LOGI("probe start: base=0x%llX component=0x%llX",
 			 static_cast<unsigned long long>(g_base),
 			 static_cast<unsigned long long>(g_component));
+	emu::SetLastError("-");
 	const bool ok = CoordDecrypt::Probe(g_base, g_component);
 	g_probeOk = ok;
 
@@ -572,8 +611,12 @@ void RunDiscovery()
 
 	if (!ok)
 	{
-		emu::SetLastError("probe FAIL unicorn=%d params=%d", info.unicornReady ? 1 : 0,
-					 info.paramsReady ? 1 : 0);
+		if (std::strcmp(g_lastError, "-") == 0 || g_lastError[0] == '\0')
+		{
+			emu::SetLastError("外部模拟：Probe 失败 unicorn=%d params=%d",
+							  info.unicornReady ? 1 : 0,
+							  info.paramsReady ? 1 : 0);
+		}
 		EMU_LOGW("probe FAIL: 先看上面的 [bridge] 行，定位 FindDec/参数/Unicorn 哪一段断的");
 		return;
 	}
@@ -801,6 +844,28 @@ void RetryNow()
 	// v19: 不在渲染线程里 StopWorker()+join()，也不在这里拿 g_mutex。
 	// 后台线程可能在 Probe 里持有 g_mutex 几十秒，join 会把 UI 冻住
 	// （实测 fps 9.3）。这里只置标志，重置与重扫都由后台线程完成。
+	unsigned long long manualComponent = 0;
+	if (std::sscanf(g_lastError, "应用组件: 0x%llx", &manualComponent) == 1 &&
+		manualComponent >= 0x10000000ULL &&
+		manualComponent <= 0x0000FFFFFFFFFFFFULL &&
+		(manualComponent & 0x7ULL) == 0ULL)
+	{
+		g_component = static_cast<uint64_t>(manualComponent);
+		g_componentAuto = false;
+		g_plainLocked = false;
+		g_plainLockedComponent = 0;
+		g_plainSwapStreak = 0;
+		SaveComponentHint(g_component);
+		FILE *ev = std::fopen("/sdcard/QingQingliyuan_dec.txt", "a");
+		if (ev)
+		{
+			std::fprintf(ev, "[hint] path=ui_input value=0x%llX\n",
+						 static_cast<unsigned long long>(g_component));
+			std::fclose(ev);
+		}
+		EMU_LOGI("component manual override: 0x%llX",
+				 static_cast<unsigned long long>(g_component));
+	}
 	g_lastDiscoveryMs = 0;
 	g_lastScanLogMs = 0;
 	g_lastWaitLogMs = 0;

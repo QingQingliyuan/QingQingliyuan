@@ -1,6 +1,7 @@
 #include "coord_decrypt.h"
 
 #include "coord_driver_bridge.h"
+#include "emu_runtime.h"
 #include "Assistinclude/Dec/BridgeLocator.h"
 #include "Assistinclude/Dec/ExecuteDec.h"
 #include "Assistinclude/Dec/FindDec.h"
@@ -9,6 +10,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -20,8 +22,11 @@
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
+#include <sys/types.h>
 #include <unordered_map>
 #include <vector>
+
+extern pid_t game_pid;
 
 namespace
 {
@@ -204,6 +209,21 @@ constexpr const char *kEvidenceDisasmPath = "/sdcard/QingQingliyuan_dec.txt";
 int g_evidenceCandidates = 0;
 bool g_componentDumped = false;
 
+void AppendEvidenceLine(const char *format, ...)
+{
+	FILE *file = std::fopen(kEvidenceDisasmPath, "a");
+	if (!file)
+		return;
+	va_list args;
+	va_start(args, format);
+	std::vfprintf(file, format, args);
+	va_end(args);
+	std::fputc('\n', file);
+	std::fclose(file);
+}
+
+std::vector<uint64_t> BuildKeyOffsetCandidates(uint64_t component);
+
 uint64_t Untag(uint64_t value)
 {
 	return value & 0x00FFFFFFFFFFFFFFULL;
@@ -332,11 +352,25 @@ void CloseDecryptLocked()
 	g_encCipherSeen.clear();
 }
 
-void DumpComponentOnce(uint64_t component, uint64_t keyOffset)
+void DumpComponentOnce(uint64_t component)
 {
 	if (g_componentDumped || !IsPointer(component))
 		return;
 	g_componentDumped = true;
+
+	const std::vector<uint64_t> candidates = BuildKeyOffsetCandidates(component);
+	std::string candList;
+	const size_t showCount = std::min<size_t>(candidates.size(), 16);
+	for (size_t i = 0; i < showCount; ++i)
+	{
+		char item[24]{};
+		std::snprintf(item, sizeof(item), "%s0x%llX",
+					  i == 0 ? "" : ",",
+					  static_cast<unsigned long long>(candidates[i]));
+		candList += item;
+	}
+	if (candidates.size() > showCount)
+		candList += ",...";
 
 	// v18: 加宽到 0x600 并追加 8 字节槽解读，key 候选不再靠猜。
 	uint8_t buffer[0x600]{};
@@ -346,9 +380,9 @@ void DumpComponentOnce(uint64_t component, uint64_t keyOffset)
 	if (!dump)
 		return;
 	std::fprintf(dump,
-				 "\n=== component 0x%llX  (+0x0..+0x400, keyOffset candidate 0x%llX) ===\n",
+				 "\n=== component 0x%llX  (+0x0..+0x600, keyOffset candidates: %s) ===\n",
 				 static_cast<unsigned long long>(component),
-				 static_cast<unsigned long long>(keyOffset));
+				 candList.empty() ? "none" : candList.c_str());
 	for (size_t offset = 0; offset < sizeof(buffer); offset += 16)
 	{
 		std::fprintf(dump, "0x%04zX:", offset);
@@ -712,7 +746,7 @@ bool ResolveMemoryParam(coord_dec::param &param, std::string *detail)
 	return fail("chain-end", param.offset.size(), pointer);
 }
 
-bool PrepareParameters(uint64_t component, uint64_t keyOffset)
+bool PrepareParameters(uint64_t component, uint64_t keyOffset, std::string *failReason = nullptr)
 {
 	// v27 P3: keyOffset 处前 16 字节原值。component dump 里
 	// +0x1E0..+0x240 基本全 0，0x210 读出来是 0 —— 这一行直接给出
@@ -734,6 +768,8 @@ bool PrepareParameters(uint64_t component, uint64_t keyOffset)
 					static_cast<unsigned long long>(keyOffset),
 					static_cast<unsigned long long>(keyHead[0]),
 					static_cast<unsigned long long>(keyHead[1]));
+		if (failReason)
+			*failReason = "stage=environment";
 		return false;
 	}
 
@@ -766,6 +802,15 @@ bool PrepareParameters(uint64_t component, uint64_t keyOffset)
 						g_findDec.mem_param_list.size(),
 						static_cast<unsigned long long>(keyHead[0]),
 						static_cast<unsigned long long>(keyHead[1]));
+			if (failReason)
+			{
+				char reason[128]{};
+				std::snprintf(reason, sizeof(reason),
+							  "execute ret=%d param=%s",
+							  execResult,
+							  first->name.c_str());
+				*failReason = reason;
+			}
 		}
 		else
 		{
@@ -776,6 +821,12 @@ bool PrepareParameters(uint64_t component, uint64_t keyOffset)
 						g_findDec.analyze.varParams.size(),
 						static_cast<unsigned long long>(keyHead[0]),
 						static_cast<unsigned long long>(keyHead[1]));
+			if (failReason)
+			{
+				char reason[64]{};
+				std::snprintf(reason, sizeof(reason), "execute ret=%d memParams=0", execResult);
+				*failReason = reason;
+			}
 		}
 		return false;
 	}
@@ -793,6 +844,10 @@ bool PrepareParameters(uint64_t component, uint64_t keyOffset)
 						detail.c_str(),
 						static_cast<unsigned long long>(keyHead[0]),
 						static_cast<unsigned long long>(keyHead[1]));
+			if (failReason)
+			{
+				*failReason = "resolve param=" + param.name + " " + detail;
+			}
 			return false;
 		}
 		std::printf("[bridge] params ok keyOff=0x%llX param=%s chain=%zu root=0x%llX -> 0x%llX\n",
@@ -864,7 +919,17 @@ std::vector<uint64_t> BuildKeyOffsetCandidates(uint64_t component)
 
 bool TryInitFromBridge(uint64_t context, uint64_t entry, uint64_t component)
 {
-	DumpComponentOnce(component, kDecryptKeyOffset);
+	static int s_probeSeq = 0;
+	++s_probeSeq;
+	AppendEvidenceLine(
+		"\n=== probe #%d t=%lld pid=%d libUE4=0x%llX component=0x%llX ===",
+		s_probeSeq,
+		static_cast<long long>(std::time(nullptr)),
+		static_cast<int>(game_pid),
+		static_cast<unsigned long long>(g_context.libUE4),
+		static_cast<unsigned long long>(component));
+
+	DumpComponentOnce(component);
 
 	uint64_t shellcodeBase = 0;
 	std::vector<uint8_t> shellcode;
@@ -873,18 +938,33 @@ bool TryInitFromBridge(uint64_t context, uint64_t entry, uint64_t component)
 	{
 		std::printf("[bridge] FAIL: LoadShellcode entry=0x%llX\n",
 					static_cast<unsigned long long>(entry));
+		AppendEvidenceLine("[stage] load_shellcode entry=0x%llX base=0x%llX size=%zu",
+						   static_cast<unsigned long long>(entry),
+						   static_cast<unsigned long long>(shellcodeBase),
+						   shellcode.size());
+		emu::SetLastError("外部模拟：LoadShellcode 失败 entry=0x%llX",
+						  static_cast<unsigned long long>(entry));
 		return false;
 	}
 	if ((analysisEntry = ResolveAnalysisEntry(entry, shellcodeBase, shellcode)) == 0)
 	{
 		std::printf("[bridge] FAIL: ResolveAnalysisEntry entry=0x%llX\n",
 					static_cast<unsigned long long>(entry));
+		AppendEvidenceLine("[stage] resolve_entry entry=0x%llX base=0x%llX analysis=0x%llX",
+						   static_cast<unsigned long long>(entry),
+						   static_cast<unsigned long long>(shellcodeBase),
+						   static_cast<unsigned long long>(analysisEntry));
+		emu::SetLastError("外部模拟：ResolveAnalysisEntry 失败");
 		return false;
 	}
 	if (g_findDec.set(shellcodeBase, shellcode.data(), static_cast<uint32_t>(shellcode.size())) != 0)
 	{
 		std::printf("[bridge] FAIL: FindDec.set base=0x%llX size=%zu\n",
 					static_cast<unsigned long long>(shellcodeBase), shellcode.size());
+		AppendEvidenceLine("[stage] finddec_set base=0x%llX size=%zu",
+						   static_cast<unsigned long long>(shellcodeBase),
+						   shellcode.size());
+		emu::SetLastError("外部模拟：FindDec.set 失败 size=%zu", shellcode.size());
 		return false;
 	}
 	if (g_findDec.find_dec(analysisEntry) != 0)
@@ -901,6 +981,15 @@ bool TryInitFromBridge(uint64_t context, uint64_t entry, uint64_t component)
 					static_cast<unsigned long long>(methodSize),
 					methodInsns,
 					maddCount);
+		AppendEvidenceLine("[stage] find_dec analysis=0x%llX end=0x%llX size=0x%llX insns=%u madd=%u",
+						   static_cast<unsigned long long>(analysisEntry),
+						   static_cast<unsigned long long>(methodEnd),
+						   static_cast<unsigned long long>(methodSize),
+						   methodInsns,
+						   maddCount);
+		emu::SetLastError("外部模拟：find_dec 失败 size=0x%llX madd=%u",
+						  static_cast<unsigned long long>(methodSize),
+						  maddCount);
 		if (g_evidenceCandidates < 6)
 		{
 			++g_evidenceCandidates;
@@ -936,6 +1025,8 @@ bool TryInitFromBridge(uint64_t context, uint64_t entry, uint64_t component)
 	if (coord_dec::init_unicorn(g_findDec) != 0)
 	{
 		std::printf("[bridge] FAIL: init_unicorn\n");
+		AppendEvidenceLine("[stage] unicorn_init");
+		emu::SetLastError("外部模拟：init_unicorn 失败");
 		return false;
 	}
 
@@ -944,22 +1035,51 @@ bool TryInitFromBridge(uint64_t context, uint64_t entry, uint64_t component)
 	g_context.unicornReady = true;
 	g_context.decryptV87 = coord_dec::execute_v87_compute(context);
 	if (g_findDec.pool_ptr_offset != 0 && g_context.decryptV87 == 0)
+	{
+		AppendEvidenceLine("[stage] v87_compute ctx=0x%llX poolOff=0x%X",
+						   static_cast<unsigned long long>(context),
+						   g_findDec.pool_ptr_offset);
+		emu::SetLastError("外部模拟：v87 计算失败");
 		return false;
+	}
 	// v17 P3: 候选按 component 实际内容动态生成（指针表槽位优先），
 	// 旧的 0x210 系列只做兜底。
 	const std::vector<uint64_t> keyOffsets = BuildKeyOffsetCandidates(component);
 	std::printf("[bridge] key offset candidates: %zu (first=0x%llX)\n",
 				keyOffsets.size(),
 				static_cast<unsigned long long>(keyOffsets.empty() ? 0 : keyOffsets.front()));
+	std::string lastRejectReason;
 	for (const uint64_t keyOffset : keyOffsets)
 	{
-		if (PrepareParameters(component, keyOffset))
+		std::string rejectReason;
+		if (PrepareParameters(component, keyOffset, &rejectReason))
+		{
+			AppendEvidenceLine("[stage] OK component=0x%llX keyOffset=0x%llX entry=0x%llX",
+							   static_cast<unsigned long long>(component),
+							   static_cast<unsigned long long>(keyOffset),
+							   static_cast<unsigned long long>(entry));
 			return true;
+		}
+		lastRejectReason = rejectReason;
 		std::printf("[bridge] key offset 0x%llX rejected\n",
 					static_cast<unsigned long long>(keyOffset));
+		AppendEvidenceLine("[stage] keyoffset off=0x%llX rejected%s%s",
+						   static_cast<unsigned long long>(keyOffset),
+						   rejectReason.empty() ? "" : " ",
+						   rejectReason.c_str());
 	}
+	if (IsPointer(component))
+	{
+		emu::SetLastError("外部模拟：keyOffset 候选全部被拒(%zu)%s%s",
+						  keyOffsets.size(),
+						  lastRejectReason.empty() ? "" : " ",
+						  lastRejectReason.c_str());
+		return false;
+	}
+	AppendEvidenceLine("[stage] OK component=0x0 keyOffset=0x0 entry=0x%llX",
+					   static_cast<unsigned long long>(entry));
 	// Diagnosis mode: no component supplied, emulation itself is still valid.
-	return !IsPointer(component);
+	return true;
 }
 
 // v27: pipeline 锚点探针。
@@ -1060,12 +1180,16 @@ bool EnsureInitialized(uint64_t component)
 	{
 		std::printf("[bridge] init FAIL: libUE4 invalid 0x%llX\n",
 					static_cast<unsigned long long>(g_context.libUE4));
+		emu::SetLastError("外部模拟：libUE4 无效 0x%llX",
+						  static_cast<unsigned long long>(g_context.libUE4));
 		return false;
 	}
 	if (component != 0 && !IsPointer(component))
 	{
 		std::printf("[bridge] init FAIL: component invalid 0x%llX\n",
 					static_cast<unsigned long long>(component));
+		emu::SetLastError("外部模拟：组件指针无效 0x%llX",
+						  static_cast<unsigned long long>(component));
 		return false;
 	}
 
@@ -1105,6 +1229,11 @@ bool EnsureInitialized(uint64_t component)
 	if (candidates.empty())
 	{
 		std::printf("[bridge] init FAIL: no bridge candidate\n");
+		AppendEvidenceLine("[stage] locate_candidates empty libUE4=0x%llX component=0x%llX %s",
+						   static_cast<unsigned long long>(libUE4),
+						   static_cast<unsigned long long>(component),
+						   detail.c_str());
+		emu::SetLastError("外部模拟：未扫到有效桥候选");
 		return false;
 	}
 

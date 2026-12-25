@@ -22,6 +22,8 @@ namespace DFMEspRuntime
         float centerX = 0.0f;
         float centerY = 0.0f;
         float focal = 0.0f;
+        float focalX = 0.0f;
+        float focalY = 0.0f;
     };
 
     struct ProjectedPoint
@@ -120,4 +122,8 @@ namespace DFMEspRuntime
     uintptr_t RecoverWorldViaObjects(char *detail, size_t detailSize);
 
     void Reset();
+
+    void SetFovScale(float scale);
+    float GetFovScale();
+    const char *ProjectionDiag();
 }

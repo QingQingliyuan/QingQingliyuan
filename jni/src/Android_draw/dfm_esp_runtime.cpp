@@ -179,6 +179,8 @@ namespace
     bool g_bigMapValid = false;
     DFMEspRuntime::BigMapInfo g_bigMapInfo;
     char g_runtimeStatus[128] = "尚未建立Frame";
+    float g_fov_scale = 1.0f;
+    char g_projectionDiag[160] = "未构建投影";
 
 
     void SetRuntimeStatus(const char *status)
@@ -272,11 +274,47 @@ namespace
         projection.centerX = abs_ScreenX * 0.5f;
         projection.centerY = abs_ScreenY * 0.5f;
 
-        float tangent =
+        const float aspect =
+            static_cast<float>(abs_ScreenX) / static_cast<float>(abs_ScreenY);
+        const float tanHalfX =
             std::tan(view.FOV * static_cast<float>(M_PI) / 360.0f);
-        if (!std::isfinite(tangent) || std::fabs(tangent) < 0.000001f)
+        constexpr float kRef = 16.0f / 9.0f;
+        const float tanHalfXView =
+            tanHalfX * (aspect > kRef ? aspect / kRef : 1.0f);
+        const float tanHalfYView =
+            (tanHalfX / kRef) * (aspect > kRef ? 1.0f : kRef / aspect);
+        if (!std::isfinite(aspect) ||
+            !std::isfinite(tanHalfX) ||
+            !std::isfinite(tanHalfXView) ||
+            !std::isfinite(tanHalfYView) ||
+            std::fabs(tanHalfX) <= 1e-6f ||
+            std::fabs(tanHalfXView) <= 1e-6f ||
+            std::fabs(tanHalfYView) <= 1e-6f)
+        {
             return false;
-        projection.focal = projection.centerX / tangent;
+        }
+
+        const float scale = std::clamp(g_fov_scale, 0.50f, 2.00f);
+        projection.focalX = (projection.centerX / tanHalfXView) * scale;
+        projection.focalY = (projection.centerY / tanHalfYView) * scale;
+        projection.focal = projection.focalX;
+        if (!std::isfinite(projection.focalX) ||
+            !std::isfinite(projection.focalY))
+        {
+            return false;
+        }
+
+        std::snprintf(
+            g_projectionDiag,
+            sizeof(g_projectionDiag),
+            "fov=%.1f aspect=%.2f tanX=%.3f tanY=%.3f focalX=%.1f focalY=%.1f scale=%.2f",
+            view.FOV,
+            aspect,
+            tanHalfXView,
+            tanHalfYView,
+            projection.focalX,
+            projection.focalY,
+            scale);
 
         return true;
     }
@@ -1181,6 +1219,7 @@ namespace
                 view = MinimalViewInfo{};
             }
         }
+        bool usedSynthetic = false;
         if (!haveView &&
             BuildSyntheticView(frame.pawn, frame.controller, view,
                                &rotationSource))
@@ -1191,6 +1230,7 @@ namespace
                           rotationSource != nullptr ? rotationSource : "none");
             cameraSource = s_syntheticSource;
             haveView = true;
+            usedSynthetic = true;
         }
         if (!haveView || !BuildProjection(view, frame.projection))
         {
@@ -1227,7 +1267,18 @@ namespace
                          frame.view.FOV);
             }
         }
-        SetRuntimeStatus("Frame已建立");
+        if (usedSynthetic)
+        {
+            char statusBuf[96]{};
+            std::snprintf(statusBuf, sizeof(statusBuf),
+                          "Frame已建立(合成视角/%s)",
+                          rotationSource != nullptr ? rotationSource : "none");
+            SetRuntimeStatus(statusBuf);
+        }
+        else
+        {
+            SetRuntimeStatus("Frame已建立");
+        }
         {
             static long long lastOk = -1;
             const long long now = static_cast<long long>(std::time(nullptr));
@@ -1992,9 +2043,10 @@ namespace DFMEspRuntime
         result.depth = forward;
         if (forward >= 1.0f)
         {
-            float scale = projection.focal / forward;
-            result.screen.x = projection.centerX + right * scale;
-            result.screen.y = projection.centerY - up * scale;
+            float scaleX = projection.focalX / forward;
+            float scaleY = projection.focalY / forward;
+            result.screen.x = projection.centerX + right * scaleX;
+            result.screen.y = projection.centerY - up * scaleY;
         }
         else
         {
@@ -2349,5 +2401,22 @@ namespace DFMEspRuntime
             ClearNameCache();
         }
         SetRuntimeStatus("已重置");
+    }
+
+    void SetFovScale(float scale)
+    {
+        if (!std::isfinite(scale))
+            return;
+        g_fov_scale = std::clamp(scale, 0.50f, 2.00f);
+    }
+
+    float GetFovScale()
+    {
+        return g_fov_scale;
+    }
+
+    const char *ProjectionDiag()
+    {
+        return g_projectionDiag;
     }
 }
