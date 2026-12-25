@@ -290,12 +290,14 @@ Outcome Decoder::Decode(const std::uint8_t *data, std::size_t size) const
     const std::uint32_t magic = ReadBe32(body + 4);
     if (magic != kSubMagic)
         return fail(Status::BadSubHeader);
-    if (type != kTypeA && type != kTypeB)
+    if (type != kTypeA && type != kTypeB && type != kTypeC)
         return fail(Status::UnknownType);
 
-    if (type == kTypeA)
+    if (type == kTypeA || type == kTypeC)
     {
         // 0x40A（0x4F9B04 分支）：
+        // 0x43F 是大肥鱼粥 5.8 新增的类型；0x1C24918 起的 switch 里它与
+        // 0x40A 共用同一分支、同一 0x20 固定头，所以按 0x40A 布局解析。
         //   +16 u32 BE = stream id
         //   +20 u16 BE = payload_len（样本 W27）
         //   +22 起 payload_len 字节，首字节 = 记录数（<= 0x50）
@@ -381,6 +383,8 @@ Outcome Decoder::Decode(const std::uint8_t *data, std::size_t size) const
         ++stats_.decoded;
         if (type == kTypeA)
             ++stats_.type_a;
+        else if (type == kTypeC)
+            ++stats_.type_c;
         else
             ++stats_.type_b;
     }

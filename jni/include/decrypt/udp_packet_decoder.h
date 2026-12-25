@@ -64,6 +64,10 @@ constexpr std::size_t   kPlainMax = 8000U;          // 0x1F40
 constexpr std::uint32_t kSubMagic = 0x2CA4U;        // 11428
 constexpr std::uint32_t kTypeA = 0x40AU;            // 1034
 constexpr std::uint32_t kTypeB = 0x40BU;            // 1035
+// v37: 大肥鱼粥 5.8 的类型分发比 4.9 多一个 0x43F。0x1C24918 起同一段
+// switch 里 0x40A/0x43F 走同一分支、同一个 0x20 固定头，0x40B 是 0x38；
+// 这里按 0x40A 的布局接收，字段对不上时子头校验仍会拒，不会产出假数据。
+constexpr std::uint32_t kTypeC = 0x43FU;            // 1087
 constexpr std::size_t   kKeySize = 16U;
 // 0x4F9714 / 0x4F99D0 的门：`CMP #0xFAEC, (v-0x515) UXTH` + `B.HI reject`
 //   ⟺ 接受 (v - 1301) mod 2^16 ∈ [0xFAEC, 0xFFFF]
@@ -94,6 +98,8 @@ struct Stats
     std::uint64_t other_error = 0;
     std::uint64_t type_a = 0;
     std::uint64_t type_b = 0;
+    // v37: 大肥鱼粥 5.8 新增的类型（与 0x40A 同一分支、同一 0x20 固定头）。
+    std::uint64_t type_c = 0;
 };
 
 // 纯算法，无状态（除统计外）。key 未设置时 Decode 一律返回 BadChecksum。

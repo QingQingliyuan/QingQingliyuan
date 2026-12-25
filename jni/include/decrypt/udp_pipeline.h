@@ -56,6 +56,8 @@ struct PipelineStats
     std::uint64_t decoded = 0;          // 成功解出 0x40A/0x40B
     std::uint64_t decoded_a = 0;
     std::uint64_t decoded_b = 0;
+    // v37: 大肥鱼粥 5.8 的 0x43F（与 0x40A 同分支、同 0x20 固定头）。
+    std::uint64_t decoded_c = 0;
     std::uint64_t decoded_bytes = 0;
     std::uint64_t inflate_hits = 0;     // 走过 deflate 的
     std::uint64_t key_attempts = 0;

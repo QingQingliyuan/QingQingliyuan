@@ -470,6 +470,8 @@ Outcome Pipeline::FeedLocked(const std::uint8_t *data, std::size_t size)
     stats_.decoded_bytes += outcome.plain.size();
     if (outcome.type == kTypeA)
         ++stats_.decoded_a;
+    else if (outcome.type == kTypeC)
+        ++stats_.decoded_c;
     else
         ++stats_.decoded_b;
     if (outcome.compressed)

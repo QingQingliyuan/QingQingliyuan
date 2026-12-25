@@ -330,7 +330,9 @@ bool ScanStream(const std::uint8_t *data, std::size_t size,
 
 std::size_t CoordinateTable::Ingest(const Message &message)
 {
-    if (message.type != kTypeB && message.type != kTypeA)
+    // v37: 大肥鱼粥 5.8 新增 0x43F，与 0x40A 共用同一分支与 0x20 固定头。
+    if (message.type != kTypeB && message.type != kTypeA &&
+        message.type != kTypeC)
         return 0;
     const std::vector<std::uint8_t> &body = message.body;
     if (body.size() < 16)
@@ -342,9 +344,10 @@ std::size_t CoordinateTable::Ingest(const Message &message)
     std::lock_guard<std::mutex> lock(mutex_);
     ++stats_.messages;
 
-    if (message.type == kTypeA)
+    // v37: 0x43F 与 0x40A 同分支、同 0x20 固定头，一并走这条解析路。
+    if (message.type == kTypeA || message.type == kTypeC)
     {
-        // 0x40A：+16 stream_id，+20 u16be payload_len，+22 起是记录流
+        // 0x40A / 0x43F：+16 stream_id，+20 u16be payload_len，+22 起是记录流
         if (body.size() < 22)
             return 0;
         const std::uint32_t payload_len = Be16(body.data() + 20);

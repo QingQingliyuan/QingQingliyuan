@@ -513,12 +513,13 @@ void DrawTabDecrypt()
                 qqly::ui::KpiRow("抓包", udp.last_error, &dangerCol);
 
             std::snprintf(buf, sizeof(buf),
-                          "抓包 %llu | 魔数 %llu | 解出 %llu (A %llu / B %llu)",
+                          "抓包 %llu | 魔数 %llu | 解出 %llu (A %llu / B %llu / C %llu)",
                           static_cast<unsigned long long>(udp.packets_seen),
                           static_cast<unsigned long long>(udp.packets_magic),
                           static_cast<unsigned long long>(udp.decoded),
                           static_cast<unsigned long long>(udp.decoded_a),
-                          static_cast<unsigned long long>(udp.decoded_b));
+                          static_cast<unsigned long long>(udp.decoded_b),
+                          static_cast<unsigned long long>(udp.decoded_c));
             qqly::ui::KpiRow("包计数", buf);
 
             if (udp.capture_userspace)
