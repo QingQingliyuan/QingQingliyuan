@@ -1,6 +1,7 @@
 #include "draw.h"
 #include "Offsets.h"
 #include "UEhelper.h"
+#include "ui_theme.h"
 
 #include "Android_my_imgui/my_imgui.h"
 #include "Android_touch/TouchHelperA.h"
@@ -37,6 +38,9 @@ int native_window_screen_y = 0;
 
 namespace
 {
+
+bool g_reset_window_pos_next = false;
+int g_active_tab = 0;
 
 bool ReadWmDisplaySize(int &width, int &height)
 {
@@ -89,15 +93,737 @@ bool ReadWmDisplaySize(int &width, int &height)
     return false;
 }
 
+void DrawTopBar(float fps)
+{
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, qqly::ui::CardBg());
+    ImGui::PushStyleColor(ImGuiCol_Border, qqly::ui::BorderColor());
+    ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(14.0f, 8.0f));
+    const bool open = ImGui::BeginChild(
+        "##topbar",
+        ImVec2(0.0f, 56.0f),
+        ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding,
+        ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleVar(2);
+    ImGui::PopStyleColor(2);
+
+    if (open)
+    {
+        const ImVec2 innerPos = ImGui::GetCursorScreenPos();
+        const float availW = ImGui::GetContentRegionAvail().x;
+        const float availH = ImGui::GetContentRegionAvail().y;
+        const float lineH = ImGui::GetTextLineHeight();
+        ImDrawList *dl = ImGui::GetWindowDrawList();
+
+        // 左侧品牌色条 + 项目名
+        const float titleY = innerPos.y + (availH - lineH) * 0.5f;
+        dl->AddRectFilled(
+            ImVec2(innerPos.x, titleY + 2.0f),
+            ImVec2(innerPos.x + 4.0f, titleY + lineH - 2.0f),
+            ImGui::GetColorU32(qqly::ui::Accent()),
+            2.0f);
+        dl->AddText(
+            ImVec2(innerPos.x + 12.0f, titleY),
+            ImGui::GetColorU32(qqly::ui::Accent()),
+            "QingQingliyuan");
+
+        // 右侧 FPS 徽标 + PID 徽标 + 关闭按钮
+        char fpsBadge[32]{};
+        std::snprintf(fpsBadge, sizeof(fpsBadge), "%.0f FPS", fps);
+        const ImVec4 fpsColor = fps > 50.0f
+                                    ? qqly::ui::Ok()
+                                    : (fps > 30.0f ? qqly::ui::Warn()
+                                                   : qqly::ui::Danger());
+
+        char pidBadge[32]{};
+        std::snprintf(pidBadge, sizeof(pidBadge), "PID %d", static_cast<int>(game_pid));
+        const ImVec4 pidColor = game_pid > 0 ? qqly::ui::Accent() : qqly::ui::TextDim();
+
+        ImFont *font = ImGui::GetFont();
+        const float badgeFontSize = ImGui::GetFontSize() * 0.88f;
+        const ImVec2 fpsTextSize = font->CalcTextSizeA(badgeFontSize, FLT_MAX, 0.0f, fpsBadge);
+        const ImVec2 pidTextSize = font->CalcTextSizeA(badgeFontSize, FLT_MAX, 0.0f, pidBadge);
+        const float fpsBadgeW = fpsTextSize.x + 18.0f;
+        const float pidBadgeW = pidTextSize.x + 18.0f;
+        const float badgeH = fpsTextSize.y + 8.0f;
+        const float closeW = 36.0f;
+        const float closeH = 36.0f;
+        const float gap = 8.0f;
+
+        const float rightTotalW = fpsBadgeW + gap + pidBadgeW + gap + closeW;
+        const float rightStartX = std::max(innerPos.x + 160.0f, innerPos.x + availW - rightTotalW);
+        const float badgeY = innerPos.y + (availH - badgeH) * 0.5f;
+        const float closeY = innerPos.y + (availH - closeH) * 0.5f;
+
+        ImGui::SetCursorScreenPos(ImVec2(rightStartX, badgeY));
+        qqly::ui::Badge(fpsBadge, fpsColor);
+
+        ImGui::SetCursorScreenPos(ImVec2(rightStartX + fpsBadgeW + gap, badgeY));
+        qqly::ui::Badge(pidBadge, pidColor);
+
+        ImGui::SetCursorScreenPos(ImVec2(rightStartX + fpsBadgeW + gap + pidBadgeW + gap, closeY));
+        if (qqly::ui::GhostButton("x##topbar_close", ImVec2(closeW, closeH)))
+            running_flag = false;
+    }
+
+    ImGui::EndChild();
+    ImGui::Dummy(ImVec2(0.0f, 4.0f));
+}
+
+void DrawTabOverview(float fps)
+{
+    if (qqly::ui::BeginCard("##card_overview_status", "运行状态"))
+    {
+        const float availW = ImGui::GetContentRegionAvail().x;
+        const float gap = 10.0f;
+        const float colW = std::max((availW - gap) * 0.5f, 96.0f);
+
+        char fpsBuf[32]{};
+        std::snprintf(fpsBuf, sizeof(fpsBuf), "%.1f", fps);
+        const ImVec4 fpsColor = fps > 50.0f
+                                    ? qqly::ui::Ok()
+                                    : (fps > 30.0f ? qqly::ui::Warn()
+                                                   : qqly::ui::Danger());
+
+        char msBuf[32]{};
+        const float frameMs = fps > 0.001f ? (1000.0f / fps) : 0.0f;
+        std::snprintf(msBuf, sizeof(msBuf), "%.1f ms", frameMs);
+
+        char pidBuf[32]{};
+        std::snprintf(pidBuf, sizeof(pidBuf), "%d", static_cast<int>(game_pid));
+
+        char targetBuf[32]{};
+        std::snprintf(targetBuf, sizeof(targetBuf), "%d FPS", config.renderTargetFps);
+
+        qqly::ui::StatCard("FPS", fpsBuf, fpsColor, colW);
+        ImGui::SameLine(0.0f, gap);
+        qqly::ui::StatCard("帧延迟", msBuf, qqly::ui::TextPrimary(), colW);
+
+        ImGui::Dummy(ImVec2(0.0f, 4.0f));
+
+        qqly::ui::StatCard("PID",
+                           pidBuf,
+                           game_pid > 0 ? qqly::ui::Accent() : qqly::ui::TextDim(),
+                           colW);
+        ImGui::SameLine(0.0f, gap);
+        qqly::ui::StatCard("目标帧率", targetBuf, qqly::ui::Accent(), colW);
+
+        ImGui::Dummy(ImVec2(0.0f, 4.0f));
+        qqly::ui::KpiRow("状态", game_runtime_status());
+    }
+    qqly::ui::EndCard();
+
+    if (qqly::ui::BeginCard("##card_overview_perf", "性能设置"))
+    {
+        qqly::ui::SliderRowInt("目标帧率", &config.renderTargetFps, 15, 200, "%d");
+    }
+    qqly::ui::EndCard();
+
+    const DFMPlayerEsp::Stats espStats = DFMPlayerEsp::GetStats();
+    if (qqly::ui::BeginCard("##card_overview_esp", "ESP 统计"))
+    {
+        char buf[192]{};
+        std::snprintf(buf, sizeof(buf),
+                      "绘制 %d | 屏内 %d | 缓存 %d | 骨骼 %d",
+                      espStats.drawnPlayers,
+                      espStats.screenPlayers,
+                      espStats.actorRecords,
+                      espStats.boneSuccess);
+        qqly::ui::KpiRow("人物", buf);
+
+        std::snprintf(buf, sizeof(buf),
+                      "ok %d / fail %d | 网格 %d 根 %d UDP %d 外部 %d",
+                      espStats.coordOk,
+                      espStats.coordFail,
+                      espStats.coordMesh,
+                      espStats.coordRoot,
+                      espStats.coordUdp,
+                      espStats.coordEmu);
+        qqly::ui::KpiRow("坐标", buf);
+
+        std::snprintf(buf, sizeof(buf),
+                      "根 %d / 网格 %d",
+                      espStats.coordRootValid,
+                      espStats.coordMeshValid);
+        qqly::ui::KpiRow("世界坐标候选", buf);
+
+        if (espStats.coordSuspect > 0)
+        {
+            ImGui::Dummy(ImVec2(0.0f, 4.0f));
+            qqly::ui::Badge("疑似加密", qqly::ui::Danger());
+            ImGui::SameLine(0.0f, 8.0f);
+            ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::Danger());
+            ImGui::TextWrapped(
+                "坐标疑似加密：%d 个候选被拒；到「解密」页开启坐标/UDP/外部模拟",
+                espStats.coordSuspect);
+            ImGui::PopStyleColor();
+        }
+        if (espStats.actorRecords == 0)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
+            ImGui::TextWrapped("缓存 0：迷雾/服务器只同步视野内实体，属正常现象");
+            ImGui::PopStyleColor();
+        }
+    }
+    qqly::ui::EndCard();
+
+    if (qqly::ui::BeginCard("##card_overview_frame", "Frame"))
+    {
+        ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
+        ImGui::TextWrapped("%s", DFMEspRuntime::Status());
+        ImGui::PopStyleColor();
+    }
+    qqly::ui::EndCard();
+}
+
+void DrawTabDecrypt()
+{
+    const ImVec4 dangerCol = qqly::ui::Danger();
+
+    // 0 = 解密关 / 1 = 坐标解密（内存直读+候选校验） / 2 = UDP 解密
+    // 3 = 外部模拟解密（Unicorn 仿真，实验）
+    if (qqly::ui::BeginCard("##card_dec_method", "解密方式"))
+    {
+        static const char *const kMethods[] = {
+            "解密关", "坐标解密", "UDP解密", "外部模拟解密"};
+        ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x * 0.62f, 160.0f));
+        if (ImGui::Combo("解密方式##method", &config.decrypt_method, kMethods, 4))
+        {
+            config.coordinate_decrypt = (config.decrypt_method == 1);
+            config.udp_decrypt = (config.decrypt_method == 2);
+            config.emu_decrypt = (config.decrypt_method == 3);
+        }
+
+        qqly::ui::ToggleRow("UDP 优先", &config.udp_priority);
+        ImGui::SetItemTooltip(
+            "开：先用 UDP 解出的坐标，查不到再回落内存直读\n"
+            "关：只用内存坐标，同时把 UDP 样本按位置就近绑定到 actor");
+
+        ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
+        if (config.decrypt_method == 0)
+            ImGui::TextWrapped("解密已关闭：坐标与 UDP 都不走");
+        else if (config.decrypt_method == 1)
+            ImGui::TextWrapped("坐标解密：A/B 候选矩阵 + 状态位放宽 + 帧间连续");
+        else if (config.decrypt_method == 2)
+            ImGui::TextWrapped("UDP解密：TwT 抓包 + RC4 + 33 进制校验");
+        else
+            ImGui::TextWrapped("外部模拟解密：Unicorn 仿真，失败看状态行");
+        ImGui::PopStyleColor();
+    }
+    qqly::ui::EndCard();
+
+    if (config.decrypt_method == 2)
+    {
+        if (qqly::ui::BeginCard("##card_dec_udp", "UDP 抓包"))
+        {
+            static const char *const kUdpBackends[] = {
+                "自动 (优先 DFM)", "仅 TwT", "仅 DFM"};
+            ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x * 0.62f, 160.0f));
+            ImGui::Combo("抓包后端##udpbackend", &config.udp_backend, kUdpBackends, 3);
+            ImGui::SetItemTooltip(
+                "自动 = 有 DFM 主 fd 就只用 DFM，不再隐式走 TwT；\n"
+                "驱动不兼容时再显式选「仅 TwT」；\n"
+                "连续 3 次初始化失败会自动停用，\n"
+                "切一次解密方式即可重试。");
+
+            qqly::ui::ToggleRow("允许内核抓包（可能重启游戏）", &config.udp_kernel_allow);
+            ImGui::SetItemTooltip(
+                "默认关：一个内核 ioctl / reboot syscall 都不发。\n"
+                "勾选后才初始化抓包；部分环境会被游戏自保护\n"
+                "或错误的 reboot 通道直接重启进程，风险自担。");
+        }
+        qqly::ui::EndCard();
+    }
+    else if (config.decrypt_method == 3)
+    {
+        if (qqly::ui::BeginCard("##card_dec_emu", "外部模拟"))
+        {
+            qqly::ui::ToggleRow("首次定位后 Dump Shellcode", &config.emu_dump_shellcode);
+            if (qqly::ui::GhostButton("重新探测##emuret", ImVec2(-FLT_MIN, 0.0f)))
+                emu::RetryNow();
+
+            ImGui::Dummy(ImVec2(0.0f, 4.0f));
+            const emu::Status es = emu::GetStatus();
+            char buf[224]{};
+
+            std::snprintf(buf, sizeof(buf),
+                          "%s | 桥 %s | 候选 %d | Probe %s",
+                          es.wanted ? "开" : "关",
+                          es.bridgeReady ? "就绪" : "未就绪",
+                          es.candidates,
+                          es.probeOk ? "成功" : "失败");
+            qqly::ui::KpiRow("外部模拟", buf);
+
+            qqly::ui::KpiRow(
+                "模式",
+                es.mode == 1 ? "明文直读 (ComponentToWorld)"
+                             : (es.mode == 2 ? "桥仿真 (Unicorn)" : "未就绪"));
+
+            std::snprintf(buf, sizeof(buf),
+                          "%s | 参数 %s | key=0x%llX ring=0x%llX",
+                          es.unicornReady ? "OK" : "FAIL",
+                          es.paramsReady ? "OK" : "FAIL",
+                          static_cast<unsigned long long>(es.keyOffset),
+                          static_cast<unsigned long long>(es.ringOffset));
+            qqly::ui::KpiRow("Unicorn", buf);
+
+            std::snprintf(buf, sizeof(buf),
+                          "0x%llX (%s) | 扫描 %d 次",
+                          static_cast<unsigned long long>(es.componentHint),
+                          es.autoHint ? "自动抓取" : "文件/未就绪",
+                          es.probeAttempts);
+            qqly::ui::KpiRow("组件入口", buf);
+
+            std::snprintf(buf, sizeof(buf),
+                          "%llu | 失败 %llu | PACGA %llu/%llu",
+                          static_cast<unsigned long long>(es.coordOk),
+                          static_cast<unsigned long long>(es.coordFail),
+                          static_cast<unsigned long long>(es.pacgaOk),
+                          static_cast<unsigned long long>(es.pacgaFail));
+            qqly::ui::KpiRow("坐标成功", buf);
+
+            if (es.lastError[0] != '\0' && std::strcmp(es.lastError, "-") != 0)
+                qqly::ui::KpiRow("最近错误", es.lastError, &dangerCol);
+        }
+        qqly::ui::EndCard();
+    }
+
+    if (qqly::ui::BeginCard("##card_dec_tune", "微调"))
+    {
+        qqly::ui::SliderRowInt("坐标补偿", &config.coordinate_compensation, -200, 200, "%d");
+        qqly::ui::SliderRowInt("页偏移", &config.page_offset, -64, 64, "%d");
+        qqly::ui::SliderRowInt("鼠标补偿", &config.mouse_compensation, -50, 50, "%d");
+        qqly::ui::ToggleRow("手动回退", &config.manual_fallback);
+        qqly::ui::ToggleRow("脱框时打开##unlock", &config.frame_unlock);
+        qqly::ui::ToggleRow("软件防闪", &config.software_flash_guard);
+        ImGui::Dummy(ImVec2(0.0f, 2.0f));
+        if (qqly::ui::GhostButton(
+                config.decrypt_debug ? "解密调试：开" : "解密调试：关",
+                ImVec2(-FLT_MIN, 0.0f)))
+        {
+            config.decrypt_debug = !config.decrypt_debug;
+        }
+    }
+    qqly::ui::EndCard();
+
+    const qingqingliyuan::udp::PipelineStats udp =
+        qingqingliyuan::udp::SharedPipeline().GetStats();
+
+    if (qqly::ui::BeginCard("##card_dec_capture",
+                            "抓包统计",
+                            qingqingliyuan::udp::StateName(udp.state)))
+    {
+        if (ImGui::CollapsingHeader("统计详情##cap_detail", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            unsigned long long packets = 0;
+            unsigned long long coordinates = 0;
+            DFMPlayerEsp::GetUnpackCounters(packets, coordinates);
+
+            char buf[256]{};
+            if (config.room_id > 0)
+                std::snprintf(buf, sizeof(buf),
+                              "%llu 包 | 坐标 %llu | 房间号：%04d",
+                              packets, coordinates, config.room_id);
+            else
+                std::snprintf(buf, sizeof(buf),
+                              "%llu 包 | 坐标 %llu | 房间号：----",
+                              packets, coordinates);
+            qqly::ui::KpiRow("解包", buf);
+
+            if (qqly::ui::GhostButton("清空计数##unpack", ImVec2(-FLT_MIN, 0.0f)))
+                DFMPlayerEsp::ResetUnpackCounters();
+
+            ImGui::Dummy(ImVec2(0.0f, 4.0f));
+
+            std::snprintf(buf, sizeof(buf),
+                          "%s | 后端 %s | %s",
+                          qingqingliyuan::udp::StateName(udp.state),
+                          udp.capture_userspace ? "用户态 AF_PACKET"
+                                                : (udp.capture_twt ? "内核 TwT" : "内核 DFM"),
+                          udp.capture_bound ? "已绑定端口" : "未绑定端口");
+            qqly::ui::KpiRow("UDP 状态", buf);
+
+            const bool kernelFd = driver && driver->is_kernel_driver_connected();
+            const bool kernelReady = driver && driver->udp_capture_kernel_ready();
+            std::snprintf(buf, sizeof(buf),
+                          "主 fd %s | 抓包 %s | TwT fd %s",
+                          kernelFd ? "在" : "无",
+                          kernelReady ? "可试" : "不可用",
+                          udp.capture_twt ? "已启用" : "未启用");
+            qqly::ui::KpiRow("内核通道", buf);
+
+            if (udp.last_error[0] != '\0')
+                qqly::ui::KpiRow("抓包", udp.last_error, &dangerCol);
+
+            std::snprintf(buf, sizeof(buf),
+                          "抓包 %llu | 魔数 %llu | 解出 %llu (A %llu / B %llu)",
+                          static_cast<unsigned long long>(udp.packets_seen),
+                          static_cast<unsigned long long>(udp.packets_magic),
+                          static_cast<unsigned long long>(udp.decoded),
+                          static_cast<unsigned long long>(udp.decoded_a),
+                          static_cast<unsigned long long>(udp.decoded_b));
+            qqly::ui::KpiRow("包计数", buf);
+
+            if (udp.capture_userspace)
+            {
+                ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
+                ImGui::TextWrapped("用户态抓包：socket 直读，未调用任何内核 ioctl");
+                ImGui::PopStyleColor();
+            }
+
+            std::snprintf(buf, sizeof(buf),
+                          "captured %llu | overflow %llu | truncated %llu",
+                          static_cast<unsigned long long>(udp.capture.captured),
+                          static_cast<unsigned long long>(udp.capture.overflow),
+                          static_cast<unsigned long long>(udp.capture.truncated));
+            qqly::ui::KpiRow("内核", buf);
+
+            std::snprintf(buf, sizeof(buf),
+                          "0x%llx | 游戏 socket fd %d",
+                          static_cast<unsigned long long>(
+                              driver ? driver->udp_capture_handle() : 0),
+                          static_cast<int>(udp.capture_fd));
+            qqly::ui::KpiRow("DFM 绑定句柄", buf);
+
+            if (udp.last_type != 0)
+            {
+                std::snprintf(buf, sizeof(buf),
+                              "type=0x%X stream=0x%08X records=%u len=%llu",
+                              static_cast<unsigned int>(udp.last_type),
+                              static_cast<unsigned int>(udp.last_stream),
+                              static_cast<unsigned int>(udp.last_records),
+                              static_cast<unsigned long long>(udp.last_packet_len));
+                qqly::ui::KpiRow("末包", buf);
+            }
+        }
+    }
+    qqly::ui::EndCard();
+
+    if (qqly::ui::BeginCard("##card_dec_key",
+                            "密钥链",
+                            qingqingliyuan::udp::KeySourceName(udp.key_source)))
+    {
+        if (ImGui::CollapsingHeader("密钥与自检##key_detail", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            char buf[256]{};
+            std::snprintf(buf, sizeof(buf),
+                          "%s | 尝试 %llu | 解压 %llu",
+                          qingqingliyuan::udp::KeySourceName(udp.key_source),
+                          static_cast<unsigned long long>(udp.key_attempts),
+                          static_cast<unsigned long long>(udp.inflate_hits));
+            qqly::ui::KpiRow("密钥", buf);
+
+            std::snprintf(buf, sizeof(buf),
+                          "候选 %llu | 节点 %llu | container 0x%llx | first 0x%llx | count %llu | 严格 %llu / 宽松 %llu",
+                          static_cast<unsigned long long>(udp.key_candidates),
+                          static_cast<unsigned long long>(udp.key_nodes),
+                          static_cast<unsigned long long>(udp.chain_container),
+                          static_cast<unsigned long long>(udp.chain_first),
+                          static_cast<unsigned long long>(udp.chain_count),
+                          static_cast<unsigned long long>(udp.chain_strict),
+                          static_cast<unsigned long long>(udp.chain_relaxed));
+            qqly::ui::KpiRow("密钥链", buf);
+
+            if (udp.state == qingqingliyuan::udp::PipelineState::NeedKey ||
+                udp.key_source == qingqingliyuan::udp::KeySource::None)
+            {
+                static char keyHex[64] = {};
+                ImGui::Dummy(ImVec2(0.0f, 4.0f));
+                ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x * 0.68f, 160.0f));
+                ImGui::InputText("手动密钥##udpkey", keyHex, sizeof(keyHex));
+                if (qqly::ui::PrimaryButton("应用密钥##udpkey", ImVec2(-FLT_MIN, 0.0f)))
+                {
+                    if (qingqingliyuan::udp::SharedPipeline().SetKeyHex(keyHex))
+                        std::snprintf(keyHex, sizeof(keyHex), "%s", "");
+                }
+                ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
+                ImGui::TextWrapped(
+                    "密钥静态不可得：先试 DFM_SGAME_PAYLOAD_KEY，"
+                    "再走 libapollo 对象链；仍失败时在此填 32 位 hex。");
+                ImGui::PopStyleColor();
+            }
+
+            ImGui::Dummy(ImVec2(0.0f, 4.0f));
+            if (qqly::ui::GhostButton("解码自检##udpselftest", ImVec2(-FLT_MIN, 0.0f)))
+                qingqingliyuan::udp::RunDecoderSelfTest();
+            ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
+            ImGui::TextWrapped("%s", qingqingliyuan::udp::LastSelfTestReport());
+            ImGui::PopStyleColor();
+        }
+    }
+    qqly::ui::EndCard();
+
+    if (qqly::ui::BeginCard("##card_dec_coord", "坐标表"))
+    {
+        if (ImGui::CollapsingHeader("坐标表与明细##coord_detail", ImGuiTreeNodeFlags_DefaultOpen))
+        {
+            unsigned long long hits = 0;
+            unsigned long long tableSize = 0;
+            unsigned long long walked = 0;
+            unsigned long long scanned = 0;
+            DFMPlayerEsp::GetUdpCoordCounters(hits, tableSize, walked, scanned);
+
+            char buf[256]{};
+            std::snprintf(buf, sizeof(buf),
+                          "%llu 条 | 命中 %llu | 走表 %llu | 扫描 %llu",
+                          tableSize, hits, walked, scanned);
+            qqly::ui::KpiRow("坐标表", buf);
+
+            const qingqingliyuan::udp::CoordinateStats coord =
+                qingqingliyuan::udp::SharedCoordinates().GetStats();
+            std::snprintf(buf, sizeof(buf),
+                          "绑定 %llu | 过期 %llu | 未命中 %llu | 丢弃 %llu",
+                          static_cast<unsigned long long>(coord.associated),
+                          static_cast<unsigned long long>(coord.expired),
+                          static_cast<unsigned long long>(coord.misses),
+                          static_cast<unsigned long long>(coord.rejected));
+            qqly::ui::KpiRow("绑定", buf);
+
+            if (tableSize == 0 && udp.decoded > 0)
+            {
+                ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
+                ImGui::TextWrapped("已解出包但未解析出坐标：记录体布局与预期不符。");
+                ImGui::PopStyleColor();
+            }
+
+            const std::vector<qingqingliyuan::udp::CoordSample> udpSamples =
+                qingqingliyuan::udp::SharedCoordinates().Snapshot(8);
+            if (!udpSamples.empty())
+            {
+                char hdrBuf[64]{};
+                std::snprintf(hdrBuf, sizeof(hdrBuf),
+                              "解出坐标 %u 条（最近 8 条）",
+                              static_cast<unsigned int>(udpSamples.size()));
+                qqly::ui::SectionHeader(hdrBuf);
+
+                int rowIdx = 0;
+                for (const qingqingliyuan::udp::CoordSample &sample : udpSamples)
+                {
+                    char lineBuf[128]{};
+                    std::snprintf(lineBuf, sizeof(lineBuf),
+                                  "id=%08X sub=%u  x=%.1f y=%.1f z=%.1f",
+                                  static_cast<unsigned int>(sample.id),
+                                  static_cast<unsigned int>(sample.subtype),
+                                  sample.x, sample.y, sample.z);
+                    qqly::ui::ZebraRow(rowIdx++, lineBuf);
+                }
+            }
+        }
+    }
+    qqly::ui::EndCard();
+
+    if (config.decrypt_debug)
+    {
+        if (qqly::ui::BeginCard("##card_dec_debug", "调试帧"))
+        {
+            if (ImGui::CollapsingHeader("帧诊断##dbg_detail", ImGuiTreeNodeFlags_DefaultOpen))
+            {
+                const QingQingliyuanCoordinates::Diagnostics debug =
+                    QingQingliyuanCoordinates::GetDiagnostics();
+                char buf[256]{};
+
+                std::snprintf(buf, sizeof(buf),
+                              "#%llu | 采样 %u | 成功 %u | 失败 %u",
+                              static_cast<unsigned long long>(debug.frame),
+                              static_cast<unsigned int>(debug.sampled),
+                              static_cast<unsigned int>(debug.succeeded),
+                              static_cast<unsigned int>(debug.failed));
+                qqly::ui::KpiRow("调试帧", buf);
+
+                std::snprintf(buf, sizeof(buf),
+                              "尝试 %u 读 %u 有效 %u 选中 %u",
+                              static_cast<unsigned int>(debug.mesh.attempted),
+                              static_cast<unsigned int>(debug.mesh.readOk),
+                              static_cast<unsigned int>(debug.mesh.valid),
+                              static_cast<unsigned int>(debug.mesh.selected));
+                qqly::ui::KpiRow("Mesh", buf);
+
+                std::snprintf(buf, sizeof(buf),
+                              "尝试 %u 读 %u 有效 %u 选中 %u",
+                              static_cast<unsigned int>(debug.root.attempted),
+                              static_cast<unsigned int>(debug.root.readOk),
+                              static_cast<unsigned int>(debug.root.valid),
+                              static_cast<unsigned int>(debug.root.selected));
+                qqly::ui::KpiRow("Root", buf);
+
+                std::snprintf(buf, sizeof(buf),
+                              "%s | XYZ %.2f / %.2f / %.2f",
+                              QingQingliyuanCoordinates::SourceName(debug.lastSource),
+                              debug.lastX, debug.lastY, debug.lastZ);
+                qqly::ui::KpiRow("最后来源", buf);
+
+                qqly::ui::KpiRow(
+                    "读命令",
+                    config.frame_unlock
+                        ? "0xC0204405 缓存维护读（脱框时打开）"
+                        : "0xC0204403 普通读");
+            }
+        }
+        qqly::ui::EndCard();
+    }
+}
+
+void DrawTabPlayer()
+{
+    if (qqly::ui::BeginCard("##card_player_esp", "视野标注"))
+    {
+        qqly::ui::ToggleRow("射线", &config.line);
+        qqly::ui::ToggleRow("方框", &config.box);
+        qqly::ui::ToggleRow("骨骼", &config.bone);
+        qqly::ui::ToggleRow("名字", &config.name);
+        qqly::ui::ToggleRow("距离", &config.distance);
+        qqly::ui::ToggleRow("血量", &config.health);
+        qqly::ui::ToggleRow("武器", &config.weapon);
+        qqly::ui::ToggleRow("装备", &config.equipment);
+        qqly::ui::ToggleRow("屏外箭头", &config.outofscreen);
+        qqly::ui::ToggleRow("重量", &config.weight);
+    }
+    qqly::ui::EndCard();
+}
+
+void DrawTabAim()
+{
+    if (qqly::ui::BeginCard("##card_aim_main", "主开关"))
+    {
+        qqly::ui::ToggleRow("陀螺仪自瞄", &config.aimbot);
+        qqly::ui::ToggleRow("自瞄曲线", &config.aim_humanized);
+    }
+    qqly::ui::EndCard();
+
+    if (qqly::ui::BeginCard("##card_aim_dir", "方向"))
+    {
+        qqly::ui::ToggleRow("X轴反转", &config.aim_invert_x);
+        qqly::ui::ToggleRow("Y轴反转", &config.aim_invert_y);
+    }
+    qqly::ui::EndCard();
+
+    if (qqly::ui::BeginCard("##card_aim_target", "目标"))
+    {
+        static const char *const kBoneItems[] = {"头", "胸"};
+        qqly::ui::SegmentedInt("##aim_bone", &config.aim_bone_priority, kBoneItems, 2);
+
+        static const char *const kTargetItems[] = {"准星最近", "距离最近"};
+        qqly::ui::SegmentedInt("##aim_target", &config.aim_target_priority, kTargetItems, 2);
+    }
+    qqly::ui::EndCard();
+
+    if (qqly::ui::BeginCard("##card_aim_trigger", "触发"))
+    {
+        qqly::ui::ToggleRow("开镜", &config.aim_scope_trigger);
+        qqly::ui::ToggleRow("开火", &config.aim_fire_trigger);
+        qqly::ui::ToggleRow("开火持锁", &config.aim_continuous);
+        qqly::ui::ToggleRow("倒地不瞄", &config.aim_ignore_down);
+    }
+    qqly::ui::EndCard();
+
+    if (qqly::ui::BeginCard("##card_aim_params", "参数"))
+    {
+        qqly::ui::SliderRowInt("范围", &config.aim_range, 20, 500, "%d");
+        qqly::ui::SliderRowInt("速度", &config.aim_strength, 1, 100, "%d");
+        qqly::ui::SliderRowFloat("子弹速度", &config.aim_bullet_speed, 1000.0f, 120000.0f, "%.0f");
+        qqly::ui::SliderRowFloat("预判", &config.aim_prediction_factor, 0.1f, 5.0f, "%.2f");
+        qqly::ui::SliderRowFloat("压枪", &config.aim_recoil_strength, 0.0f, 8.0f, "%.2f");
+    }
+    qqly::ui::EndCard();
+}
+
+void DrawTabLoot()
+{
+    if (qqly::ui::BeginCard("##card_loot_show", "显示"))
+    {
+        qqly::ui::ToggleRow("物资", &config.material);
+        qqly::ui::ToggleRow("容器", &config.container);
+        qqly::ui::ToggleRow("电脑", &config.computer);
+    }
+    qqly::ui::EndCard();
+
+    if (qqly::ui::BeginCard("##card_loot_filter", "筛选"))
+    {
+        qqly::ui::ToggleRow("显示未知容器", &config.show_unknown_container);
+        qqly::ui::SliderRowInt("物品价格", &config.item_price, 0, 10, "%d");
+        qqly::ui::SliderRowInt("密码门/电脑距离", &config.password_computer_distance, 0, 500, "%d");
+    }
+    qqly::ui::EndCard();
+}
+
+void DrawTabFilter()
+{
+    if (qqly::ui::BeginCard("##card_filter_player", "玩家"))
+    {
+        qqly::ui::ToggleRow("队友", &config.teammate);
+        qqly::ui::ToggleRow("忽略人机", &config.ignore_bot);
+        qqly::ui::ToggleRow("靶场模式", &config.shooting_range_mode);
+        qqly::ui::ToggleRow("大战场模式", &config.large_battlefield_mode);
+    }
+    qqly::ui::EndCard();
+
+    if (qqly::ui::BeginCard("##card_filter_box", "盒子"))
+    {
+        qqly::ui::ToggleRow("玩家盒子", &config.player_box);
+        qqly::ui::ToggleRow("人机盒子", &config.bot_box);
+        qqly::ui::ToggleRow("隐藏已开容器", &config.hide_opened_container);
+        qqly::ui::ToggleRow("隐藏已开盒子", &config.hide_opened_box);
+    }
+    qqly::ui::EndCard();
+
+    if (qqly::ui::BeginCard("##card_filter_class", "类名"))
+    {
+        qqly::ui::ToggleRow("类名过滤", &config.class_filter_enable);
+        qqly::ui::ToggleRow("类名日志", &config.class_log_dump);
+        qqly::ui::ToggleRow("未知类名也画", &config.class_filter_unknown);
+        ImGui::SetItemTooltip(
+            "默认只画 Character / Pawn / PlayerController；\n"
+            "打开后未识别类名也进入绘制（v11 全画行为）。");
+
+        ImGui::Dummy(ImVec2(0.0f, 4.0f));
+        ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
+        ImGui::TextUnformatted("类名(逗号分隔)");
+        ImGui::PopStyleColor();
+        char classFilterBuf[96]{};
+        std::snprintf(classFilterBuf, sizeof(classFilterBuf), "%s",
+                      config.class_filter.c_str());
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::InputText("##class_filter_input",
+                             classFilterBuf,
+                             sizeof(classFilterBuf)))
+        {
+            config.class_filter = classFilterBuf;
+        }
+    }
+    qqly::ui::EndCard();
+}
+
+void DrawTabRadar()
+{
+    if (qqly::ui::BeginCard("##card_radar_main", "雷达"))
+    {
+        qqly::ui::ToggleRow("雷达", &config.radar);
+        qqly::ui::ToggleRow("雷达移动", &config.radar_move);
+        qqly::ui::ToggleRow("大地图", &config.big_map);
+    }
+    qqly::ui::EndCard();
+
+    if (qqly::ui::BeginCard("##card_radar_map", "地图外观"))
+    {
+        static const char *const kMapPositions[] = {
+            "小地图", "大地图居中", "右下大图", "右上大图", "左大图"};
+        ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x * 0.62f, 160.0f));
+        ImGui::Combo("地图位置", &config.map_position, kMapPositions, 5);
+        ImGui::Dummy(ImVec2(0.0f, 2.0f));
+        qqly::ui::SliderRowInt("地图缩放", &config.map_zoom, 25, 400, "%d%%");
+        qqly::ui::ToggleRow("图标跟随头像", &config.icon_follow_avatar);
+        qqly::ui::SliderRowInt("雷达节点", &config.radar_nodes, 0, 4, "%d");
+    }
+    qqly::ui::EndCard();
+}
+
 } // namespace
 
 void init_My_drawdata()
 {
-    ImGuiStyle &style = ImGui::GetStyle();
-    style.WindowRounding = 8.0f;
-    style.FrameRounding = 5.0f;
-    style.ScaleAllSizes(2.0f);
-    (void)ImGui::My_Android_LoadSystemFont(26.0f);
+    qqly::ui::ApplyTheme();
+    ImGui::GetStyle().ScaleAllSizes(2.0f);
+    (void)ImGui::My_Android_LoadSystemFont(27.0f);
 }
 
 void screen_config()
@@ -143,11 +869,7 @@ bool drawBegin()
     {
         orientation = displayInfo.orientation;
         Touch::setOrientation(static_cast<int>(displayInfo.orientation));
-        if (g_window != nullptr)
-        {
-            g_window->Pos.x = 100.0f;
-            g_window->Pos.y = 125.0f;
-        }
+        g_reset_window_pos_next = true;
     }
     return true;
 }
@@ -155,454 +877,112 @@ bool drawBegin()
 void Layout_tick_UI()
 {
     config.coordinate_mode = std::clamp(config.coordinate_mode, 0, 2);
-    ImGui::Begin(
-        "QingQingliyuan",
-        nullptr,
-        ImGuiWindowFlags_NoScrollbar |
-            ImGuiWindowFlags_NoScrollWithMouse |
-            ImGuiWindowFlags_NoResize |
-            ImGuiWindowFlags_AlwaysAutoResize);
 
-    ImGui::Text(
-        "帧延迟 %.1f ms | %.1f FPS",
-        1000.0f / ImGui::GetIO().Framerate,
-        ImGui::GetIO().Framerate);
-    ImGui::Separator();
-
-    if (ImGui::BeginTabBar("Tab"))
+    ImGui::SetNextWindowSizeConstraints(
+        ImVec2(480.0f, 560.0f),
+        ImVec2(FLT_MAX, FLT_MAX));
+    ImGui::SetNextWindowSize(ImVec2(620.0f, 860.0f), ImGuiCond_FirstUseEver);
+    if (g_reset_window_pos_next)
     {
-        if (ImGui::BeginTabItem("总览"))
-        {
-            ImGui::SliderInt(
-                "目标帧率",
-                &config.renderTargetFps,
-                15,
-                200,
-                "%d",
-                ImGuiSliderFlags_AlwaysClamp);
-            if (ImGui::Button("保存设置", ImVec2(-FLT_MIN, 0.0f)))
-                saveConfig();
-            if (ImGui::Button("刷新进程", ImVec2(-FLT_MIN, 0.0f)))
-                init_game();
-            ImGui::Text("PID: %d", static_cast<int>(game_pid));
-            ImGui::Text("状态: %s", game_runtime_status());
-            const DFMPlayerEsp::Stats espStats = DFMPlayerEsp::GetStats();
-            ImGui::Text("人物: 绘制 %d | 屏内 %d | 缓存 %d | 骨骼 %d",
-                        espStats.drawnPlayers,
-                        espStats.screenPlayers,
-                        espStats.actorRecords,
-                        espStats.boneSuccess);
-            ImGui::Text("坐标: ok %d / fail %d | 网格 %d 根 %d UDP %d 外部 %d",
-                        espStats.coordOk,
-                        espStats.coordFail,
-                        espStats.coordMesh,
-                        espStats.coordRoot,
-                        espStats.coordUdp,
-                        espStats.coordEmu);
-            ImGui::Text("世界坐标候选: 根 %d / 网格 %d",
-                        espStats.coordRootValid,
-                        espStats.coordMeshValid);
-            if (espStats.coordSuspect > 0)
-                ImGui::TextColored(
-                    ImVec4(1.0f, 0.45f, 0.45f, 1.0f),
-                    "坐标疑似加密：%d 个候选被拒；到「解密」页开启坐标/UDP/外部模拟",
-                    espStats.coordSuspect);
-            if (espStats.actorRecords == 0)
-                ImGui::TextDisabled("缓存 0：迷雾/服务器只同步视野内实体，属正常现象");
-            ImGui::Text("Frame: %s", DFMEspRuntime::Status());
-            ImGui::EndTabItem();
-        }
-
-
-        if (ImGui::BeginTabItem("解密"))
-        {
-            // 0 = 解密关 / 1 = 坐标解密（内存直读+候选校验） / 2 = UDP 解密
-            // 3 = 外部模拟解密（Unicorn 仿真，实验）
-            {
-                const char *const kMethods[] = {
-                    "解密关", "坐标解密", "UDP解密", "外部模拟解密"};
-                if (ImGui::Combo("解密方式##method",
-                                 &config.decrypt_method,
-                                 kMethods, 4))
-                {
-                    config.coordinate_decrypt =
-                        config.decrypt_method == 1;
-                    config.udp_decrypt = config.decrypt_method == 2;
-                    config.emu_decrypt = config.decrypt_method == 3;
-                }
-            }
-            ImGui::Checkbox("UDP 优先", &config.udp_priority);
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("开：先用 UDP 解出的坐标，查不到再回落内存直读\n"
-                                  "关：只用内存坐标，同时把 UDP 样本按位置就近绑定到 actor");
-            if (config.decrypt_method == 0)
-                ImGui::TextDisabled("解密已关闭：坐标与 UDP 都不走");
-            else if (config.decrypt_method == 1)
-                ImGui::TextDisabled("坐标解密：A/B 候选矩阵 + 状态位放宽 + 帧间连续");
-            else if (config.decrypt_method == 2)
-            {
-                ImGui::TextDisabled("UDP解密：TwT 抓包 + RC4 + 33 进制校验");
-                static const char *const kUdpBackends[] = {
-                    "自动 (优先 DFM)", "仅 TwT", "仅 DFM"};
-                ImGui::Combo("抓包后端##udpbackend",
-                             &config.udp_backend,
-                             kUdpBackends, 3);
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("自动 = 有 DFM 主 fd 就只用 DFM，不再隐式走 TwT；\n"
-                                      "驱动不兼容时再显式选「仅 TwT」；\n"
-                                      "连续 3 次初始化失败会自动停用，\n"
-                                      "切一次解密方式即可重试。");
-                ImGui::Checkbox("允许内核抓包（可能重启游戏）", &config.udp_kernel_allow);
-                if (ImGui::IsItemHovered())
-                    ImGui::SetTooltip("默认关：一个内核 ioctl / reboot syscall 都不发。\n"
-                                      "勾选后才初始化抓包；部分环境会被游戏自保护\n"
-                                      "或错误的 reboot 通道直接重启进程，风险自担。");
-            }
-            else
-            {
-                ImGui::TextDisabled("外部模拟解密：Unicorn 仿真，失败看状态行");
-                ImGui::Checkbox("首次定位后 Dump Shellcode", &config.emu_dump_shellcode);
-                ImGui::SameLine();
-                if (ImGui::Button("重新探测##emuret"))
-                    emu::RetryNow();
-
-                const emu::Status es = emu::GetStatus();
-                ImGui::Text("外部模拟：%s | 桥 %s | 候选 %d | Probe %s",
-                            es.wanted ? "开" : "关",
-                            es.bridgeReady ? "就绪" : "未就绪",
-                            es.candidates,
-                            es.probeOk ? "成功" : "失败");
-                ImGui::Text("模式：%s",
-                            es.mode == 1 ? "明文直读 (ComponentToWorld)"
-                                         : es.mode == 2 ? "桥仿真 (Unicorn)"
-                                                        : "未就绪");
-                ImGui::Text("Unicorn %s | 参数 %s | key=0x%llX ring=0x%llX",
-                            es.unicornReady ? "OK" : "FAIL",
-                            es.paramsReady ? "OK" : "FAIL",
-                            static_cast<unsigned long long>(es.keyOffset),
-                            static_cast<unsigned long long>(es.ringOffset));
-                ImGui::Text("组件入口 0x%llX (%s) | 扫描 %d 次",
-                            static_cast<unsigned long long>(es.componentHint),
-                            es.autoHint ? "自动抓取" : "文件/未就绪",
-                            es.probeAttempts);
-                ImGui::Text("坐标成功 %llu | 失败 %llu | PACGA %llu/%llu",
-                            static_cast<unsigned long long>(es.coordOk),
-                            static_cast<unsigned long long>(es.coordFail),
-                            static_cast<unsigned long long>(es.pacgaOk),
-                            static_cast<unsigned long long>(es.pacgaFail));
-                if (es.lastError[0] != '\0' && std::strcmp(es.lastError, "-") != 0)
-                    ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.35f, 1.0f),
-                                       "最近错误：%s", es.lastError);
-            }
-
-            ImGui::SliderInt("坐标补偿", &config.coordinate_compensation, -200, 200);
-            ImGui::SliderInt("页偏移", &config.page_offset, -64, 64);
-            ImGui::SliderInt("鼠标补偿", &config.mouse_compensation, -50, 50);
-            ImGui::Checkbox("手动回退", &config.manual_fallback);
-            ImGui::SameLine();
-            ImGui::Checkbox("脱框时打开", &config.frame_unlock);
-            ImGui::Checkbox("软件防闪", &config.software_flash_guard);
-            ImGui::SameLine();
-            if (ImGui::Button(config.decrypt_debug ? "解密调试：开"
-                                                   : "解密调试：关"))
-                config.decrypt_debug = !config.decrypt_debug;
-            ImGui::Separator();
-
-            unsigned long long packets = 0, coordinates = 0;
-            DFMPlayerEsp::GetUnpackCounters(packets, coordinates);
-            if (config.room_id > 0)
-                ImGui::Text("解包 %llu 包 | 坐标 %llu | 房间号：%04d",
-                            packets, coordinates, config.room_id);
-            else
-                ImGui::Text("解包 %llu 包 | 坐标 %llu | 房间号：----",
-                            packets, coordinates);
-            ImGui::SameLine();
-            if (ImGui::Button("清空计数##unpack"))
-                DFMPlayerEsp::ResetUnpackCounters();
-
-            {
-                const qingqingliyuan::udp::PipelineStats udp =
-                    qingqingliyuan::udp::SharedPipeline().GetStats();
-                ImGui::Text("UDP 状态：%s | 后端 %s | %s",
-                            qingqingliyuan::udp::StateName(udp.state),
-                            udp.capture_userspace ? "用户态 AF_PACKET"
-                                                  : (udp.capture_twt ? "内核 TwT" : "内核 DFM"),
-                            udp.capture_bound ? "已绑定端口" : "未绑定端口");
-                // v21: 内核链路可诊断性。以前内核起不来面板只会显示
-                // "已跳过抓包"，看不出是主 fd 没装、TwT 装不上、还是 init 被拒。
-                {
-                    const bool kernelFd =
-                        driver && driver->is_kernel_driver_connected();
-                    const bool kernelReady =
-                        driver && driver->udp_capture_kernel_ready();
-                    ImGui::Text("内核通道：主 fd %s | 抓包 %s | TwT fd %s",
-                                kernelFd ? "在" : "无",
-                                kernelReady ? "可试" : "不可用",
-                                udp.capture_twt ? "已启用" : "未启用");
-                }
-                if (udp.last_error[0] != '\0')
-                    ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.35f, 1.0f),
-                                       "抓包：%s", udp.last_error);
-                ImGui::Text(
-                    "抓包 %llu | 魔数 %llu | 解出 %llu (A %llu / B %llu)",
-                    static_cast<unsigned long long>(udp.packets_seen),
-                    static_cast<unsigned long long>(udp.packets_magic),
-                    static_cast<unsigned long long>(udp.decoded),
-                    static_cast<unsigned long long>(udp.decoded_a),
-                    static_cast<unsigned long long>(udp.decoded_b));
-                if (udp.capture_userspace)
-                    ImGui::TextDisabled("用户态抓包：socket 直读，未调用任何内核 ioctl");
-                ImGui::Text(
-                    "内核 captured %llu | overflow %llu | truncated %llu",
-                    static_cast<unsigned long long>(udp.capture.captured),
-                    static_cast<unsigned long long>(udp.capture.overflow),
-                    static_cast<unsigned long long>(udp.capture.truncated));
-                ImGui::Text(
-                    "密钥：%s | 尝试 %llu | 解压 %llu",
-                    qingqingliyuan::udp::KeySourceName(udp.key_source),
-                    static_cast<unsigned long long>(udp.key_attempts),
-                    static_cast<unsigned long long>(udp.inflate_hits));
-                ImGui::Text(
-                    "密钥链 候选 %llu | 节点 %llu | container 0x%llx | first 0x%llx | count %llu | 严格 %llu / 宽松 %llu",
-                    static_cast<unsigned long long>(udp.key_candidates),
-                    static_cast<unsigned long long>(udp.key_nodes),
-                    static_cast<unsigned long long>(udp.chain_container),
-                    static_cast<unsigned long long>(udp.chain_first),
-                    static_cast<unsigned long long>(udp.chain_count),
-                    static_cast<unsigned long long>(udp.chain_strict),
-                    static_cast<unsigned long long>(udp.chain_relaxed));
-                ImGui::Text("DFM 绑定句柄 0x%llx | 游戏 socket fd %d",
-                            static_cast<unsigned long long>(
-                                driver ? driver->udp_capture_handle() : 0),
-                            static_cast<int>(udp.capture_fd));
-                if (udp.last_type != 0)
-                    ImGui::Text(
-                        "末包 type=0x%X stream=0x%08X records=%u len=%llu",
-                        static_cast<unsigned int>(udp.last_type),
-                        static_cast<unsigned int>(udp.last_stream),
-                        static_cast<unsigned int>(udp.last_records),
-                        static_cast<unsigned long long>(udp.last_packet_len));
-
-                unsigned long long hits = 0, tableSize = 0;
-                unsigned long long walked = 0, scanned = 0;
-                DFMPlayerEsp::GetUdpCoordCounters(
-                    hits, tableSize, walked, scanned);
-                ImGui::Text(
-                    "坐标表 %llu 条 | 命中 %llu | 走表 %llu | 扫描 %llu",
-                    tableSize, hits, walked, scanned);
-                {
-                    const qingqingliyuan::udp::CoordinateStats coord =
-                        qingqingliyuan::udp::SharedCoordinates().GetStats();
-                    ImGui::Text(
-                        "绑定 %llu | 过期 %llu | 未命中 %llu | 丢弃 %llu",
-                        static_cast<unsigned long long>(coord.associated),
-                        static_cast<unsigned long long>(coord.expired),
-                        static_cast<unsigned long long>(coord.misses),
-                        static_cast<unsigned long long>(coord.rejected));
-                }
-                // 密钥未取到时允许手动填 32 位 hex（调试 / 复现）
-                if (udp.state == qingqingliyuan::udp::PipelineState::NeedKey ||
-                    udp.key_source == qingqingliyuan::udp::KeySource::None)
-                {
-                    static char keyHex[64] = {};
-                    ImGui::InputText("手动密钥##udpkey", keyHex, sizeof(keyHex));
-                    ImGui::SameLine();
-                    if (ImGui::Button("应用密钥##udpkey"))
-                    {
-                        if (qingqingliyuan::udp::SharedPipeline().SetKeyHex(keyHex))
-                            std::snprintf(keyHex, sizeof(keyHex), "%s", "");
-                    }
-                    ImGui::TextDisabled(
-                        "密钥静态不可得：先试 DFM_SGAME_PAYLOAD_KEY，"
-                        "再走 libapollo 对象链；仍失败时在此填 32 位 hex。");
-                }
-                // 解码链路自检：与抓包/密钥无关，单独验证 RC4+校验+走表+查表
-                if (ImGui::Button("解码自检##udpselftest"))
-                    qingqingliyuan::udp::RunDecoderSelfTest();
-                ImGui::TextWrapped("%s",
-                                   qingqingliyuan::udp::LastSelfTestReport());
-                if (tableSize == 0 && udp.decoded > 0)
-                    ImGui::TextDisabled(
-                        "已解出包但未解析出坐标：记录体布局与预期不符。");
-                // 解密出来的坐标明细：id + xyz，直接确认「人到底在哪」
-                const std::vector<qingqingliyuan::udp::CoordSample> udpSamples =
-                    qingqingliyuan::udp::SharedCoordinates().Snapshot(8);
-                if (!udpSamples.empty())
-                {
-                    ImGui::Separator();
-                    ImGui::Text("解出坐标 %u 条（最近 8 条）",
-                                static_cast<unsigned int>(udpSamples.size()));
-                    for (const qingqingliyuan::udp::CoordSample &sample : udpSamples)
-                    {
-                        ImGui::Text("id=%08X sub=%u  x=%.1f y=%.1f z=%.1f",
-                                    static_cast<unsigned int>(sample.id),
-                                    static_cast<unsigned int>(sample.subtype),
-                                    sample.x, sample.y, sample.z);
-                    }
-                }
-            }
-
-            if (config.decrypt_debug)
-            {
-                const QingQingliyuanCoordinates::Diagnostics debug =
-                    QingQingliyuanCoordinates::GetDiagnostics();
-                ImGui::Separator();
-                ImGui::Text(
-                    "调试帧 #%llu | 采样 %u | 成功 %u | 失败 %u",
-                    static_cast<unsigned long long>(debug.frame),
-                    static_cast<unsigned int>(debug.sampled),
-                    static_cast<unsigned int>(debug.succeeded),
-                    static_cast<unsigned int>(debug.failed));
-                ImGui::Text(
-                    "Mesh 尝试 %u 读 %u 有效 %u 选中 %u",
-                    static_cast<unsigned int>(debug.mesh.attempted),
-                    static_cast<unsigned int>(debug.mesh.readOk),
-                    static_cast<unsigned int>(debug.mesh.valid),
-                    static_cast<unsigned int>(debug.mesh.selected));
-                ImGui::Text(
-                    "Root 尝试 %u 读 %u 有效 %u 选中 %u",
-                    static_cast<unsigned int>(debug.root.attempted),
-                    static_cast<unsigned int>(debug.root.readOk),
-                    static_cast<unsigned int>(debug.root.valid),
-                    static_cast<unsigned int>(debug.root.selected));
-                ImGui::Text(
-                    "最后来源 %s | XYZ %.2f / %.2f / %.2f",
-                    QingQingliyuanCoordinates::SourceName(debug.lastSource),
-                    debug.lastX, debug.lastY, debug.lastZ);
-                ImGui::TextDisabled(
-                    "读命令：%s",
-                    config.frame_unlock
-                        ? "0xC0204405 缓存维护读（脱框时打开）"
-                        : "0xC0204403 普通读");
-            }
-            ImGui::EndTabItem();
-        }
-
-        if (ImGui::BeginTabItem("人物"))
-        {
-            ImGui::Checkbox("射线", &config.line);
-            ImGui::SameLine();
-            ImGui::Checkbox("方框", &config.box);
-            ImGui::SameLine();
-            ImGui::Checkbox("骨骼", &config.bone);
-            ImGui::Checkbox("名字", &config.name);
-            ImGui::SameLine();
-            ImGui::Checkbox("距离", &config.distance);
-            ImGui::SameLine();
-            ImGui::Checkbox("血量", &config.health);
-            ImGui::Checkbox("武器", &config.weapon);
-            ImGui::SameLine();
-            ImGui::Checkbox("装备", &config.equipment);
-            ImGui::SameLine();
-            ImGui::Checkbox("屏外箭头", &config.outofscreen);
-            ImGui::Checkbox("重量", &config.weight);
-            ImGui::EndTabItem();
-        }
-
-        if (ImGui::BeginTabItem("自瞄"))
-        {
-            ImGui::Checkbox("陀螺仪自瞄", &config.aimbot);
-            ImGui::Checkbox("自瞄曲线", &config.aim_humanized);
-            ImGui::SameLine();
-            ImGui::Checkbox("X轴反转", &config.aim_invert_x);
-            ImGui::SameLine();
-            ImGui::Checkbox("Y轴反转", &config.aim_invert_y);
-            ImGui::RadioButton("头", &config.aim_bone_priority, 0);
-            ImGui::SameLine();
-            ImGui::RadioButton("胸", &config.aim_bone_priority, 1);
-            ImGui::RadioButton("准星最近", &config.aim_target_priority, 0);
-            ImGui::SameLine();
-            ImGui::RadioButton("距离最近", &config.aim_target_priority, 1);
-            ImGui::Checkbox("开镜", &config.aim_scope_trigger);
-            ImGui::SameLine();
-            ImGui::Checkbox("开火", &config.aim_fire_trigger);
-            ImGui::Checkbox("开火持锁", &config.aim_continuous);
-            ImGui::SameLine();
-            ImGui::Checkbox("倒地不瞄", &config.aim_ignore_down);
-            ImGui::SliderInt("范围", &config.aim_range, 20, 500);
-            ImGui::SliderInt("速度", &config.aim_strength, 1, 100);
-            ImGui::SliderFloat(
-                "子弹速度",
-                &config.aim_bullet_speed,
-                1000.0f,
-                120000.0f);
-            ImGui::SliderFloat("预判", &config.aim_prediction_factor, 0.1f, 5.0f);
-            ImGui::SliderFloat("压枪", &config.aim_recoil_strength, 0.0f, 8.0f);
-            ImGui::EndTabItem();
-        }
-
-        if (ImGui::BeginTabItem("物资"))
-        {
-            ImGui::Checkbox("物资", &config.material);
-            ImGui::SameLine();
-            ImGui::Checkbox("容器", &config.container);
-            ImGui::SameLine();
-            ImGui::Checkbox("电脑", &config.computer);
-            ImGui::Checkbox("显示未知容器", &config.show_unknown_container);
-            ImGui::SliderInt("物品价格", &config.item_price, 0, 10);
-            ImGui::SliderInt(
-                "密码门/电脑距离",
-                &config.password_computer_distance,
-                0,
-                500);
-            ImGui::EndTabItem();
-        }
-
-        if (ImGui::BeginTabItem("过滤"))
-        {
-            ImGui::Checkbox("队友", &config.teammate);
-            ImGui::SameLine();
-            ImGui::Checkbox("忽略人机", &config.ignore_bot);
-            ImGui::Checkbox("靶场模式", &config.shooting_range_mode);
-            ImGui::SameLine();
-            ImGui::Checkbox("大战场模式", &config.large_battlefield_mode);
-            ImGui::Checkbox("玩家盒子", &config.player_box);
-            ImGui::SameLine();
-            ImGui::Checkbox("人机盒子", &config.bot_box);
-            ImGui::Checkbox("隐藏已开容器", &config.hide_opened_container);
-            ImGui::SameLine();
-            ImGui::Checkbox("隐藏已开盒子", &config.hide_opened_box);
-            ImGui::Separator();
-            ImGui::Checkbox("类名过滤", &config.class_filter_enable);
-            ImGui::SameLine();
-            ImGui::Checkbox("类名日志", &config.class_log_dump);
-            ImGui::Checkbox("未知类名也画", &config.class_filter_unknown);
-            if (ImGui::IsItemHovered())
-                ImGui::SetTooltip("默认只画 Character / Pawn / PlayerController；\n"
-                                  "打开后未识别类名也进入绘制（v11 全画行为）。");
-            char classFilterBuf[96]{};
-            std::snprintf(classFilterBuf, sizeof(classFilterBuf), "%s",
-                          config.class_filter.c_str());
-            if (ImGui::InputText("类名(逗号分隔)", classFilterBuf,
-                                 sizeof(classFilterBuf)))
-            {
-                config.class_filter = classFilterBuf;
-            }
-            ImGui::EndTabItem();
-        }
-
-        if (ImGui::BeginTabItem("雷达"))
-        {
-            ImGui::Checkbox("雷达", &config.radar);
-            ImGui::Checkbox("雷达移动", &config.radar_move);
-            ImGui::Checkbox("大地图", &config.big_map);
-            static const char *const kMapPositions[] = {
-                "小地图", "大地图居中", "右下大图", "右上大图", "左大图"};
-            ImGui::Combo("地图位置", &config.map_position, kMapPositions, 5);
-            ImGui::SliderInt("地图缩放", &config.map_zoom, 25, 400, "%d%%");
-            ImGui::Checkbox("图标跟随头像", &config.icon_follow_avatar);
-            ImGui::SliderInt("雷达节点", &config.radar_nodes, 0, 4);
-            ImGui::EndTabItem();
-        }
-
-        ImGui::EndTabBar();
+        ImGui::SetNextWindowPos(ImVec2(100.0f, 125.0f), ImGuiCond_Always);
+        g_reset_window_pos_next = false;
+    }
+    else
+    {
+        ImGui::SetNextWindowPos(ImVec2(100.0f, 125.0f), ImGuiCond_FirstUseEver);
     }
 
-    ImGui::Separator();
-    if (ImGui::Button("关闭", ImVec2(-FLT_MIN, 0.0f)))
-        running_flag = false;
+    const ImGuiWindowFlags windowFlags =
+        ImGuiWindowFlags_NoTitleBar |
+        ImGuiWindowFlags_NoCollapse |
+        ImGuiWindowFlags_NoScrollbar |
+        ImGuiWindowFlags_NoScrollWithMouse;
 
-    g_window = ImGui::GetCurrentWindow();
+    if (ImGui::Begin("QingQingliyuan", nullptr, windowFlags))
+    {
+        const float fps = ImGui::GetIO().Framerate;
+        DrawTopBar(fps);
+
+        const float footerH = ImGui::GetFrameHeight() + 26.0f;
+        const float bodyH = std::max(ImGui::GetContentRegionAvail().y - footerH, 160.0f);
+
+        // 左侧导航栏
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, qqly::ui::CardBg());
+        ImGui::PushStyleColor(ImGuiCol_Border, qqly::ui::BorderColor());
+        ImGui::PushStyleVar(ImGuiStyleVar_ChildRounding, 10.0f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(8.0f, 8.0f));
+        const bool sidebarOpen = ImGui::BeginChild(
+            "##sidebar",
+            ImVec2(150.0f, bodyH),
+            ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding,
+            ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+        ImGui::PopStyleVar(2);
+        ImGui::PopStyleColor(2);
+
+        if (sidebarOpen)
+        {
+            static const char *const kTabs[] = {
+                "总览", "解密", "人物", "自瞄", "物资", "过滤", "雷达"};
+            for (int i = 0; i < 7; ++i)
+            {
+                if (qqly::ui::NavItem(kTabs[i], g_active_tab == i))
+                    g_active_tab = i;
+            }
+        }
+        ImGui::EndChild();
+
+        ImGui::SameLine(0.0f, 10.0f);
+
+        // 右侧可滚动内容区
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.0f, 0.0f, 0.0f, 0.0f));
+        const bool contentOpen = ImGui::BeginChild(
+            "##content",
+            ImVec2(0.0f, bodyH),
+            ImGuiChildFlags_None,
+            ImGuiWindowFlags_AlwaysVerticalScrollbar);
+        ImGui::PopStyleColor();
+
+        if (contentOpen)
+        {
+            switch (g_active_tab)
+            {
+            case 0: DrawTabOverview(fps); break;
+            case 1: DrawTabDecrypt();     break;
+            case 2: DrawTabPlayer();      break;
+            case 3: DrawTabAim();         break;
+            case 4: DrawTabLoot();        break;
+            case 5: DrawTabFilter();      break;
+            case 6: DrawTabRadar();       break;
+            default: DrawTabOverview(fps); break;
+            }
+        }
+        ImGui::EndChild();
+
+        // 底栏操作区
+        ImGui::Dummy(ImVec2(0.0f, 2.0f));
+        ImGui::Separator();
+        ImGui::Dummy(ImVec2(0.0f, 4.0f));
+
+        const float availFooterW = ImGui::GetContentRegionAvail().x;
+        const float btnH = ImGui::GetFrameHeight() + 4.0f;
+        const float gap = 8.0f;
+        const float actionBtnW = std::min(148.0f, std::max((availFooterW - gap * 2.0f) * 0.30f, 96.0f));
+        const float closeBtnW = std::min(120.0f, std::max(availFooterW - actionBtnW * 2.0f - gap * 2.0f, 84.0f));
+
+        if (qqly::ui::PrimaryButton("保存设置", ImVec2(actionBtnW, btnH)))
+            saveConfig();
+        ImGui::SameLine(0.0f, gap);
+        if (qqly::ui::GhostButton("刷新进程", ImVec2(actionBtnW, btnH)))
+            init_game();
+        ImGui::SameLine();
+        const float closeX = ImGui::GetCursorPosX() +
+                             std::max(ImGui::GetContentRegionAvail().x - closeBtnW, 0.0f);
+        ImGui::SetCursorPosX(closeX);
+        if (qqly::ui::DangerButton("关闭", ImVec2(closeBtnW, btnH)))
+            running_flag = false;
+
+        g_window = ImGui::GetCurrentWindow();
+    }
     ImGui::End();
 }
 
@@ -630,12 +1010,7 @@ void DrawWatermark(ImDrawList *draw)
             local.tm_min,
             local.tm_sec);
     }
-    draw->AddText(
-        ImVec2(168.0f, static_cast<float>(abs_ScreenY - 70)),
-        IM_COL32(255, 255, 255, 190),
-        text);
 
-    // 绘制人物计数：一眼确认到底有没有画到人。
     const DFMPlayerEsp::Stats stats = DFMPlayerEsp::GetStats();
     char counts[192]{};
     std::snprintf(
@@ -647,11 +1022,6 @@ void DrawWatermark(ImDrawList *draw)
         stats.actorRecords,
         stats.boneSuccess,
         DFMEspRuntime::Status());
-    draw->AddText(
-        ImVec2(168.0f, static_cast<float>(abs_ScreenY - 92)),
-        stats.drawnPlayers > 0 ? IM_COL32(120, 255, 120, 230)
-                               : IM_COL32(255, 210, 120, 230),
-        counts);
 
     char coord[224]{};
     std::snprintf(
@@ -664,30 +1034,76 @@ void DrawWatermark(ImDrawList *draw)
         stats.coordRoot,
         stats.coordUdp,
         stats.coordEmu);
+
+    char fourthLine[160]{};
+    ImU32 fourthColor = 0;
+    bool hasFourthLine = false;
+    if (stats.coordSuspect > 0)
+    {
+        std::snprintf(
+            fourthLine,
+            sizeof(fourthLine),
+            "坐标疑似加密：%d 个实体候选被拒 → 解密页开坐标/UDP/外部模拟",
+            stats.coordSuspect);
+        fourthColor = IM_COL32(255, 120, 120, 235);
+        hasFourthLine = true;
+    }
+    else if (stats.actorRecords == 0)
+    {
+        std::snprintf(
+            fourthLine,
+            sizeof(fourthLine),
+            "%s",
+            "缓存 0：迷雾/服务器只同步视野内实体（不是绘制故障）");
+        fourthColor = IM_COL32(200, 200, 200, 190);
+        hasFourthLine = true;
+    }
+
+    // 计算文本块外接框，先绘制圆角半透明底板与 1px 描边
+    const float baseX = 168.0f;
+    const float yTime = static_cast<float>(abs_ScreenY - 70);
+    const float yCounts = static_cast<float>(abs_ScreenY - 92);
+    const float yCoord = static_cast<float>(abs_ScreenY - 114);
+    const float yFourth = static_cast<float>(abs_ScreenY - 136);
+
+    const ImVec2 szTime = ImGui::CalcTextSize(text);
+    const ImVec2 szCounts = ImGui::CalcTextSize(counts);
+    const ImVec2 szCoord = ImGui::CalcTextSize(coord);
+    const ImVec2 szFourth = hasFourthLine ? ImGui::CalcTextSize(fourthLine) : ImVec2(0.0f, 0.0f);
+
+    const float maxW = std::max(
+        std::max(szTime.x, szCounts.x),
+        std::max(szCoord.x, szFourth.x));
+    const float topY = hasFourthLine ? yFourth : yCoord;
+    const float bottomY = yTime + szTime.y;
+    const ImVec2 boxMin(baseX - 8.0f, topY - 8.0f);
+    const ImVec2 boxMax(baseX + maxW + 8.0f, bottomY + 8.0f);
+
+    draw->AddRectFilled(boxMin, boxMax, IM_COL32(16, 18, 24, 170), 8.0f);
+    draw->AddRect(boxMin, boxMax, IM_COL32(255, 255, 255, 24), 8.0f, 0, 1.0f);
+
     draw->AddText(
-        ImVec2(168.0f, static_cast<float>(abs_ScreenY - 114)),
+        ImVec2(baseX, yTime),
+        IM_COL32(255, 255, 255, 190),
+        text);
+
+    draw->AddText(
+        ImVec2(baseX, yCounts),
+        stats.drawnPlayers > 0 ? IM_COL32(120, 255, 120, 230)
+                               : IM_COL32(255, 210, 120, 230),
+        counts);
+
+    draw->AddText(
+        ImVec2(baseX, yCoord),
         stats.coordFail > 0 ? IM_COL32(255, 190, 110, 220)
                             : IM_COL32(160, 220, 255, 210),
         coord);
 
-    if (stats.coordSuspect > 0)
-    {
-        char suspect[160]{};
-        std::snprintf(
-            suspect,
-            sizeof(suspect),
-            "坐标疑似加密：%d 个实体候选被拒 → 解密页开坐标/UDP/外部模拟",
-            stats.coordSuspect);
-        draw->AddText(
-            ImVec2(168.0f, static_cast<float>(abs_ScreenY - 136)),
-            IM_COL32(255, 120, 120, 235),
-            suspect);
-    }
-    else if (stats.actorRecords == 0)
+    if (hasFourthLine)
     {
         draw->AddText(
-            ImVec2(168.0f, static_cast<float>(abs_ScreenY - 136)),
-            IM_COL32(200, 200, 200, 190),
-            "缓存 0：迷雾/服务器只同步视野内实体（不是绘制故障）");
+            ImVec2(baseX, yFourth),
+            fourthColor,
+            fourthLine);
     }
 }
