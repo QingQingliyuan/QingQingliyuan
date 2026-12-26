@@ -7,6 +7,7 @@
 #include "driver/driver.h"
 #include "emu/emu_log.h"
 #include "emu/emu_runtime.h"
+#include "decrypt/breakpoint_decrypt.h"
 #include "frame_pacer.h"
 #include "native_surface/ANativeWindowCreator.h"
 
@@ -304,6 +305,9 @@ int main()
         {
             emu::Tick(gameReady ? game_pid : 0,
                       gameReady ? libUE4 : 0);
+            QingQingliyuanBreakpointDecrypt::Tick(
+                gameReady ? static_cast<int32_t>(game_pid) : 0,
+                gameReady ? static_cast<uint64_t>(libUE4) : 0);
 
             graphics->NewFrame();
             Layout_tick_UI();

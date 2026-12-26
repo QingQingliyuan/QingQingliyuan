@@ -17,6 +17,8 @@ enum class Source : int
     // v24: AActor::ReplicatedMovement(0x9C)->Location(0x18)
     // 远端真人玩家的权威坐标，ComponentToWorld 对他们不成立。
     RepMovement = 7,
+    // v40: 断点解密（decrypt_method==4）—— TwT 硬件断点命中后查坐标表。
+    Breakpoint = 8,
 };
 
 struct CandidateStats

@@ -60,7 +60,7 @@ Runtime behavior:
 - v29 (2026-12-19): [NOTES_v29.md](NOTES_v29.md) — batch camera POV scan (384 -> 1 ioctl/frame), async `ValidateWorld`, `init_game` scan contention guard, 64 KB chunked + throttled `FindGWorldSlots` with early abort.
 - v28 (2026-12-19): [NOTES_v28.md](NOTES_v28.md) — async actor snapshots, less render-thread I/O, no sync GObjects fallback.
 - v28 decrypt research: [DECRYPT_DIFF_v28.md](DECRYPT_DIFF_v28.md) — static comparison with the newer external ELF; no new algorithm claimed.
-- v40 breakpoint-decrypt research (branch only, **not wired**): [NOTES_v40_breakpoint_decrypt.md](NOTES_v40_breakpoint_decrypt.md) — static notes on the `0xc220f8` SIGTRAP breakpoint-decrypt callback (STATE offsets, stack-slice decode, hash-table store) and the TwT hardware-breakpoint ABI field map (`bp_user_pt_regs`/`bp_hit_item`).
+- v40 breakpoint-decrypt (**wired**, `decrypt_method=4`): [NOTES_v40_breakpoint_decrypt.md](NOTES_v40_breakpoint_decrypt.md) — TwT hardware exec breakpoint on the libUE4 target-function signature → hit record → stack-slice decode → coordinate table; UI 解密页 → 解密方式 → 断点解密 (manual, default off).
 
 ## Logs
 
@@ -72,8 +72,8 @@ Key lines: `objects-scan HIT/MISS`, `ULevel 数组链命中`,
 ## Decrypt
 
 Default off. The decrypt page offers: off / coordinate decrypt / UDP decrypt /
-external emulation decrypt (Unicorn + PACGA oracle).
+external emulation decrypt (Unicorn + PACGA oracle) / breakpoint decrypt (v40, TwT HW BP).
 
-v40 (branch only, not wired): [NOTES_v40_breakpoint_decrypt.md](NOTES_v40_breakpoint_decrypt.md)
-— static notes on the `0xc220f8` SIGTRAP breakpoint-decrypt callback and its
-TwT hardware-breakpoint ABI field map. No decrypt_method value or UI entry is added.
+v40 breakpoint-decrypt: [NOTES_v40_breakpoint_decrypt.md](NOTES_v40_breakpoint_decrypt.md)
+— select 解密页 → 解密方式 → 断点解密. It is not auto-enabled; it needs the TwT driver
+BP_* ABI. See the notes for unresolved runtime questions; not device-validated yet.

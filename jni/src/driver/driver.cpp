@@ -1555,6 +1555,78 @@ bool paradise_driver::twt_read_mem(pid_t target_pid, uintptr_t addr,
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// v40: TwT hardware-breakpoint ABI (kernel.h BP_* ioctls 19..30)
+// ---------------------------------------------------------------------------
+bool paradise_driver::twt_bp_init()
+{
+    if (twt_fd < 0)
+    {
+        errno = EBADF;
+        return false;
+    }
+    return twt_ioctl_locked(TWT_BP_INIT_CMD, nullptr);
+}
+
+uint64_t paradise_driver::twt_bp_inst(int32_t target_pid, uint64_t addr,
+                                      uint32_t bp_len, uint32_t bp_type,
+                                      uint32_t flags)
+{
+    if (twt_fd < 0 || target_pid <= 0 || addr == 0)
+        return 0;
+    twt_bp_inst_args args{};
+    args.pid = target_pid;
+    args.addr = addr;
+    args.bp_len = bp_len;
+    args.bp_type = bp_type;
+    args.flags = flags;
+    if (!twt_ioctl_locked(TWT_BP_INST, &args))
+        return 0;
+    // BP_INST 成功后把 handle 回写到 args.addr。
+    return args.addr;
+}
+
+bool paradise_driver::twt_bp_uninst(uint64_t handle)
+{
+    if (twt_fd < 0 || handle == 0)
+        return false;
+    uint64_t h = handle;
+    return twt_ioctl_locked(TWT_BP_UNINST, &h);
+}
+
+bool paradise_driver::twt_bp_get_hit_count(uint64_t handle,
+                                           uint64_t *total_count,
+                                           uint64_t *item_arr_count)
+{
+    if (twt_fd < 0 || handle == 0)
+        return false;
+    twt_bp_get_hit_count_arg args{};
+    args.handle = handle;
+    if (!twt_ioctl_locked(TWT_BP_GET_HIT_COUNT, &args))
+        return false;
+    if (total_count)
+        *total_count = args.hit_total_count;
+    if (item_arr_count)
+        *item_arr_count = args.hit_item_arr_count;
+    return true;
+}
+
+size_t paradise_driver::twt_bp_get_hit_items(uint64_t handle,
+                                             twt_bp_hit_item *buffer,
+                                             size_t max_items)
+{
+    if (twt_fd < 0 || handle == 0 || buffer == nullptr || max_items == 0)
+        return 0;
+    twt_bp_get_hit_items_args args{};
+    args.handle = handle;
+    args.user_buffer_ptr = reinterpret_cast<uint64_t>(buffer);
+    args.max_bytes = static_cast<uint64_t>(max_items) * sizeof(twt_bp_hit_item);
+    args.items_copied = 0;
+    if (!twt_ioctl_locked(TWT_BP_GET_HIT_ITEMS, &args))
+        return 0;
+    return static_cast<size_t>(args.items_copied);
+}
+
 bool paradise_driver::hwbp_add(const HW_BP_INFO * /*info*/)
 {
     // TODO(布局待定: 0x4110440f dfm_hwb_set, 0x110)

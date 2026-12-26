@@ -10,6 +10,7 @@
 #include "draw.h"
 #include "physx_los.h"
 #include "decrypt/coordinate_selection.h"
+#include "decrypt/breakpoint_decrypt.h"
 #include "decrypt/udp_coordinate_table.h"
 #include "emu/emu_runtime.h"
 
@@ -1059,6 +1060,41 @@ uint64_t g_repEncryptedSeen = 0;
                 g_coordinateDiagnostics.lastX = ex;
                 g_coordinateDiagnostics.lastY = ey;
                 g_coordinateDiagnostics.lastZ = ez;
+                return true;
+            }
+        }
+
+        // v40: 断点解密（decrypt_method==4）：查 0xc220f8 命中表。
+        // 原模块的键是 ptr（函数参数对象）；这里依次试 RootComponent、actor、mesh。
+        // 只有位置，没有骨骼旋转，与外部模拟解密一样按「仅位置」模式绘制。
+        if (config.breakpoint_decrypt && rootPointerValid)
+        {
+            float bx = 0.0f, by = 0.0f, bz = 0.0f;
+            bool hit = QingQingliyuanBreakpointDecrypt::TryReadCoordinate(root, bx, by, bz);
+            if (!hit && actor != 0 && actor != root)
+                hit = QingQingliyuanBreakpointDecrypt::TryReadCoordinate(actor, bx, by, bz);
+            if (!hit && mesh != 0 && mesh != root && mesh != actor)
+                hit = QingQingliyuanBreakpointDecrypt::TryReadCoordinate(mesh, bx, by, bz);
+            if (hit)
+            {
+                component = {};
+                component.Rotation.w = 1.0f;
+                component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
+                component.Translation = Vector3{
+                    bx,
+                    by,
+                    bz + static_cast<float>(config.coordinate_compensation)};
+                result.memoryFallback = true;
+                result.udp = true;
+                ++g_espStats.coordOk;
+                ++g_espStats.coordBp;
+                ++g_coordinateDiagnostics.succeeded;
+                CountUnpackCoordinate();
+                g_coordinateDiagnostics.lastSource =
+                    QingQingliyuanCoordinates::Source::Breakpoint;
+                g_coordinateDiagnostics.lastX = bx;
+                g_coordinateDiagnostics.lastY = by;
+                g_coordinateDiagnostics.lastZ = bz;
                 return true;
             }
         }
