@@ -72,6 +72,11 @@ uint64_t g_dropped = 0;
 uint64_t g_last_init_try_ms = 0;
 uint64_t g_last_scan_try_ms = 0;
 uint64_t g_last_error_log_ms = 0;
+uint64_t g_last_stats_log_ms = 0;
+int g_logged_entry_hits = 0;
+int g_logged_ret_hits = 0;
+int g_logged_lookup_hits = 0;
+int g_logged_raw_hits = 0;
 char g_last_error[160] = "-";
 
 // 当前 libUE4 的 KismetMathLibrary::DecVector 原生实现由全局槽 +0x200beb60 注册，
@@ -237,6 +242,12 @@ bool ResolveCurrentDecryptFunction(uint64_t &entry, uint64_t &ret)
         SetError("libUE4 +0x200beb60 解密函数指针非法");
         return false;
     }
+    uint8_t mode = 0;
+    const bool modeOk = ReadTarget(g_base + 0x200beb68, &mode, sizeof(mode));
+    EMU_LOGI("bpdecrypt: pipeline mode=0x%02X (%s) decryptFn=0x%llX (offset=0x%llX)",
+             static_cast<unsigned>(mode), modeOk ? "readable" : "unreadable",
+             static_cast<unsigned long long>(fn),
+             static_cast<unsigned long long>(fn - g_base));
     constexpr size_t kMaxCode = 0x4000;
     std::vector<uint8_t> code(kMaxCode);
     size_t got = kMaxCode;
@@ -295,11 +306,30 @@ void StoreRecord(const HitDecoded &d)
 void ProcessHit(const twt_bp_hit_item &it)
 {
     const twt_bp_user_pt_regs &r = it.regs_info;
-    if (g_entry_pc != 0 && it.hit_addr == g_entry_pc)
+    if (g_logged_raw_hits < 6)
+    {
+        ++g_logged_raw_hits;
+        EMU_LOGI("bpdecrypt: raw hit tid=%llu hit_addr=0x%llX pc=0x%llX entry=0x%llX ret=0x%llX x0=0x%llX",
+                 static_cast<unsigned long long>(it.task_id),
+                 static_cast<unsigned long long>(it.hit_addr),
+                 static_cast<unsigned long long>(r.pc),
+                 static_cast<unsigned long long>(g_entry_pc),
+                 static_cast<unsigned long long>(g_target_pc),
+                 static_cast<unsigned long long>(r.regs[0]));
+    }
+    const uint64_t addr = it.hit_addr;
+    if (g_entry_pc != 0 && (addr == g_entry_pc || r.pc == g_entry_pc))
     {
         const uint64_t handler = r.regs[0]; // x0 = FEncHandler*
         if (handler < 0x10000ULL || handler >= 0x0001000000000000ULL)
             return;
+        if (g_logged_entry_hits < 5)
+        {
+            ++g_logged_entry_hits;
+            EMU_LOGI("bpdecrypt: entry hit tid=%llu x0=0x%llX",
+                     static_cast<unsigned long long>(it.task_id),
+                     static_cast<unsigned long long>(handler));
+        }
         std::lock_guard<std::mutex> lock(g_pending_mu);
         auto &q = g_pending_by_tid[it.task_id];
         q.push_back(handler);
@@ -307,7 +337,7 @@ void ProcessHit(const twt_bp_hit_item &it)
             q.pop_front();
         return;
     }
-    if (g_target_pc == 0 || it.hit_addr != g_target_pc)
+    if (g_target_pc == 0 || (addr != g_target_pc && r.pc != g_target_pc))
         return;
 
     uint64_t handler = 0;
@@ -332,6 +362,14 @@ void ProcessHit(const twt_bp_hit_item &it)
     std::memcpy(d.vec3_b, &r.vregs[0], 12);
     std::memcpy(d.vec3_a, d.vec3_b, sizeof(d.vec3_a));
     d.valid = true;
+    if (g_logged_ret_hits < 5)
+    {
+        ++g_logged_ret_hits;
+        EMU_LOGI("bpdecrypt: ret hit tid=%llu handler=0x%llX Q0=(%.3f,%.3f,%.3f)",
+                 static_cast<unsigned long long>(it.task_id),
+                 static_cast<unsigned long long>(handler),
+                 d.vec3_b[0], d.vec3_b[1], d.vec3_b[2]);
+    }
     StoreRecord(d);
 }
 
@@ -412,6 +450,11 @@ void Reset()
     g_dropped = 0;
     g_last_init_try_ms = 0;
     g_last_scan_try_ms = 0;
+    g_last_stats_log_ms = 0;
+    g_logged_entry_hits = 0;
+    g_logged_ret_hits = 0;
+    g_logged_lookup_hits = 0;
+    g_logged_raw_hits = 0;
     SetError("-");
 }
 
@@ -542,6 +585,23 @@ void Tick(int32_t pid, uint64_t libUE4)
     poll(g_handle_ret, total_ret, pending_ret);
     g_total_hits = total_entry + total_ret;
     g_pending = pending_entry + pending_ret;
+    if (now - g_last_stats_log_ms >= 5000)
+    {
+        g_last_stats_log_ms = now;
+        size_t queued = 0;
+        {
+            std::lock_guard<std::mutex> lock(g_pending_mu);
+            for (const auto &kv : g_pending_by_tid)
+                queued += kv.second.size();
+        }
+        EMU_LOGI("bpdecrypt: stats entry_hits=%llu entry_pending=%llu ret_hits=%llu ret_pending=%llu stored=%llu dropped=%llu queued=%zu",
+                 static_cast<unsigned long long>(total_entry),
+                 static_cast<unsigned long long>(pending_entry),
+                 static_cast<unsigned long long>(total_ret),
+                 static_cast<unsigned long long>(pending_ret),
+                 static_cast<unsigned long long>(g_stored),
+                 static_cast<unsigned long long>(g_dropped), queued);
+    }
 }
 
 bool TryReadCoordinate(uint64_t key, float &x, float &y, float &z)
@@ -571,6 +631,13 @@ bool TryReadCoordinate(uint64_t key, float &x, float &y, float &z)
             x = v[0];
             y = v[1];
             z = v[2];
+            if (g_logged_lookup_hits < 5)
+            {
+                ++g_logged_lookup_hits;
+                EMU_LOGI("bpdecrypt: lookup hit key=0x%llX cand=0x%llX -> (%.2f,%.2f,%.2f)",
+                         static_cast<unsigned long long>(key),
+                         static_cast<unsigned long long>(cand), x, y, z);
+            }
             return true;
         }
     }
