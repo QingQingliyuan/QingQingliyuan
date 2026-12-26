@@ -187,11 +187,13 @@ int UdpCapture::OpenLocked(bool allowHandshake)
         LOGE("TwT handshake skipped: reboot syscall not hooked by KO");
         return -1;
     }
+    // kernel.h c_driver() 的握手没有环境变量门槛。allowHandshake 已经由调用方
+    // 显式打开（仅 TwT 后端），这里只保留 QQLY_TWT_HANDSHAKE=0 作为禁用开关。
     const char *const handshakeEnv = getenv("QQLY_TWT_HANDSHAKE");
-    if (handshakeEnv == nullptr || strcmp(handshakeEnv, "1") != 0)
+    if (handshakeEnv != nullptr && strcmp(handshakeEnv, "0") == 0)
     {
         stats_.last_errno = ENOSYS;
-        LOGE("TwT handshake skipped: set QQLY_TWT_HANDSHAKE=1 to opt in");
+        LOGE("TwT handshake disabled by QQLY_TWT_HANDSHAKE=0");
         return -1;
     }
 

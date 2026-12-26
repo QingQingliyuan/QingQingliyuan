@@ -555,11 +555,20 @@ int paradise_driver::install_twt_fd(bool &owned_out)
     //    对齐 kernel.h MY_CALL。v36: 必须先过 RebootSyscallHooked() 探针。
     //    旧实现无条件发：KO 没挂钩时 142 落到厂商 reboot 实现，部分内核
     //    不校验 magic 直接重启整机 —— 「进内核模式就重启」的根因之一。
-    if (!RebootSyscallHooked())
+    // kernel.h c_driver() 的做法是直接 MY_CALL(0x114514, 0x1919810, 0x2778, &fd)。
+    // 这里保留 reboot 探针作为首选判据；如果探针失败但 /proc/modules 或
+    // /sys/module 已能看到 TwT 模块（或显式 QQLY_TWT_FORCE_HANDSHAKE=1），
+    // 仍然按头文件发一次握手，避免「模块已加载但探针返回值不兼容」被误判成没驱动。
+    const char *const forceHandshake = std::getenv("QQLY_TWT_FORCE_HANDSHAKE");
+    const bool hooked = RebootSyscallHooked();
+    const bool force = forceHandshake != nullptr && std::strcmp(forceHandshake, "1") == 0;
+    if (!hooked && !force && !TwtModuleLoaded())
     {
-        DRIVER_LOGW("TwT handshake skipped: reboot syscall 142 not hooked by KO");
+        DRIVER_LOGW("TwT handshake skipped: reboot syscall 142 not hooked and no twt module");
         return -1;
     }
+    if (!hooked)
+        DRIVER_LOGW("TwT handshake: reboot probe false (module/force present), trying kernel.h MY_CALL anyway");
     handle = InjectTwtDriverFd();
     if (handle >= 0)
     {
@@ -862,8 +871,7 @@ pid_t paradise_driver::get_pid(const char *name)
         twt_request_cmd req{};
         req.pid = 0;
         req.addr = 0;
-        req.buffer = buf;
-        req.size = std::strlen(buf) + 1;
+        req.buffer = buf; // kernel.h get_name_pid / get_module_base 均不设置 size
         if (twt_ioctl_locked(TWT_IOCTL_GET_PID, &req) && req.pid > 0)
             return req.pid;
         return FindProcessByCmdline(name);
@@ -915,8 +923,7 @@ uintptr_t paradise_driver::get_module_base_process(pid_t target_pid, const char 
         twt_request_cmd req{};
         req.pid = target_pid;
         req.addr = 0;
-        req.buffer = buf;
-        req.size = std::strlen(buf) + 1;
+        req.buffer = buf; // kernel.h get_name_pid / get_module_base 均不设置 size
         if (twt_ioctl_locked(TWT_IOCTL_MODULE_BASE, &req) && req.addr != 0)
             return static_cast<uintptr_t>(req.addr);
         const uintptr_t from_maps = FindModuleBaseInMaps(target_pid, name);
@@ -1505,7 +1512,17 @@ bool paradise_driver::twt_available()
 {
     if (twt_fd >= 0)
         return true;
-    return twt_udp_.Open();
+    // 主路与支路共用同一个 kernel.h c_driver fd：缺 fd 时按头文件握手/接管一次，
+    // 成功后同时挂到 UDP 支路，避免支路再走一遍 Open()（v35 起默认不握手）。
+    bool owned = false;
+    const int opened = install_twt_fd(owned);
+    if (opened < 0)
+        return false;
+    twt_fd = opened;
+    twt_fd_owned_ = owned;
+    if (twt_udp_.Handle() < 0)
+        twt_udp_.AttachBorrowedFd(twt_fd);
+    return true;
 }
 
 bool paradise_driver::twt_read_mem(pid_t target_pid, uintptr_t addr,
@@ -1514,28 +1531,7 @@ bool paradise_driver::twt_read_mem(pid_t target_pid, uintptr_t addr,
     if (target_pid <= 0 || buffer == nullptr || size == 0)
         return false;
 
-    if (twt_fd >= 0)
-    {
-        std::size_t done = 0;
-        while (done < size)
-        {
-            const std::size_t chunk = std::min(kTwtMaxXfer, size - done);
-            twt_request_cmd request{};
-            request.pid = target_pid;
-            request.addr = static_cast<uintptr_t>((static_cast<uint64_t>(addr) + done) & kTwtAddrMask);
-            request.buffer = static_cast<char *>(buffer) + done;
-            request.size = chunk;
-            if (!twt_ioctl_locked(TWT_IOCTL_READ_MEM, &request))
-                return false;
-            done += chunk;
-        }
-        return true;
-    }
-
-    if (!twt_udp_.Open())
-        return false;
-    const int handle = twt_udp_.Handle();
-    if (handle < 0)
+    if (twt_fd < 0 && !twt_available())
         return false;
 
     std::size_t done = 0;
@@ -1547,8 +1543,7 @@ bool paradise_driver::twt_read_mem(pid_t target_pid, uintptr_t addr,
         request.addr = static_cast<uintptr_t>((static_cast<uint64_t>(addr) + done) & kTwtAddrMask);
         request.buffer = static_cast<char *>(buffer) + done;
         request.size = chunk;
-        errno = 0;
-        if (::ioctl(handle, TWT_IOCTL_READ_MEM, &request) != 0)
+        if (!twt_ioctl_locked(TWT_IOCTL_READ_MEM, &request))
             return false;
         done += chunk;
     }
