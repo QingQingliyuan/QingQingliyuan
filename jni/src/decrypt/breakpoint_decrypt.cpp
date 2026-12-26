@@ -7,6 +7,7 @@
 
 #include "config.h"
 #include "driver/driver.h"
+#include "emu/emu_log.h"
 
 #include <algorithm>
 #include <chrono>
@@ -59,6 +60,7 @@ uint64_t g_stored = 0;
 uint64_t g_dropped = 0;
 uint64_t g_last_init_try_ms = 0;
 uint64_t g_last_scan_try_ms = 0;
+uint64_t g_last_error_log_ms = 0;
 char g_last_error[160] = "-";
 
 uint64_t NowMs()
@@ -306,10 +308,22 @@ void Tick(int32_t pid, uint64_t libUE4)
         g_last_init_try_ms = now;
         if (!driver->twt_bp_init())
         {
-            SetError("twt_bp_init 失败（需要 TwT 驱动 fd + kernel.h BP_* ABI）");
+            char err[160]{};
+            std::snprintf(err, sizeof(err),
+                          "twt_bp_init 失败：未检测到可用的 TwT 驱动（当前后端 %s，需要 TwT fd + kernel.h BP_* ABI）",
+                          driver ? driver->backend_name() : "null");
+            SetError(err);
+            if (now - g_last_error_log_ms >= 5000)
+            {
+                g_last_error_log_ms = now;
+                EMU_LOGW("bpdecrypt: twt_bp_init failed, backend=%s, twt=%s（先加载 TwT 驱动 .ko）",
+                         driver ? driver->backend_name() : "null",
+                         (driver && driver->is_twt_connected()) ? "connected" : "not-connected");
+            }
             return;
         }
         g_inited = true;
+        EMU_LOGI("bpdecrypt: TwT BP subsystem initialized");
     }
 
     if (!g_installed)
@@ -328,6 +342,8 @@ void Tick(int32_t pid, uint64_t libUE4)
             }
             g_target_pc = target;
             g_scanned = true;
+            EMU_LOGI("bpdecrypt: libUE4 target function found, ret_pc=0x%llX",
+                     static_cast<unsigned long long>(g_target_pc));
         }
         const uint64_t h = driver->twt_bp_inst(
             pid, g_target_pc, TWT_HW_BREAKPOINT_LEN_4, TWT_HW_BREAKPOINT_X,
@@ -340,6 +356,9 @@ void Tick(int32_t pid, uint64_t libUE4)
         g_handle = h;
         g_installed = true;
         SetError("-");
+        EMU_LOGI("bpdecrypt: hardware exec breakpoint installed at 0x%llX (handle=0x%llX)",
+                 static_cast<unsigned long long>(g_target_pc),
+                 static_cast<unsigned long long>(g_handle));
     }
 
     for (int round = 0; round < 4; ++round)
