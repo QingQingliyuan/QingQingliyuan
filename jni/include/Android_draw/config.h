@@ -379,6 +379,12 @@ public:
             trim(val);
             if (key.empty()) continue;
 
+            // v40: 迁移判定必须先于 bools/ints 分派记录；emu_decrypt 是 BIND_BOOL，
+            // 之前把它写在 ints 分支里导致 emuInFile 恒为 false，每次 Load 都把
+            // decrypt_method 强制清 0（断点解密选 4 后重启不保持）。
+            if (key == "decrypt_method") methodInFile = true;
+            if (key == "emu_decrypt") emuInFile = true;
+
             auto bit = bools.find(key);
             if (bit != bools.end()) {
                 if (val == "1" || val == "true" || val == "True" || val == "yes" || val == "YES")
@@ -399,10 +405,6 @@ public:
                 long n = std::strtol(val.c_str(), &end, 10);
                 if (end != val.c_str()) {
                     *iit->second = static_cast<int>(n);
-            if (key == "decrypt_method")
-                        methodInFile = true;
-            if (key == "emu_decrypt")
-                emuInFile = true;
                 }
                 continue;
             }

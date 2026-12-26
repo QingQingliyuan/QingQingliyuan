@@ -1562,10 +1562,24 @@ bool paradise_driver::twt_bp_init()
 {
     if (twt_fd < 0)
     {
-        errno = EBADF;
-        return false;
+        // v40: auto 模式下若有 DFM 主 fd，ensure_connected() 不会顺手开 TwT fd；
+        // 断点解密需要 TwT BP_*，这里按需补开一次（复用已存在 fd / 设备节点 / 握手）。
+        bool owned = false;
+        const int opened = install_twt_fd(owned);
+        if (opened < 0)
+        {
+            errno = EBADF;
+            return false;
+        }
+        twt_fd = opened;
+        twt_fd_owned_ = owned;
+        if (twt_udp_.Handle() < 0)
+            twt_udp_.AttachBorrowedFd(twt_fd);
     }
-    return twt_ioctl_locked(TWT_BP_INIT_CMD, nullptr);
+    if (twt_ioctl_locked(TWT_BP_INIT_CMD, nullptr))
+        return true;
+    // 内核 BP 子系统是全局单例：上一个持有者已经初始化过会返回 -EALREADY。
+    return errno == EALREADY;
 }
 
 uint64_t paradise_driver::twt_bp_inst(int32_t target_pid, uint64_t addr,

@@ -243,13 +243,14 @@ void DrawTabOverview(float fps)
         qqly::ui::KpiRow("人物", buf);
 
         std::snprintf(buf, sizeof(buf),
-                      "ok %d / fail %d | 网格 %d 根 %d UDP %d 外部 %d",
+                      "ok %d / fail %d | 网格 %d 根 %d UDP %d 外部 %d 断点 %d",
                       espStats.coordOk,
                       espStats.coordFail,
                       espStats.coordMesh,
                       espStats.coordRoot,
                       espStats.coordUdp,
-                      espStats.coordEmu);
+                      espStats.coordEmu,
+                      espStats.coordBp);
         qqly::ui::KpiRow("坐标", buf);
 
         std::snprintf(buf, sizeof(buf),
@@ -1197,13 +1198,14 @@ void DrawWatermark(ImDrawList *draw)
     std::snprintf(
         coord,
         sizeof(coord),
-        "坐标 ok %d / fail %d ｜ 网格 %d 根 %d UDP %d 外部 %d",
+        "坐标 ok %d / fail %d ｜ 网格 %d 根 %d UDP %d 外部 %d 断点 %d",
         stats.coordOk,
         stats.coordFail,
         stats.coordMesh,
         stats.coordRoot,
         stats.coordUdp,
-        stats.coordEmu);
+        stats.coordEmu,
+        stats.coordBp);
 
     char fourthLine[160]{};
     ImU32 fourthColor = 0;

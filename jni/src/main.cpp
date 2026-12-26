@@ -361,6 +361,7 @@ int main()
         pacer.Wait();
     }
 
+    QingQingliyuanBreakpointDecrypt::Reset();
     Touch::Close();
     if (graphics)
         graphics->Shutdown();

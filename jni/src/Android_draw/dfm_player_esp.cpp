@@ -1067,10 +1067,11 @@ uint64_t g_repEncryptedSeen = 0;
         // v40: 断点解密（decrypt_method==4）：查 0xc220f8 命中表。
         // 原模块的键是 ptr（函数参数对象）；这里依次试 RootComponent、actor、mesh。
         // 只有位置，没有骨骼旋转，与外部模拟解密一样按「仅位置」模式绘制。
-        if (config.breakpoint_decrypt && rootPointerValid)
+        if (config.breakpoint_decrypt)
         {
             float bx = 0.0f, by = 0.0f, bz = 0.0f;
-            bool hit = QingQingliyuanBreakpointDecrypt::TryReadCoordinate(root, bx, by, bz);
+            bool hit = rootPointerValid &&
+                QingQingliyuanBreakpointDecrypt::TryReadCoordinate(root, bx, by, bz);
             if (!hit && actor != 0 && actor != root)
                 hit = QingQingliyuanBreakpointDecrypt::TryReadCoordinate(actor, bx, by, bz);
             if (!hit && mesh != 0 && mesh != root && mesh != actor)
