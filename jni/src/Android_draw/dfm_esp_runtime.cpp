@@ -1165,11 +1165,15 @@ namespace
                 if (dYaw > 30.0f || dPitch > 30.0f)
                     plausible = false;
             }
-            // 读不到 ControlRotation 时的兜底判据：相机不会原地每秒转 30°+。
+            // 读不到 ControlRotation 时的兜底判据：
+            // 允许快速甩枪（连续两帧落在同一新朝向即采信），只过滤单帧毛刺，
+            // 避免剧烈转身后 s_lastPov 不更新而长期锁死在 synthetic(hold)。
             if (plausible && !haveControl)
             {
                 static MinimalViewInfo s_lastPov{};
                 static bool s_hasLastPov = false;
+                static MinimalViewInfo s_pendingPov{};
+                static bool s_hasPendingPov = false;
                 if (s_hasLastPov)
                 {
                     const float dLoc =
@@ -1184,10 +1188,37 @@ namespace
                         std::fabs(view.Rotation.Pitch -
                                   s_lastPov.Rotation.Pitch);
                     if (dLoc < 600.0f && (dYaw > 20.0f || dPitch > 20.0f))
-                        plausible = false;
+                    {
+                        bool pendingMatches = false;
+                        if (s_hasPendingPov)
+                        {
+                            float pYaw = std::fabs(view.Rotation.Yaw - s_pendingPov.Rotation.Yaw);
+                            if (pYaw > 180.0f)
+                                pYaw = 360.0f - pYaw;
+                            const float pPitch = std::fabs(view.Rotation.Pitch - s_pendingPov.Rotation.Pitch);
+                            pendingMatches = (pYaw < 25.0f && pPitch < 25.0f);
+                        }
+                        if (pendingMatches)
+                        {
+                            s_hasPendingPov = false;
+                        }
+                        else
+                        {
+                            s_pendingPov = view;
+                            s_hasPendingPov = true;
+                            plausible = false;
+                        }
+                    }
+                    else
+                    {
+                        s_hasPendingPov = false;
+                    }
                 }
-                s_lastPov = view;
-                s_hasLastPov = true;
+                if (plausible)
+                {
+                    s_lastPov = view;
+                    s_hasLastPov = true;
+                }
             }
 
             static long long lastCamLog = -1;

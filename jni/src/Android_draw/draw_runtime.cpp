@@ -456,11 +456,20 @@ void DrawTabDecrypt()
             const QingQingliyuanBreakpointDecrypt::Status bs =
                 QingQingliyuanBreakpointDecrypt::GetStatus();
             char buf[224]{};
-            std::snprintf(buf, sizeof(buf), "%s | 初始化 %s | 断点 %s",
+            std::snprintf(buf, sizeof(buf), "%s | 初始化 %s | 断点 %s | BRP %d",
                           bs.wanted ? "开" : "关",
                           bs.inited ? "OK" : "未初始化",
-                          bs.installed ? "已安装" : "未安装");
+                          bs.installed ? "已安装" : "未安装",
+                          bs.num_brps);
             qqly::ui::KpiRow("状态", buf);
+
+            std::snprintf(buf, sizeof(buf), "tid=%d(%s) | entry=%llu ret=%llu probe=%llu",
+                          bs.bp_tid,
+                          bs.bp_tid_name[0] ? bs.bp_tid_name : "-",
+                          static_cast<unsigned long long>(bs.entry_hits),
+                          static_cast<unsigned long long>(bs.ret_hits),
+                          static_cast<unsigned long long>(bs.probe_hits));
+            qqly::ui::KpiRow("线程/命中", buf);
 
             std::snprintf(buf, sizeof(buf), "0x%llX | 命中 %llu | 待读 %llu",
                           static_cast<unsigned long long>(bs.target_pc),
@@ -477,8 +486,8 @@ void DrawTabDecrypt()
                 qqly::ui::KpiRow("最近错误", bs.last_error, &dangerCol);
 
             ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
-            ImGui::TextWrapped("自动：扫描 libUE4 中 0x490f1a 的目标函数特征 → BP_INST(HW_BREAKPOINT_X) → "
-                               "轮询命中记录 → 栈切片解析 → 按 RootComponent/actor/mesh 查坐标表。");
+            ImGui::TextWrapped("自动：解析 libUE4 +0x200beb60 解密入口与 RET（附 +0x102D20AC 热调用自检及线程自适应），"
+                               "采集 x0=FEncHandler* 与 Q0 明文坐标。");
             ImGui::PopStyleColor();
         }
         qqly::ui::EndCard();

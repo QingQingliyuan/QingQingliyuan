@@ -600,6 +600,18 @@ bool paradise_driver::twt_ioctl_locked(unsigned long cmd, void *arg) const
     return ::ioctl(twt_fd, cmd, arg) == 0;
 }
 
+int paradise_driver::twt_ioctl_int_locked(unsigned long cmd, void *arg) const
+{
+    if (twt_fd < 0)
+    {
+        errno = EBADF;
+        return -1;
+    }
+    std::lock_guard<std::mutex> lock(twt_io_mutex_);
+    errno = 0;
+    return ::ioctl(twt_fd, cmd, arg);
+}
+
 void paradise_driver::ensure_connected()
 {
     // 模式：0=auto(DFM + TwT), 1=proc-only, 2=dfm-only, 3=twt-only
@@ -648,12 +660,20 @@ void paradise_driver::ensure_connected()
             twt_udp_.AttachBorrowedFd(twt_fd);
         }
     }
+    if (mode == 2 && fd < 0 && TwtModuleLoaded())
+    {
+        DRIVER_LOGW("QQLY_DRIVER_MODE=dfm skipped TwT (TwT module loaded); use auto or twt");
+    }
+
+    if (fd >= 0 || twt_fd >= 0)
+        backend_generation_.fetch_add(1, std::memory_order_release);
 
     if (mode != 1 && fd < 0 && twt_fd < 0)
-        DRIVER_LOGE("No kernel driver (DFM/TwT) connected, falling back to pure C mode");
+        DRIVER_LOGE("No kernel driver (DFM/TwT) connected, falling back to pure C mode (mode=%d)",
+                    mode);
 
-    DRIVER_LOGI("%s memory backend selected (dfm_fd=%d twt_fd=%d)",
-                backend_name(), fd, twt_fd);
+    DRIVER_LOGI("%s memory backend selected (mode=%d dfm_fd=%d twt_fd=%d)",
+                backend_name(), mode, fd, twt_fd);
 }
 
 // ---------------------------------------------------------------------------
@@ -1529,6 +1549,9 @@ bool paradise_driver::twt_available()
     twt_fd_owned_ = owned;
     if (twt_udp_.Handle() < 0)
         twt_udp_.AttachBorrowedFd(twt_fd);
+    backend_generation_.fetch_add(1, std::memory_order_release);
+    DRIVER_LOGI("driver backend updated via twt_available: %s (dfm_fd=%d twt_fd=%d)",
+                backend_name(), fd, twt_fd);
     return true;
 }
 
@@ -1577,27 +1600,54 @@ bool paradise_driver::twt_bp_init()
         twt_fd_owned_ = owned;
         if (twt_udp_.Handle() < 0)
             twt_udp_.AttachBorrowedFd(twt_fd);
+        backend_generation_.fetch_add(1, std::memory_order_release);
+        DRIVER_LOGI("driver backend updated via twt_bp_init: %s (dfm_fd=%d twt_fd=%d)",
+                    backend_name(), fd, twt_fd);
     }
     if (twt_ioctl_locked(TWT_BP_INIT_CMD, nullptr))
         return true;
     // 内核 BP 子系统是全局单例：上一个持有者已经初始化过会返回 -EALREADY。
-    return errno == EALREADY;
+    if (errno == EALREADY)
+        return true;
+    DRIVER_LOGW("twt_bp_init failed: errno=%d (%s)", errno, strerror(errno));
+    return false;
+}
+
+bool paradise_driver::twt_bp_check_inited()
+{
+    return twt_ioctl_locked(TWT_BP_CHECK_INITED, nullptr);
+}
+
+int paradise_driver::twt_bp_get_num_brps()
+{
+    return twt_ioctl_int_locked(TWT_BP_GET_NUM_BRPS, nullptr);
+}
+
+int paradise_driver::twt_bp_get_num_wrps()
+{
+    return twt_ioctl_int_locked(TWT_BP_GET_NUM_WRPS, nullptr);
 }
 
 uint64_t paradise_driver::twt_bp_inst(int32_t target_pid, uint64_t addr,
                                       uint32_t bp_len, uint32_t bp_type,
                                       uint32_t flags)
 {
-    if (twt_fd < 0 || target_pid <= 0 || addr == 0)
+    const uint64_t cleanAddr = addr & 0x00FFFFFFFFFFFFFFULL;
+    if (twt_fd < 0 || target_pid <= 0 || cleanAddr == 0)
         return 0;
     twt_bp_inst_args args{};
     args.pid = target_pid;
-    args.addr = addr;
+    args.addr = cleanAddr;
     args.bp_len = bp_len;
     args.bp_type = bp_type;
     args.flags = flags;
     if (!twt_ioctl_locked(TWT_BP_INST, &args))
+    {
+        DRIVER_LOGW("twt_bp_inst failed: pid=%d addr=0x%llX len=%u type=%u flags=0x%X errno=%d (%s)",
+                    target_pid, static_cast<unsigned long long>(cleanAddr),
+                    bp_len, bp_type, flags, errno, strerror(errno));
         return 0;
+    }
     // BP_INST 成功后把 handle 回写到 args.addr。
     return args.addr;
 }

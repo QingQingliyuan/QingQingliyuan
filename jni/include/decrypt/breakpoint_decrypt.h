@@ -66,10 +66,17 @@ struct Status
     bool scanned = false;      // 已完成 libUE4 签名扫描
     uint64_t handle = 0;
     uint64_t target_pc = 0;
+    uint64_t probe_pc = 0;
+    int32_t bp_tid = 0;
+    int num_brps = -1;
     uint64_t total_hits = 0;   // 驱动总命中次数
+    uint64_t entry_hits = 0;
+    uint64_t ret_hits = 0;
+    uint64_t probe_hits = 0;
     uint64_t pending = 0;      // 上次查询时 ring buffer 可读条数
     uint64_t stored = 0;       // 成功入库的记录数
     uint64_t dropped = 0;      // 校验失败丢弃数
+    char bp_tid_name[32] = {};
     char last_error[160] = {};
 };
 

@@ -466,9 +466,10 @@ void init_game()
     }
 
     const char *const backend = driver->backend_name();
-    EMU_LOGI("init_game: backend=%s dfm=%s",
+    EMU_LOGI("init_game: backend=%s dfm=%s twt=%s",
              backend,
-             driver->is_kernel_driver_connected() ? "connected" : "not-connected");
+             driver->is_dfm_connected() ? "connected" : "not-connected",
+             driver->is_twt_connected() ? "connected" : "not-connected");
 
     std::uintptr_t ue4 = 0;
     std::uintptr_t tersafe = 0;
@@ -683,6 +684,25 @@ bool validate_game_target()
 const char *game_runtime_status()
 {
     return g_gameStatus;
+}
+
+void refresh_game_backend_status()
+{
+    if (!driver || game_pid <= 0 || libUE4 == 0 || GName == 0)
+        return;
+    const char *const backend = driver->backend_name();
+    if (IsGamePointer(libtersafe))
+        std::snprintf(
+            g_gameStatus,
+            sizeof(g_gameStatus),
+            "游戏已连接（%s），模块已找到",
+            backend);
+    else
+        std::snprintf(
+            g_gameStatus,
+            sizeof(g_gameStatus),
+            "游戏已连接（%s），模块不全（ESP初始化）",
+            backend);
 }
 
 void DrawPlayer(ImDrawList *draw)

@@ -134,7 +134,9 @@ namespace
         bool aimReady = false;
         bool visible = false;
         bool memoryFallback = false;
-        bool udpPosition = false;   // 位置来自 UDP 解密坐标表
+        bool udpPosition = false;   // 仅位置模式（无可用骨骼旋转或 ReadBones 失败）
+        bool hasAnchor = false;     // 坐标来自 Root/RepMovement/Actor 胶囊中心，ReadBones 需锚定 Pelvis
+        bool positionCenterOrigin = false; // 仅位置模式下原点为胶囊中心（z±halfHeight），否则为脚底原点（z+2*halfHeight）
         int team = 0;
         float health = 0.0f;
         float maxHealth = 0.0f;
@@ -472,6 +474,8 @@ uint64_t g_repEncryptedSeen = 0;
     {
         bool memoryFallback = false;
         bool udp = false;
+        bool hasAnchor = false;
+        bool positionCenterOrigin = false;
         float capsuleHalfHeight = kDefaultCapsuleHalfHeightCm;
     };
 
@@ -1011,6 +1015,74 @@ uint64_t g_repEncryptedSeen = 0;
         }
     }
 
+    float ReadCapsuleHalfHeight(uintptr_t actor)
+    {
+        if (!driver || !IsPointer(actor))
+            return kDefaultCapsuleHalfHeightCm;
+        const uintptr_t capsule =
+            driver->read<uintptr_t>(
+                actor + Offset::Character::CapsuleComponent);
+        if (IsPointer(capsule))
+        {
+            const float liveHalfHeight =
+                driver->read<float>(
+                    capsule + Offset::CapsuleComp::HalfHeight);
+            if (std::isfinite(liveHalfHeight) &&
+                liveHalfHeight >= 20.0f &&
+                liveHalfHeight <= 150.0f)
+            {
+                return liveHalfHeight;
+            }
+        }
+        return kDefaultCapsuleHalfHeightCm;
+    }
+
+    // FEncTransform(+0x210) 中 Rotation(+0x00) 与 Scale3D(+0x1C) 未加密；
+    // 当只有位置被解密（BP/Emu）时尝试提取 Mesh 旋转与缩放，以便正确还原骨骼。
+    bool TryPopulateMeshBasis(uintptr_t mesh, FTransform &component)
+    {
+        if (!driver || !IsPointer(mesh))
+            return false;
+        FTransform meshTf{};
+        if (!driver->read(mesh + Offset::Mesh::Transform, &meshTf, sizeof(meshTf)))
+            return false;
+        if (!IsFiniteTransformBasis(meshTf))
+            return false;
+        Quat normalized = meshTf.Rotation;
+        if (!NormalizeQuaternion(normalized) || !IsPlausibleScale(meshTf.Scale3D))
+            return false;
+        component.Rotation = normalized;
+        component.Scale3D = meshTf.Scale3D;
+        return true;
+    }
+
+    void ApplyExternalDecryptedTransform(
+        uintptr_t actor,
+        uintptr_t mesh,
+        const Vector3 &pos,
+        bool matchedMesh,
+        bool centerOrigin,
+        FTransform &component,
+        PlayerTransformResult &result)
+    {
+        component = {};
+        const bool basisOk = TryPopulateMeshBasis(mesh, component);
+        if (!basisOk)
+        {
+            component.Rotation.w = 1.0f;
+            component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
+        }
+        component.Translation = Vector3{
+            pos.x,
+            pos.y,
+            pos.z + static_cast<float>(config.coordinate_compensation)};
+        result.capsuleHalfHeight = ReadCapsuleHalfHeight(actor);
+        result.memoryFallback = true;
+        result.udp = !basisOk;
+        result.hasAnchor = basisOk && !matchedMesh;
+        result.positionCenterOrigin = result.udp && centerOrigin;
+    }
+
     bool ReadPlayerTransform(
         uintptr_t actor,
         uintptr_t mesh,
@@ -1035,22 +1107,21 @@ uint64_t g_repEncryptedSeen = 0;
             qingqingliyuan::babao::IsValidComponent(root);
 
         // 外部模拟解密（Unicorn）：按 RootComponent 查坐标环。
-        // 这条链路只有位置，没有骨骼旋转，所以按「仅位置」模式绘制。
+        // 优先从 FEncTransform(+0x210) 填充未加密的 Rotation/Scale3D；不可用时退回「仅位置」模式。
         if (config.emu_decrypt && rootPointerValid)
         {
             emu::SetComponentHint(root);
             float ex = 0.0f, ey = 0.0f, ez = 0.0f;
             if (emu::TryReadCoordinate(root, ex, ey, ez))
             {
-                component = {};
-                component.Rotation.w = 1.0f;
-                component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
-                component.Translation = Vector3{
-                    ex,
-                    ey,
-                    ez + static_cast<float>(config.coordinate_compensation)};
-                result.memoryFallback = true;
-                result.udp = true;
+                ApplyExternalDecryptedTransform(
+                    actor,
+                    mesh,
+                    Vector3{ex, ey, ez},
+                    false,
+                    true,
+                    component,
+                    result);
                 ++g_espStats.coordOk;
                 ++g_espStats.coordEmu;
                 ++g_coordinateDiagnostics.succeeded;
@@ -1064,29 +1135,32 @@ uint64_t g_repEncryptedSeen = 0;
             }
         }
 
-        // v40: 断点解密（decrypt_method==4）：查 0xc220f8 命中表。
-        // 原模块的键是 ptr（函数参数对象）；这里依次试 RootComponent、actor、mesh。
-        // 只有位置，没有骨骼旋转，与外部模拟解密一样按「仅位置」模式绘制。
+        // v40: 断点解密（decrypt_method==4）：查命中表。
+        // 原模块的键是 ptr（FEncHandler*）；这里依次试 RootComponent、actor、mesh。
+        // 优先读取 Mesh FEncTransform 中未加密的 Rotation/Scale3D；不可用时按「仅位置」模式绘制。
         if (config.breakpoint_decrypt)
         {
             float bx = 0.0f, by = 0.0f, bz = 0.0f;
+            bool matchedMesh = false;
             bool hit = rootPointerValid &&
                 QingQingliyuanBreakpointDecrypt::TryReadCoordinate(root, bx, by, bz);
             if (!hit && actor != 0 && actor != root)
                 hit = QingQingliyuanBreakpointDecrypt::TryReadCoordinate(actor, bx, by, bz);
             if (!hit && mesh != 0 && mesh != root && mesh != actor)
+            {
                 hit = QingQingliyuanBreakpointDecrypt::TryReadCoordinate(mesh, bx, by, bz);
+                matchedMesh = hit;
+            }
             if (hit)
             {
-                component = {};
-                component.Rotation.w = 1.0f;
-                component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
-                component.Translation = Vector3{
-                    bx,
-                    by,
-                    bz + static_cast<float>(config.coordinate_compensation)};
-                result.memoryFallback = true;
-                result.udp = true;
+                ApplyExternalDecryptedTransform(
+                    actor,
+                    mesh,
+                    Vector3{bx, by, bz},
+                    matchedMesh,
+                    !matchedMesh,
+                    component,
+                    result);
                 ++g_espStats.coordOk;
                 ++g_espStats.coordBp;
                 ++g_coordinateDiagnostics.succeeded;
@@ -1116,8 +1190,11 @@ uint64_t g_repEncryptedSeen = 0;
                     ux,
                     uy,
                     uz + static_cast<float>(config.coordinate_compensation)};
+                result.capsuleHalfHeight = ReadCapsuleHalfHeight(actor);
                 result.memoryFallback = true;
                 result.udp = true;
+                result.hasAnchor = false;
+                result.positionCenterOrigin = false;
                 ++g_espStats.coordOk;
                 ++g_espStats.coordUdp;
                 ++g_coordinateDiagnostics.succeeded;
@@ -1296,21 +1373,7 @@ uint64_t g_repEncryptedSeen = 0;
         if (!selected.valid)
             selected = QingQingliyuanCoordinates::Select(input, mode);
 
-        const uintptr_t capsule =
-            driver->read<uintptr_t>(
-                actor + Offset::Character::CapsuleComponent);
-        if (IsPointer(capsule))
-        {
-            const float liveHalfHeight =
-                driver->read<float>(
-                    capsule + Offset::CapsuleComp::HalfHeight);
-            if (std::isfinite(liveHalfHeight) &&
-                liveHalfHeight >= 20.0f &&
-                liveHalfHeight <= 150.0f)
-            {
-                result.capsuleHalfHeight = liveHalfHeight;
-            }
-        }
+        result.capsuleHalfHeight = ReadCapsuleHalfHeight(actor);
 
         if (!selected.valid)
         {
@@ -1322,12 +1385,17 @@ uint64_t g_repEncryptedSeen = 0;
                 if (qingqingliyuan::udp::SharedCoordinates().Lookup(
                         actor, ux, uy, uz, &matched))
                 {
+                    component = {};
+                    component.Rotation.w = 1.0f;
+                    component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
                     component.Translation = Vector3{
                         ux,
                         uy,
                         uz + static_cast<float>(config.coordinate_compensation)};
                     result.memoryFallback = true;
                     result.udp = true;
+                    result.hasAnchor = false;
+                    result.positionCenterOrigin = false;
                     ++g_espStats.coordOk;
                     ++g_espStats.coordUdp;
                     ++g_coordinateDiagnostics.succeeded;
@@ -1364,8 +1432,11 @@ uint64_t g_repEncryptedSeen = 0;
                 400.0f);
         }
         result.memoryFallback = selected.source != QingQingliyuanCoordinates::Source::Mesh;
-        // 没有可信 Mesh 旋转时一律只画位置，避免用单位矩阵解骨骼画飞。
-        result.udp = !meshTransformOk &&
+        // 没有可信 Mesh 旋转时一律进入仅位置模式，禁止再用默认 Rotation.w=1 推算骨骼。
+        result.udp = !meshTransformOk;
+        result.hasAnchor = meshTransformOk &&
+            selected.source != QingQingliyuanCoordinates::Source::Mesh;
+        result.positionCenterOrigin = result.udp &&
             selected.source != QingQingliyuanCoordinates::Source::Mesh;
         g_lastActorPositions[actor] = {
             Vector3{selected.position.x, selected.position.y, selected.position.z},
@@ -1635,19 +1706,31 @@ uint64_t g_repEncryptedSeen = 0;
         // 拿 Mesh 骨骼矩阵去解算会把点甩到天边，所以 UDP 路径直接用解出的
         // 坐标当锚点，构造一个最小可见点集（头/脚），方框、雷达、屏上点
         // 和距离都落在人身上。
-        if (player.udpPosition)
+        auto populatePositionOnly = [&](const Vector3 &anchor)
         {
-            const Vector3 anchor = component.Translation;
-            player.bones.world[Pelvis] = anchor;
-            player.bones.world[Head] = Vector3{
-                anchor.x,
-                anchor.y,
-                anchor.z + player.capsuleHalfHeight * 2.0f};
             for (size_t slot = 0; slot < BoneSlotCount; ++slot)
-            {
-                if (slot == Pelvis || slot == Head)
-                    continue;
                 player.bones.world[slot] = anchor;
+            if (player.positionCenterOrigin)
+            {
+                player.bones.world[Head] = Vector3{
+                    anchor.x,
+                    anchor.y,
+                    anchor.z + player.capsuleHalfHeight};
+                const Vector3 feetWorld{
+                    anchor.x,
+                    anchor.y,
+                    anchor.z - player.capsuleHalfHeight};
+                player.bones.world[LeftFoot] = feetWorld;
+                player.bones.world[RightFoot] = feetWorld;
+            }
+            else
+            {
+                player.bones.world[Head] = Vector3{
+                    anchor.x,
+                    anchor.y,
+                    anchor.z + player.capsuleHalfHeight * 2.0f};
+                player.bones.world[LeftFoot] = anchor;
+                player.bones.world[RightFoot] = anchor;
             }
             for (size_t slot = 0; slot < BoneSlotCount; ++slot)
             {
@@ -1657,15 +1740,32 @@ uint64_t g_repEncryptedSeen = 0;
                 player.bones.depth[slot] = projected.depth;
             }
             player.position = player.bones.world[Head];
+        };
+
+        if (player.udpPosition)
+        {
+            populatePositionOnly(component.Translation);
         }
         else if (!ReadBones(
                      player.mesh,
                      component,
                      frame.projection,
                      player.bones,
-                     player.position))
+                     player.position,
+                     player.hasAnchor ? &component.Translation : nullptr))
         {
-            return false;
+            // 若骨骼数组不可读（例如远距/遮挡裁剪），但坐标本身来自已校验解密源，
+            // 回退到仅位置模式，避免整个人消失。
+            if (player.memoryFallback || config.breakpoint_decrypt || config.emu_decrypt)
+            {
+                player.udpPosition = true;
+                player.positionCenterOrigin = player.hasAnchor || player.positionCenterOrigin;
+                populatePositionOnly(component.Translation);
+            }
+            else
+            {
+                return false;
+            }
         }
 
         player.bones.blocked.fill(true);
@@ -1803,13 +1903,20 @@ uint64_t g_repEncryptedSeen = 0;
             !player.isBot &&
             !player.weapon.empty())
         {
+            const float weaponY = player.udpPosition
+                ? ((player.positionCenterOrigin
+                        ? player.bones.screen[LeftFoot].y
+                        : player.bones.screen[Pelvis].y) +
+                   8.0f)
+                : (player.bones.screen[Pelvis].y +
+                   PlayerSpan(player, 1.4f) +
+                   4.0f);
+            const float weaponX = player.udpPosition
+                ? player.bones.screen[Head].x
+                : player.bones.screen[Pelvis].x;
             DrawCenteredText(
                 draw,
-                ImVec2(
-                    player.bones.screen[Pelvis].x,
-                    player.bones.screen[Pelvis].y +
-                        PlayerSpan(player, 1.4f) +
-                        4.0f),
+                ImVec2(weaponX, weaponY),
                 player.weapon);
         }
     }
@@ -1897,11 +2004,31 @@ uint64_t g_repEncryptedSeen = 0;
         if (player.maxHealth <= 0.0f)
             return;
 
-        float span = PlayerSpan(player, 1.3f);
-        float height = span * 2.0f;
-        const ImVec2 &feet = player.bones.screen[Pelvis];
-        float x = feet.x - span * 0.65f - 9.0f;
-        float y = feet.y - span;
+        float x = 0.0f;
+        float y = 0.0f;
+        float height = 0.0f;
+        if (player.udpPosition)
+        {
+            const ImVec2 &head = player.bones.screen[Head];
+            const ImVec2 &feet = player.positionCenterOrigin
+                ? player.bones.screen[LeftFoot]
+                : player.bones.screen[Pelvis];
+            const float topY = std::min(head.y, feet.y) - 4.0f;
+            const float bottomY = std::max(head.y, feet.y) + 4.0f;
+            height = std::max(bottomY - topY, 12.0f);
+            const float halfWidth = std::max(height * 0.30f, 6.0f);
+            const float centerX = (head.x + feet.x) * 0.5f;
+            x = centerX - halfWidth - 9.0f;
+            y = topY;
+        }
+        else
+        {
+            const float span = PlayerSpan(player, 1.3f);
+            height = span * 2.0f;
+            const ImVec2 &feet = player.bones.screen[Pelvis];
+            x = feet.x - span * 0.65f - 9.0f;
+            y = feet.y - span;
+        }
 
         draw->AddRectFilled(
             ImVec2(x, y),
@@ -1922,21 +2049,50 @@ uint64_t g_repEncryptedSeen = 0;
 
     void DrawOffscreenArrow(
         ImDrawList *draw,
+        const FrameContext &frame,
         const PlayerData &player)
     {
-        float centerX = abs_ScreenX * 0.5f;
-        float centerY = abs_ScreenY * 0.5f;
-        float dx = player.positionScreen.screen.x - centerX;
-        float dy = player.positionScreen.screen.y - centerY;
+        // Project() 在目标位于相机后方 (forward < 1) 时会写死 (-100000, -100000)，
+        // 因此不能用 positionScreen - center 算方向（否则所有身后目标全指向左上角）。
+        // 直接把相对相机的世界向量投影到相机 right / up 平面，实现 360° 准确指示。
+        const float centerX = abs_ScreenX * 0.5f;
+        const float centerY = abs_ScreenY * 0.5f;
+        const Vector3 delta(
+            player.position.x - frame.projection.camera.x,
+            player.position.y - frame.projection.camera.y,
+            player.position.z - frame.projection.camera.z);
+        const float right =
+            delta.x * frame.projection.right.x +
+            delta.y * frame.projection.right.y +
+            delta.z * frame.projection.right.z;
+        const float up =
+            delta.x * frame.projection.up.x +
+            delta.y * frame.projection.up.y +
+            delta.z * frame.projection.up.z;
+        const float fx = frame.projection.focalX > 1.0f ? frame.projection.focalX : 1.0f;
+        const float fy = frame.projection.focalY > 1.0f ? frame.projection.focalY : 1.0f;
+        float dx = right * fx;
+        float dy = -up * fy;
         float length = std::sqrt(dx * dx + dy * dy);
-        if (length < 1.0f)
-            return;
+        if (length < 1e-3f)
+        {
+            const float forward =
+                delta.x * frame.projection.forward.x +
+                delta.y * frame.projection.forward.y +
+                delta.z * frame.projection.forward.z;
+            if (forward >= 0.0f)
+                return;
+            // 正后方时指向下边缘提示回头
+            dx = 0.0f;
+            dy = 1.0f;
+            length = 1.0f;
+        }
 
         dx /= length;
         dy /= length;
         float edgeDistance = 1000000000.0f;
 
-        if (dx != 0.0f)
+        if (std::fabs(dx) > 1e-5f)
         {
             float edgeX =
                 dx > 0.0f
@@ -1946,7 +2102,7 @@ uint64_t g_repEncryptedSeen = 0;
             if (distance > 0.0f)
                 edgeDistance = distance;
         }
-        if (dy != 0.0f)
+        if (std::fabs(dy) > 1e-5f)
         {
             float edgeY =
                 dy > 0.0f
@@ -1968,31 +2124,47 @@ uint64_t g_repEncryptedSeen = 0;
         ImVec2 left(
             border.x - dy * 10.0f,
             border.y + dx * 10.0f);
-        ImVec2 right(
+        ImVec2 rightPt(
             border.x + dy * 10.0f,
             border.y - dx * 10.0f);
-        draw->AddTriangleFilled(tip, left, right, player.color);
+        draw->AddTriangleFilled(tip, left, rightPt, player.color);
     }
 
     bool IsPlayerOnScreen(const PlayerData &player)
     {
-        const ImVec2 &pelvis = player.bones.screen[Pelvis];
-        return player.positionScreen.depth >= 1.0f &&
-               InsideScreen(player.positionScreen.screen) &&
-               pelvis.x > -200.0f &&
-               pelvis.x < static_cast<float>(abs_ScreenX + 200) &&
-               pelvis.y > -200.0f &&
-               pelvis.y < static_cast<float>(abs_ScreenY + 200);
+        if (player.positionScreen.depth >= 1.0f &&
+            InsideScreen(player.positionScreen.screen))
+        {
+            const ImVec2 &pelvis = player.bones.screen[Pelvis];
+            return pelvis.x > -200.0f &&
+                   pelvis.x < static_cast<float>(abs_ScreenX + 200) &&
+                   pelvis.y > -200.0f &&
+                   pelvis.y < static_cast<float>(abs_ScreenY + 200);
+        }
+        // 头部刚超出屏幕顶边但躯干/脚底仍在屏幕内时，保留在屏内绘制避免方框闪烁切走
+        if (player.bones.depth[Pelvis] >= 1.0f &&
+            InsideScreen(player.bones.screen[Pelvis]))
+        {
+            return true;
+        }
+        if (player.udpPosition && player.positionCenterOrigin &&
+            player.bones.depth[LeftFoot] >= 1.0f &&
+            InsideScreen(player.bones.screen[LeftFoot]))
+        {
+            return true;
+        }
+        return false;
     }
 
     void DrawPlayerRecord(
         ImDrawList *draw,
+        const FrameContext &frame,
         const PlayerData &player)
     {
         if (!IsPlayerOnScreen(player))
         {
             if (config.outofscreen)
-                DrawOffscreenArrow(draw, player);
+                DrawOffscreenArrow(draw, frame, player);
             return;
         }
 
@@ -2012,26 +2184,31 @@ uint64_t g_repEncryptedSeen = 0;
 
         if (player.udpPosition)
         {
-            // UDP 坐标没有可信骨骼：只画「立杆 + 头点」，避免用错矩阵画出乱线。
+            // 仅位置模式（无可靠旋转/骨骼）：按头顶到脚底（或中心胶囊上下界）对齐竖杆与方框，不再用默认旋转推算骨骼 AABB。
             const ImVec2 &head = player.bones.screen[Head];
-            const ImVec2 &feet = player.bones.screen[Pelvis];
+            const ImVec2 &feet = player.positionCenterOrigin
+                ? player.bones.screen[LeftFoot]
+                : player.bones.screen[Pelvis];
             if (config.line)
             {
                 draw->AddLine(
-                    ImVec2(head.x, head.y),
-                    ImVec2(feet.x, feet.y),
+                    head,
+                    feet,
                     player.color,
                     1.5f);
             }
             draw->AddCircleFilled(head, 4.0f, player.color);
-            draw->AddCircleFilled(feet, 3.0f, player.color);
+            draw->AddCircleFilled(player.bones.screen[Pelvis], 3.0f, player.color);
             if (config.box)
             {
-                const float span = PlayerSpan(player, 1.4f);
-                const float halfWidth = std::max(span * 0.5f, 6.0f);
+                const float topY = std::min(head.y, feet.y) - 4.0f;
+                const float bottomY = std::max(head.y, feet.y) + 4.0f;
+                const float height = std::max(bottomY - topY, 12.0f);
+                const float halfWidth = std::max(height * 0.30f, 6.0f);
+                const float centerX = (head.x + feet.x) * 0.5f;
                 draw->AddRect(
-                    ImVec2(feet.x - halfWidth, head.y - 4.0f),
-                    ImVec2(feet.x + halfWidth, feet.y + 4.0f),
+                    ImVec2(centerX - halfWidth, topY),
+                    ImVec2(centerX + halfWidth, bottomY),
                     player.color,
                     0.0f,
                     0,
@@ -2552,6 +2729,8 @@ namespace DFMPlayerEsp
             ++g_espStats.transformSuccess;
             player.memoryFallback = transformResult.memoryFallback;
             player.udpPosition = transformResult.udp;
+            player.hasAnchor = transformResult.hasAnchor;
+            player.positionCenterOrigin = transformResult.positionCenterOrigin;
             player.capsuleHalfHeight =
                 transformResult.capsuleHalfHeight;
             if (transformResult.memoryFallback)
@@ -2796,7 +2975,7 @@ namespace DFMPlayerEsp
             if (IsPlayerOnScreen(player))
                 ++g_espStats.screenPlayers;
             DrawRadarPlayer(draw, frame, player);
-            DrawPlayerRecord(draw, player);
+            DrawPlayerRecord(draw, frame, player);
             if (IsPlayerOnScreen(player) || config.outofscreen)
                 ++g_espStats.drawnPlayers;
         }

@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$NdkRoot,
     [int]$Jobs = 0,
@@ -146,7 +146,7 @@ $launcherLines = @(
     '  exit 1',
     'fi',
     'chmod 755 "$BIN" 2>/dev/null',
-    'export QQLY_DRIVER_MODE=${QQLY_DRIVER_MODE:-dfm}',
+    'export QQLY_DRIVER_MODE=${QQLY_DRIVER_MODE:-auto}',
     'echo "QingQingliyuan.sh: exec $BIN"',
     'exec "$BIN" "$@"'
 )

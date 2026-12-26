@@ -20,6 +20,7 @@
 #include <stdint.h>
 #include <sys/types.h>
 #include <stddef.h>
+#include <atomic>
 #include <mutex>
 #include <vector>
 
@@ -492,8 +493,16 @@ struct twt_bp_inst_args
 };
 #pragma pack()
 static_assert(sizeof(twt_bp_user_pt_regs) == 0x320, "twt_bp_user_pt_regs 必须是 0x320 字节");
+static_assert(offsetof(twt_bp_user_pt_regs, sp) == 0xF8, "twt_bp_user_pt_regs::sp 偏移错误");
+static_assert(offsetof(twt_bp_user_pt_regs, pc) == 0x100, "twt_bp_user_pt_regs::pc 偏移错误");
+static_assert(offsetof(twt_bp_user_pt_regs, vregs) == 0x120, "twt_bp_user_pt_regs::vregs 偏移错误");
 static_assert(sizeof(twt_bp_hit_item) == 0x338, "twt_bp_hit_item 必须是 0x338 字节");
+static_assert(offsetof(twt_bp_hit_item, regs_info) == 0x18, "twt_bp_hit_item::regs_info 偏移错误");
+static_assert(sizeof(twt_bp_get_hit_count_arg) == 0x18, "twt_bp_get_hit_count_arg 必须是 0x18 字节");
+static_assert(sizeof(twt_bp_get_hit_items_args) == 0x20, "twt_bp_get_hit_items_args 必须是 0x20 字节");
 static_assert(sizeof(twt_bp_inst_args) == 0x30, "twt_bp_inst_args 必须是 0x30 字节");
+static_assert(offsetof(twt_bp_inst_args, addr) == 0x04, "twt_bp_inst_args::addr 偏移错误");
+static_assert(offsetof(twt_bp_inst_args, flags) == 0x2C, "twt_bp_inst_args::flags 偏移错误");
 
 // ---------------------------------------------------------------------------
 //  v27/v31 三态驱动探测
@@ -520,6 +529,7 @@ private:
     bool  twt_fd_owned_ = false;
     bool  twt_read_v2_unsupported_ = false;
     bool  twt_touch_inited_ = false;
+    std::atomic<uint32_t> backend_generation_{0};
     mutable std::mutex twt_io_mutex_;
     int   udp_fd;             // 保留字段（TwT 的 fd 由 qingqingliyuan::twt::UdpCapture 持有）
     long  udp_syscall_number; // 保留字段（恒 -1）
@@ -553,6 +563,7 @@ private:
     void close_proc_mem_fd_locked();
     void ensure_connected();
     bool twt_ioctl_locked(unsigned long cmd, void *arg) const;
+    int  twt_ioctl_int_locked(unsigned long cmd, void *arg) const;
 
     // 内部：不做参数校验的裸读写（供 read/write/read_fast/write_fast 复用）
     bool raw_read(pid_t target_pid, uintptr_t addr, void *buffer, size_t size);
@@ -564,7 +575,9 @@ public:
     ~paradise_driver();
 
     bool is_kernel_driver_connected() const { return fd >= 0 || twt_fd >= 0; }
+    bool is_dfm_connected() const { return fd >= 0; }
     bool is_twt_connected() const { return twt_fd >= 0; }
+    uint32_t backend_generation() const { return backend_generation_.load(std::memory_order_acquire); }
 
     // v27/v31 驱动门禁：三态探测（同时支持 DFM 与 TwT 驱动）。
     DriverState probe_kernel_driver() const;
@@ -662,6 +675,9 @@ public:
 
     // v40: TwT 硬件执行断点 ABI（断点解密 decrypt_method=4 使用）
     bool twt_bp_init();
+    bool twt_bp_check_inited();
+    int  twt_bp_get_num_brps();
+    int  twt_bp_get_num_wrps();
     uint64_t twt_bp_inst(int32_t target_pid, uint64_t addr,
                          uint32_t bp_len = TWT_HW_BREAKPOINT_LEN_4,
                          uint32_t bp_type = TWT_HW_BREAKPOINT_X,

@@ -270,6 +270,8 @@ int main()
 
     init_My_drawdata();
     FramePacer pacer;
+    uint32_t lastBackendGen =
+        driver ? driver->backend_generation() : 0;
     bool gameReady = game_pid > 0 && libUE4 != 0 && GName != 0;
     auto nextGameProbe = std::chrono::steady_clock::now();
     auto nextHeartbeat =
@@ -302,6 +304,21 @@ int main()
 
         if (!drawBegin())
             break;
+
+        if (driver != nullptr)
+        {
+            const uint32_t curBackendGen = driver->backend_generation();
+            if (curBackendGen != lastBackendGen)
+            {
+                lastBackendGen = curBackendGen;
+                refresh_game_backend_status();
+                EMU_LOGI("driver backend updated: backend=%s dfm=%s twt=%s status=%s",
+                         driver->backend_name(),
+                         driver->is_dfm_connected() ? "connected" : "not-connected",
+                         driver->is_twt_connected() ? "connected" : "not-connected",
+                         game_runtime_status());
+            }
+        }
 
         try
         {

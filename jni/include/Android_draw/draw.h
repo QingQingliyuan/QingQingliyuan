@@ -36,6 +36,7 @@ void Layout_tick_UI();
 void init_game();
 bool validate_game_target();
 const char *game_runtime_status();
+void refresh_game_backend_status();
 void DrawPlayer(ImDrawList *draw);
 void DrawLoot(ImDrawList *draw);
 void DrawWatermark(ImDrawList *draw);
