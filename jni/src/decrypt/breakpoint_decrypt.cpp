@@ -14,23 +14,31 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 namespace QingQingliyuanBreakpointDecrypt
 {
 namespace
 {
-constexpr size_t kPatternLen = 0x36;
-// libJiaoYe.so .rodata 0x490f1a 起的目标函数字节（0x490f1a..0x490f50）。
-// 末尾 0x490f2c..0x490f50 是尾声：... ldp x29,x30,[sp],#0x60; ret (0xc0035fd6)。
-// target_pc = 匹配地址 + 0x32（即 ret 指令）。
-const uint8_t kTargetFunction[kPatternLen] = {
+// libJiaoYe.so .rodata 里放的是两段独立的 AArch64 特征（中间还有 2B 对齐填充），
+// 不是一段连续代码。旧实现把 0x490f1a..0x490f50 拼成 54B 连续字节去 libUE4 里搜，
+// 必然永远 0 命中。这里按原模块 0xc1f670 的语义拆开：
+//   序言 0x490f1a（0x490f50 是同一序言带更多 stp 的扩展，前 16B 相同）
+//   尾声 0x490f2c，ret 在尾声起点 +0x20（= 原 0x490f1a + 0x32 = 0x490f4c）。
+constexpr size_t kPrologueLen = 16;
+constexpr size_t kEpilogueLen = 36;
+constexpr size_t kEpilogueRetOffset = 0x20;
+constexpr uint64_t kMaxFunctionSpan = 0x20000; // 序言 -> 尾声最大搜索跨度
+const uint8_t kPrologue[kPrologueLen] = {
     0xfd, 0x7b, 0xba, 0xa9, 0xe9, 0x83, 0x12, 0xd1, 0xfc, 0x6f, 0x01, 0xa9,
-    0xfd, 0x03, 0x00, 0x91, 0x00, 0x00, 0xe0, 0x37, 0xc0, 0x3d, 0xbf, 0x03,
-    0x00, 0x91, 0xf4, 0x4f, 0x45, 0xa9, 0xf6, 0x57, 0x44, 0xa9, 0xf8, 0x5f,
-    0x43, 0xa9, 0xfa, 0x67, 0x42, 0xa9, 0xfc, 0x6f, 0x41, 0xa9, 0xfd, 0x7b,
-    0xc6, 0xa8, 0xc0, 0x03, 0x5f, 0xd6};
+    0xfd, 0x03, 0x00, 0x91};
+const uint8_t kEpilogue[kEpilogueLen] = {
+    0xe0, 0x37, 0xc0, 0x3d, 0xbf, 0x03, 0x00, 0x91, 0xf4, 0x4f, 0x45, 0xa9,
+    0xf6, 0x57, 0x44, 0xa9, 0xf8, 0x5f, 0x43, 0xa9, 0xfa, 0x67, 0x42, 0xa9,
+    0xfc, 0x6f, 0x41, 0xa9, 0xfd, 0x7b, 0xc6, 0xa8, 0xc0, 0x03, 0x5f, 0xd6};
 
 struct Slot
 {
@@ -53,6 +61,9 @@ bool g_inited = false;
 bool g_installed = false;
 bool g_scanned = false;
 uint64_t g_handle = 0;
+uint64_t g_handle_entry = 0;
+uint64_t g_handle_ret = 0;
+uint64_t g_entry_pc = 0;
 uint64_t g_target_pc = 0;
 uint64_t g_total_hits = 0;
 uint64_t g_pending = 0;
@@ -62,6 +73,13 @@ uint64_t g_last_init_try_ms = 0;
 uint64_t g_last_scan_try_ms = 0;
 uint64_t g_last_error_log_ms = 0;
 char g_last_error[160] = "-";
+
+// 当前 libUE4 的 KismetMathLibrary::DecVector 原生实现由全局槽 +0x200beb60 注册，
+// 它返回 FVector 在 Q0、入参 x0 = FEncHandler*（SDK dump: EncVector.EncHandler）。
+// 入口命中记下 x0（按 tid FIFO），RET 命中取 Q0 低 12B，按 FEncHandler* 入库。
+constexpr uint64_t kDecryptFnSlot = 0x200beb60;
+std::mutex g_pending_mu;
+std::unordered_map<uint64_t, std::deque<uint64_t>> g_pending_by_tid;
 
 uint64_t NowMs()
 {
@@ -89,7 +107,28 @@ bool AllFiniteNonZero(const float v[3])
     return v[0] != 0.0f || v[1] != 0.0f || v[2] != 0.0f;
 }
 
-// 在 libUE4 的 PF_X PT_LOAD 里找 kTargetFunction；找到返回 ret 地址。
+bool FindEpilogueAfter(uint64_t func_addr, uint64_t &ret_addr)
+{
+    std::vector<uint8_t> fbuf(static_cast<size_t>(kMaxFunctionSpan));
+    size_t got = fbuf.size();
+    if (!ReadTarget(func_addr, fbuf.data(), got))
+    {
+        got = 0x10000;
+        if (!ReadTarget(func_addr, fbuf.data(), got))
+            return false;
+    }
+    for (size_t j = 0; j + kEpilogueLen <= got; ++j)
+    {
+        if (std::memcmp(fbuf.data() + j, kEpilogue, kEpilogueLen) == 0)
+        {
+            ret_addr = func_addr + j + kEpilogueRetOffset;
+            return true;
+        }
+    }
+    return false;
+}
+
+// 在 libUE4 的 PF_X PT_LOAD 里先找序言特征，再在同一函数跨度内找尾声特征。
 bool ScanTargetPc(uint64_t &out)
 {
     out = 0;
@@ -116,7 +155,9 @@ bool ScanTargetPc(uint64_t &out)
     }
 
     constexpr uint64_t kChunk = 0x10000;
-    std::vector<uint8_t> buf(static_cast<size_t>(kChunk + kPatternLen));
+    std::vector<uint8_t> buf(static_cast<size_t>(kChunk + kPrologueLen));
+    std::vector<uint64_t> prologueHits;
+    size_t readableSegments = 0;
     for (uint16_t i = 0; i < phnum; ++i)
     {
         uint8_t ph[0x40]{};
@@ -130,26 +171,101 @@ bool ScanTargetPc(uint64_t &out)
         std::memcpy(&p_vaddr, ph + 0x10, 8);
         std::memcpy(&p_filesz, ph + 0x20, 8);
         if (p_type != 1 /* PT_LOAD */ || (p_flags & 1 /* PF_X */) == 0 ||
-            p_filesz < kPatternLen)
+            p_filesz < kPrologueLen)
             continue;
+        ++readableSegments;
 
-        for (uint64_t off = 0; off + kPatternLen <= p_filesz; off += kChunk)
+        for (uint64_t off = 0; off + kPrologueLen <= p_filesz; off += kChunk)
         {
             const uint64_t left = p_filesz - off;
-            const size_t n = static_cast<size_t>(std::min<uint64_t>(kChunk + kPatternLen - 1, left));
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(kChunk + kPrologueLen - 1, left));
             if (!ReadTarget(g_base + p_vaddr + off, buf.data(), n))
                 break; // 不可读页：跳过该段剩余
-            for (size_t j = 0; j + kPatternLen <= n; ++j)
+            for (size_t j = 0; j + kPrologueLen <= n; ++j)
             {
-                if (std::memcmp(buf.data() + j, kTargetFunction, kPatternLen) == 0)
-                {
-                    out = g_base + p_vaddr + off + j + 0x32;
-                    return true;
-                }
+                if (std::memcmp(buf.data() + j, kPrologue, kPrologueLen) == 0)
+                    prologueHits.push_back(g_base + p_vaddr + off + j);
             }
-            if (n < kChunk + kPatternLen - 1)
+            if (n < kChunk + kPrologueLen - 1)
                 break;
         }
+    }
+    if (prologueHits.empty())
+    {
+        char msg[160]{};
+        std::snprintf(msg, sizeof(msg),
+                      "libUE4 未匹配旧版序言特征(0x490f1a/0x490f50)：版本已更新，需重算签名（扫描 %zu 个可执行段）",
+                      readableSegments);
+        SetError(msg);
+        EMU_LOGW("bpdecrypt: prologue not found (old 0x490f1a/0x490f50 signature); libUE4 text changed");
+        return false;
+    }
+    for (uint64_t p : prologueHits)
+    {
+        uint64_t ret = 0;
+        if (FindEpilogueAfter(p, ret))
+        {
+            out = ret;
+            EMU_LOGI("bpdecrypt: prologue+epilogue matched, prologue=0x%llX ret=0x%llX (candidates=%zu)",
+                     static_cast<unsigned long long>(p),
+                     static_cast<unsigned long long>(ret),
+                     prologueHits.size());
+            return true;
+        }
+    }
+    SetError("libUE4 命中旧版序言但未匹配尾声特征(0x490f2c)：版本已更新，需重算签名");
+    EMU_LOGW("bpdecrypt: prologue candidates=%zu but no epilogue (old 0x490f2c signature)",
+             prologueHits.size());
+    return false;
+}
+
+// 当前 libUE4（SDK dump Offsets.hpp: GNames=0x200f7d00 / UObjectArray=0x2011eb58）：
+// DecVector 的 exec thunk 在 0x11cecb20，真正的向量解密原语由 libUE4+0x200beb60 的
+// 函数指针给出（返回 FVector 在 Q0，x0=FEncHandler*）。运行时直接读该槽，不依赖旧版特征。
+bool ResolveCurrentDecryptFunction(uint64_t &entry, uint64_t &ret)
+{
+    entry = 0;
+    ret = 0;
+    uint64_t fn = 0;
+    if (!ReadTarget(g_base + kDecryptFnSlot, &fn, sizeof(fn)) || fn == 0)
+    {
+        SetError("libUE4 +0x200beb60 解密函数槽尚未初始化/不可读（等游戏解密管线就绪）");
+        return false;
+    }
+    if (fn < 0x10000ULL || fn >= 0x0001000000000000ULL)
+    {
+        SetError("libUE4 +0x200beb60 解密函数指针非法");
+        return false;
+    }
+    constexpr size_t kMaxCode = 0x4000;
+    std::vector<uint8_t> code(kMaxCode);
+    size_t got = kMaxCode;
+    if (!ReadTarget(fn, code.data(), got))
+    {
+        got = 0x1000;
+        if (!ReadTarget(fn, code.data(), got))
+        {
+            SetError("读取 decryptFn 代码失败（函数地址不可读）");
+            return false;
+        }
+    }
+    for (size_t i = 0; i + 4 <= got; i += 4)
+    {
+        if (code[i] == 0xc0 && code[i + 1] == 0x03 &&
+            code[i + 2] == 0x5f && code[i + 3] == 0xd6)
+        {
+            entry = fn;
+            ret = fn + i;
+            EMU_LOGI("bpdecrypt: decryptFn=0x%llX ret=0x%llX (ret_offset=0x%zX)",
+                     static_cast<unsigned long long>(entry),
+                     static_cast<unsigned long long>(ret), i);
+            return true;
+        }
+    }
+    {
+        char msg[160]{};
+        std::snprintf(msg, sizeof(msg), "decryptFn 代码内未找到 RET（扫描 0x%zX 字节）", got);
+        SetError(msg);
     }
     return false;
 }
@@ -179,34 +295,43 @@ void StoreRecord(const HitDecoded &d)
 void ProcessHit(const twt_bp_hit_item &it)
 {
     const twt_bp_user_pt_regs &r = it.regs_info;
-    const uint64_t sp = r.sp;
-    if (sp < kStackBack + 0x40)
+    if (g_entry_pc != 0 && it.hit_addr == g_entry_pc)
     {
-        ++g_dropped;
+        const uint64_t handler = r.regs[0]; // x0 = FEncHandler*
+        if (handler < 0x10000ULL || handler >= 0x0001000000000000ULL)
+            return;
+        std::lock_guard<std::mutex> lock(g_pending_mu);
+        auto &q = g_pending_by_tid[it.task_id];
+        q.push_back(handler);
+        if (q.size() > 4096)
+            q.pop_front();
         return;
     }
-    const uint64_t stack_src = (sp - kStackBack) & ~static_cast<uint64_t>(0x3f);
-    uint8_t sbuf[kMaxStackRead]{};
-    if (!ReadTarget(stack_src, sbuf, sizeof(sbuf)))
-    {
-        ++g_dropped;
+    if (g_target_pc == 0 || it.hit_addr != g_target_pc)
         return;
+
+    uint64_t handler = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_pending_mu);
+        auto itq = g_pending_by_tid.find(it.task_id);
+        if (itq == g_pending_by_tid.end() || itq->second.empty())
+        {
+            ++g_dropped;
+            return;
+        }
+        handler = itq->second.front();
+        itq->second.pop_front();
+        if (itq->second.empty())
+            g_pending_by_tid.erase(itq);
     }
-    uint8_t q0[16]{};
-    std::memcpy(q0, &r.vregs[0], sizeof(q0));
+
     HitDecoded d{};
-    if (!DecodeStackHit(sbuf, sizeof(sbuf), q0, &d))
-    {
-        ++g_dropped;
-        return;
-    }
-    uint32_t tag = 0;
-    if (!ReadTarget(d.ptr, &tag, sizeof(tag)))
-    {
-        ++g_dropped;
-        return;
-    }
-    d.tag = tag;
+    d.ptr = handler;
+    d.tag = 0;
+    // 当前 libUE4 的 decryptFn 返回 FVector 在 Q0（低 12B = X,Y,Z）。
+    std::memcpy(d.vec3_b, &r.vregs[0], 12);
+    std::memcpy(d.vec3_a, d.vec3_b, sizeof(d.vec3_a));
+    d.valid = true;
     StoreRecord(d);
 }
 
@@ -255,12 +380,21 @@ Status GetStatus()
 
 void Reset()
 {
-    if (g_installed && g_handle != 0 && driver)
-        driver->twt_bp_uninst(g_handle);
+    if (driver)
+    {
+        if (g_handle_entry != 0)
+            driver->twt_bp_uninst(g_handle_entry);
+        if (g_handle_ret != 0)
+            driver->twt_bp_uninst(g_handle_ret);
+    }
     {
         std::lock_guard<std::mutex> lock(g_table_mu);
         std::memset(g_slots, 0, sizeof(g_slots));
         g_seq = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_pending_mu);
+        g_pending_by_tid.clear();
     }
     g_pid = 0;
     g_base = 0;
@@ -268,6 +402,9 @@ void Reset()
     g_installed = false;
     g_scanned = false;
     g_handle = 0;
+    g_handle_entry = 0;
+    g_handle_ret = 0;
+    g_entry_pc = 0;
     g_target_pc = 0;
     g_total_hits = 0;
     g_pending = 0;
@@ -333,56 +470,78 @@ void Tick(int32_t pid, uint64_t libUE4)
             if (now - g_last_scan_try_ms < 5000)
                 return;
             g_last_scan_try_ms = now;
-            uint64_t target = 0;
-            if (!ScanTargetPc(target))
-            {
-                if (g_last_error[0] == '-')
-                    SetError("libUE4 未匹配到目标函数特征（版本不匹配？）");
+            uint64_t entry = 0, ret = 0;
+            if (!ResolveCurrentDecryptFunction(entry, ret))
                 return;
-            }
-            g_target_pc = target;
+            g_entry_pc = entry;
+            g_target_pc = ret;
             g_scanned = true;
-            EMU_LOGI("bpdecrypt: libUE4 target function found, ret_pc=0x%llX",
+            EMU_LOGI("bpdecrypt: current libUE4 decryptFn resolved, entry=0x%llX ret=0x%llX",
+                     static_cast<unsigned long long>(g_entry_pc),
                      static_cast<unsigned long long>(g_target_pc));
         }
-        const uint64_t h = driver->twt_bp_inst(
-            pid, g_target_pc, TWT_HW_BREAKPOINT_LEN_4, TWT_HW_BREAKPOINT_X,
+        const uint64_t he = driver->twt_bp_inst(
+            pid, g_entry_pc, TWT_HW_BREAKPOINT_LEN_4, TWT_HW_BREAKPOINT_X,
             TWT_BP_FLAG_RECORD);
-        if (h == 0)
+        if (he == 0)
         {
-            SetError("twt_bp_inst 失败（BRP 槽位不足/地址不可执行/无权限）");
+            SetError("twt_bp_inst(entry) 失败（BRP 槽位不足/地址不可执行/无权限）");
             return;
         }
-        g_handle = h;
+        const uint64_t hr = driver->twt_bp_inst(
+            pid, g_target_pc, TWT_HW_BREAKPOINT_LEN_4, TWT_HW_BREAKPOINT_X,
+            TWT_BP_FLAG_RECORD);
+        if (hr == 0)
+        {
+            driver->twt_bp_uninst(he);
+            SetError("twt_bp_inst(ret) 失败（BRP 槽位不足/地址不可执行/无权限）");
+            return;
+        }
+        g_handle_entry = he;
+        g_handle_ret = hr;
+        g_handle = hr;
         g_installed = true;
         SetError("-");
-        EMU_LOGI("bpdecrypt: hardware exec breakpoint installed at 0x%llX (handle=0x%llX)",
+        EMU_LOGI("bpdecrypt: breakpoints installed entry=0x%llX(h=0x%llX) ret=0x%llX(h=0x%llX)",
+                 static_cast<unsigned long long>(g_entry_pc),
+                 static_cast<unsigned long long>(g_handle_entry),
                  static_cast<unsigned long long>(g_target_pc),
-                 static_cast<unsigned long long>(g_handle));
+                 static_cast<unsigned long long>(g_handle_ret));
     }
 
-    for (int round = 0; round < 4; ++round)
+    uint64_t total_entry = 0, pending_entry = 0, total_ret = 0, pending_ret = 0;
+    auto poll = [&](uint64_t handle, uint64_t &total_out, uint64_t &pending_out)
     {
-        uint64_t total = 0, pending = 0;
-        if (!driver->twt_bp_get_hit_count(g_handle, &total, &pending))
+        if (handle == 0)
+            return;
+        for (int round = 0; round < 64; ++round)
         {
-            SetError("twt_bp_get_hit_count 失败");
-            break;
+            uint64_t total = 0, pending = 0;
+            if (!driver->twt_bp_get_hit_count(handle, &total, &pending))
+            {
+                SetError("twt_bp_get_hit_count 失败");
+                return;
+            }
+            total_out = total;
+            pending_out = pending;
+            if (pending == 0)
+                return;
+            twt_bp_hit_item items[16]{};
+            const size_t want = static_cast<size_t>(std::min<uint64_t>(pending, 16));
+            const size_t n = driver->twt_bp_get_hit_items(handle, items, want);
+            if (n == 0)
+                return;
+            for (size_t i = 0; i < n; ++i)
+                ProcessHit(items[i]);
+            if (n < 16)
+                return;
         }
-        g_total_hits = total;
-        g_pending = pending;
-        if (pending == 0)
-            break;
-        twt_bp_hit_item items[16]{};
-        const size_t want = static_cast<size_t>(std::min<uint64_t>(pending, 16));
-        const size_t n = driver->twt_bp_get_hit_items(g_handle, items, want);
-        if (n == 0)
-            break;
-        for (size_t i = 0; i < n; ++i)
-            ProcessHit(items[i]);
-        if (n < 16)
-            break;
-    }
+    };
+    // 先消费入口命中（记 x0=FEncHandler*），再消费 RET 命中（取 Q0）；同 tid FIFO 配对。
+    poll(g_handle_entry, total_entry, pending_entry);
+    poll(g_handle_ret, total_ret, pending_ret);
+    g_total_hits = total_entry + total_ret;
+    g_pending = pending_entry + pending_ret;
 }
 
 bool TryReadCoordinate(uint64_t key, float &x, float &y, float &z)
@@ -390,21 +549,30 @@ bool TryReadCoordinate(uint64_t key, float &x, float &y, float &z)
     if (!config.breakpoint_decrypt || key == 0)
         return false;
     std::lock_guard<std::mutex> lock(g_table_mu);
-    const uint32_t idx = HashSlot(key);
-    for (uint32_t probe = 0; probe < 64; ++probe)
+    // 入口断点记录的是 x0 = FEncHandler*（组件内偏移：FEncVector +0x154 / FEncTransform +0x238
+    // / 第三份 +0x16C）。ESP 传进来的是 root/actor/mesh 基址，这里把常见字段偏移都试一遍；
+    // 同时保留原样 key，兼容旧表直接以 FEncVector*/handler* 为键的情况。
+    const uint64_t candidates[] = {
+        key, key + 0x154ULL, key + 0x238ULL, key + 0x16CULL,
+        key + 0x148ULL, key + 0x210ULL, key + 0x220ULL};
+    for (uint64_t cand : candidates)
     {
-        const Slot &s = g_slots[(idx + probe) & (kHashSlots - 1)];
-        if (!s.used)
-            break;
-        if (s.key != key)
-            continue;
-        const float *v = AllFiniteNonZero(s.b) ? s.b : s.a;
-        if (!AllFiniteNonZero(v))
-            return false;
-        x = v[0];
-        y = v[1];
-        z = v[2];
-        return true;
+        const uint32_t idx = HashSlot(cand);
+        for (uint32_t probe = 0; probe < 64; ++probe)
+        {
+            const Slot &s = g_slots[(idx + probe) & (kHashSlots - 1)];
+            if (!s.used)
+                break;
+            if (s.key != cand)
+                continue;
+            const float *v = AllFiniteNonZero(s.b) ? s.b : s.a;
+            if (!AllFiniteNonZero(v))
+                continue;
+            x = v[0];
+            y = v[1];
+            z = v[2];
+            return true;
+        }
     }
     return false;
 }
