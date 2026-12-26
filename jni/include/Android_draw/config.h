@@ -144,6 +144,8 @@ struct Config {
     bool emu_decrypt = false;        // 总开关：开启后自动扫描桥对象并仿真
     bool emu_dump_shellcode = true;  // 首次定位成功后 dump 16MiB 窗口
     int config_revision = 0;         // 配置布局版本：<1 的旧 ini 首次加载强制解密关
+    // v40: 断点解密（decrypt_method == 4）—— TwT 硬件执行断点 + 0xc220f8 数据流
+    bool breakpoint_decrypt = false;
 
     // ---- v11 类名过滤 / 类名日志（追加在末尾，保证旧 ini 偏移不变）----
     bool class_filter_enable = false;   // 自定义类名过滤开关（默认关 = 全画）
@@ -276,6 +278,7 @@ private:
         BIND_BOOL(udp_priority);
         BIND_BOOL(emu_decrypt);
         BIND_BOOL(emu_dump_shellcode);
+        BIND_BOOL(breakpoint_decrypt);
     BIND_INT(config_revision);
         BIND_BOOL(class_filter_enable);
         BIND_STRING(class_filter);
@@ -376,6 +379,12 @@ public:
             trim(val);
             if (key.empty()) continue;
 
+            // v40: 迁移判定必须先于 bools/ints 分派记录；emu_decrypt 是 BIND_BOOL，
+            // 之前把它写在 ints 分支里导致 emuInFile 恒为 false，每次 Load 都把
+            // decrypt_method 强制清 0（断点解密选 4 后重启不保持）。
+            if (key == "decrypt_method") methodInFile = true;
+            if (key == "emu_decrypt") emuInFile = true;
+
             auto bit = bools.find(key);
             if (bit != bools.end()) {
                 if (val == "1" || val == "true" || val == "True" || val == "yes" || val == "YES")
@@ -396,10 +405,6 @@ public:
                 long n = std::strtol(val.c_str(), &end, 10);
                 if (end != val.c_str()) {
                     *iit->second = static_cast<int>(n);
-            if (key == "decrypt_method")
-                        methodInFile = true;
-            if (key == "emu_decrypt")
-                emuInFile = true;
                 }
                 continue;
             }
@@ -498,8 +503,8 @@ public:
             config.share_node = 4;
         if (config.decrypt_method < 0)
             config.decrypt_method = 0;
-        else if (config.decrypt_method > 3)
-            config.decrypt_method = 3;
+        else if (config.decrypt_method > 4)
+            config.decrypt_method = 0;
         // 旧 ini 没有 decrypt_method 时，从两个旧开关反推单选值，避免丢配置
         if (!methodInFile) {
             if (config.udp_decrypt)
@@ -520,6 +525,7 @@ public:
         config.coordinate_decrypt = (config.decrypt_method == 1);
         config.udp_decrypt = (config.decrypt_method == 2);
         config.emu_decrypt = (config.decrypt_method == 3);
+        config.breakpoint_decrypt = (config.decrypt_method == 4);
     }
 
     bool Delete(const std::string& file) {

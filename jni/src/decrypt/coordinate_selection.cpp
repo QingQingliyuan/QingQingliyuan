@@ -49,6 +49,7 @@ const char *SourceName(Source source) noexcept
     case Source::Udp: return "UDP decrypt";
     case Source::Emu: return "外部模拟解密";
     case Source::RepMovement: return "RepMovement (+0xB4)";
+    case Source::Breakpoint: return "断点解密";
     }
     return "Unknown";
 }

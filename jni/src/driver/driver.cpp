@@ -295,8 +295,15 @@ bool TwtModuleLoaded()
 {
     if (::access("/dev/TwT_driver", F_OK) == 0 || ::access("/dev/TWT", F_OK) == 0)
         return true;
-    static const char *const kTwtModules[] = {"twt", "TwT_driver", "twt_driver"};
-    return CheckModulesList(kTwtModules, 3);
+    // v1.57 实际刷入后模块名是大小写混合的 "TwT"（dmesg: [TwT]: module init success），
+    // 而 sysfs 区分大小写：只查 /sys/module/twt 会漏判；模块又常从 /proc/modules 隐藏。
+    // 同时看 /sys/kernel/btf/TwT（insmod 时内核会为它建 BTF 节点）。
+    if (::access("/sys/module/TwT", F_OK) == 0 ||
+        ::access("/sys/kernel/btf/TwT", F_OK) == 0)
+        return true;
+    static const char *const kTwtModules[] = {
+        "twt", "TwT", "TWT", "twt_driver", "TwT_driver", "TWT_driver"};
+    return CheckModulesList(kTwtModules, 6);
 }
 
 bool ModuleLoaded()
@@ -555,11 +562,20 @@ int paradise_driver::install_twt_fd(bool &owned_out)
     //    对齐 kernel.h MY_CALL。v36: 必须先过 RebootSyscallHooked() 探针。
     //    旧实现无条件发：KO 没挂钩时 142 落到厂商 reboot 实现，部分内核
     //    不校验 magic 直接重启整机 —— 「进内核模式就重启」的根因之一。
-    if (!RebootSyscallHooked())
+    // kernel.h c_driver() 的做法是直接 MY_CALL(0x114514, 0x1919810, 0x2778, &fd)。
+    // 这里保留 reboot 探针作为首选判据；如果探针失败但 /proc/modules 或
+    // /sys/module 已能看到 TwT 模块（或显式 QQLY_TWT_FORCE_HANDSHAKE=1），
+    // 仍然按头文件发一次握手，避免「模块已加载但探针返回值不兼容」被误判成没驱动。
+    const char *const forceHandshake = std::getenv("QQLY_TWT_FORCE_HANDSHAKE");
+    const bool hooked = RebootSyscallHooked();
+    const bool force = forceHandshake != nullptr && std::strcmp(forceHandshake, "1") == 0;
+    if (!hooked && !force && !TwtModuleLoaded())
     {
-        DRIVER_LOGW("TwT handshake skipped: reboot syscall 142 not hooked by KO");
+        DRIVER_LOGW("TwT handshake skipped: reboot syscall 142 not hooked and no twt module");
         return -1;
     }
+    if (!hooked)
+        DRIVER_LOGW("TwT handshake: reboot probe false (module/force present), trying kernel.h MY_CALL anyway");
     handle = InjectTwtDriverFd();
     if (handle >= 0)
     {
@@ -862,8 +878,7 @@ pid_t paradise_driver::get_pid(const char *name)
         twt_request_cmd req{};
         req.pid = 0;
         req.addr = 0;
-        req.buffer = buf;
-        req.size = std::strlen(buf) + 1;
+        req.buffer = buf; // kernel.h get_name_pid / get_module_base 均不设置 size
         if (twt_ioctl_locked(TWT_IOCTL_GET_PID, &req) && req.pid > 0)
             return req.pid;
         return FindProcessByCmdline(name);
@@ -915,8 +930,7 @@ uintptr_t paradise_driver::get_module_base_process(pid_t target_pid, const char 
         twt_request_cmd req{};
         req.pid = target_pid;
         req.addr = 0;
-        req.buffer = buf;
-        req.size = std::strlen(buf) + 1;
+        req.buffer = buf; // kernel.h get_name_pid / get_module_base 均不设置 size
         if (twt_ioctl_locked(TWT_IOCTL_MODULE_BASE, &req) && req.addr != 0)
             return static_cast<uintptr_t>(req.addr);
         const uintptr_t from_maps = FindModuleBaseInMaps(target_pid, name);
@@ -1505,7 +1519,17 @@ bool paradise_driver::twt_available()
 {
     if (twt_fd >= 0)
         return true;
-    return twt_udp_.Open();
+    // 主路与支路共用同一个 kernel.h c_driver fd：缺 fd 时按头文件握手/接管一次，
+    // 成功后同时挂到 UDP 支路，避免支路再走一遍 Open()（v35 起默认不握手）。
+    bool owned = false;
+    const int opened = install_twt_fd(owned);
+    if (opened < 0)
+        return false;
+    twt_fd = opened;
+    twt_fd_owned_ = owned;
+    if (twt_udp_.Handle() < 0)
+        twt_udp_.AttachBorrowedFd(twt_fd);
+    return true;
 }
 
 bool paradise_driver::twt_read_mem(pid_t target_pid, uintptr_t addr,
@@ -1514,28 +1538,7 @@ bool paradise_driver::twt_read_mem(pid_t target_pid, uintptr_t addr,
     if (target_pid <= 0 || buffer == nullptr || size == 0)
         return false;
 
-    if (twt_fd >= 0)
-    {
-        std::size_t done = 0;
-        while (done < size)
-        {
-            const std::size_t chunk = std::min(kTwtMaxXfer, size - done);
-            twt_request_cmd request{};
-            request.pid = target_pid;
-            request.addr = static_cast<uintptr_t>((static_cast<uint64_t>(addr) + done) & kTwtAddrMask);
-            request.buffer = static_cast<char *>(buffer) + done;
-            request.size = chunk;
-            if (!twt_ioctl_locked(TWT_IOCTL_READ_MEM, &request))
-                return false;
-            done += chunk;
-        }
-        return true;
-    }
-
-    if (!twt_udp_.Open())
-        return false;
-    const int handle = twt_udp_.Handle();
-    if (handle < 0)
+    if (twt_fd < 0 && !twt_available())
         return false;
 
     std::size_t done = 0;
@@ -1547,12 +1550,97 @@ bool paradise_driver::twt_read_mem(pid_t target_pid, uintptr_t addr,
         request.addr = static_cast<uintptr_t>((static_cast<uint64_t>(addr) + done) & kTwtAddrMask);
         request.buffer = static_cast<char *>(buffer) + done;
         request.size = chunk;
-        errno = 0;
-        if (::ioctl(handle, TWT_IOCTL_READ_MEM, &request) != 0)
+        if (!twt_ioctl_locked(TWT_IOCTL_READ_MEM, &request))
             return false;
         done += chunk;
     }
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// v40: TwT hardware-breakpoint ABI (kernel.h BP_* ioctls 19..30)
+// ---------------------------------------------------------------------------
+bool paradise_driver::twt_bp_init()
+{
+    if (twt_fd < 0)
+    {
+        // v40: auto 模式下若有 DFM 主 fd，ensure_connected() 不会顺手开 TwT fd；
+        // 断点解密需要 TwT BP_*，这里按需补开一次（复用已存在 fd / 设备节点 / 握手）。
+        bool owned = false;
+        const int opened = install_twt_fd(owned);
+        if (opened < 0)
+        {
+            errno = EBADF;
+            return false;
+        }
+        twt_fd = opened;
+        twt_fd_owned_ = owned;
+        if (twt_udp_.Handle() < 0)
+            twt_udp_.AttachBorrowedFd(twt_fd);
+    }
+    if (twt_ioctl_locked(TWT_BP_INIT_CMD, nullptr))
+        return true;
+    // 内核 BP 子系统是全局单例：上一个持有者已经初始化过会返回 -EALREADY。
+    return errno == EALREADY;
+}
+
+uint64_t paradise_driver::twt_bp_inst(int32_t target_pid, uint64_t addr,
+                                      uint32_t bp_len, uint32_t bp_type,
+                                      uint32_t flags)
+{
+    if (twt_fd < 0 || target_pid <= 0 || addr == 0)
+        return 0;
+    twt_bp_inst_args args{};
+    args.pid = target_pid;
+    args.addr = addr;
+    args.bp_len = bp_len;
+    args.bp_type = bp_type;
+    args.flags = flags;
+    if (!twt_ioctl_locked(TWT_BP_INST, &args))
+        return 0;
+    // BP_INST 成功后把 handle 回写到 args.addr。
+    return args.addr;
+}
+
+bool paradise_driver::twt_bp_uninst(uint64_t handle)
+{
+    if (twt_fd < 0 || handle == 0)
+        return false;
+    uint64_t h = handle;
+    return twt_ioctl_locked(TWT_BP_UNINST, &h);
+}
+
+bool paradise_driver::twt_bp_get_hit_count(uint64_t handle,
+                                           uint64_t *total_count,
+                                           uint64_t *item_arr_count)
+{
+    if (twt_fd < 0 || handle == 0)
+        return false;
+    twt_bp_get_hit_count_arg args{};
+    args.handle = handle;
+    if (!twt_ioctl_locked(TWT_BP_GET_HIT_COUNT, &args))
+        return false;
+    if (total_count)
+        *total_count = args.hit_total_count;
+    if (item_arr_count)
+        *item_arr_count = args.hit_item_arr_count;
+    return true;
+}
+
+size_t paradise_driver::twt_bp_get_hit_items(uint64_t handle,
+                                             twt_bp_hit_item *buffer,
+                                             size_t max_items)
+{
+    if (twt_fd < 0 || handle == 0 || buffer == nullptr || max_items == 0)
+        return 0;
+    twt_bp_get_hit_items_args args{};
+    args.handle = handle;
+    args.user_buffer_ptr = reinterpret_cast<uint64_t>(buffer);
+    args.max_bytes = static_cast<uint64_t>(max_items) * sizeof(twt_bp_hit_item);
+    args.items_copied = 0;
+    if (!twt_ioctl_locked(TWT_BP_GET_HIT_ITEMS, &args))
+        return 0;
+    return static_cast<size_t>(args.items_copied);
 }
 
 bool paradise_driver::hwbp_add(const HW_BP_INFO * /*info*/)

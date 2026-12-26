@@ -148,7 +148,18 @@
 6. **`hit_addr` 与 `regs_info.pc` 差异及 `hit_time` 时钟源**：未说明执行断点/观察点下两字段的精确区分；`hit_time` 仅标注纳秒时间戳，未明确是 `ktime_get_ns`（`CLOCK_MONOTONIC`）还是其它时钟源。
 7. **`READ_MEM` v1/v2 差异与句柄回收规则**：未注明 `READ_MEM` 与 `READ_MEM_V2` 在跨页/非对齐/部分读/错误码上的差异，也未说明进程退出或驱动 `fd` 关闭时已安装硬件断点是否自动释放。
 
-## 五、分支范围
+## 五、v40 接线（2026-12-27 续作，decrypt_method=4）
 
-- 本文档为纯静态研究笔记，仅汇总 `antigravity_report4.md`、`antigravity_report5.md` 与 `twtloader/kernel_utf8.h` 的已验证静态信息，**不包含任何实现代码**。
-- 未改动任何源码或配置文件，未接线至 QingQingliyuan 工程，未执行编译构建，也**未在真机验证**。
+初版 v40（PR #1）只加了本笔记和 `DecodeStackHit()` helper，**未接线**。本分支补齐真正接线：
+
+- **UI 入口**：解密页 → 「解密方式」下拉 → 「断点解密」（`kMethods` 第 5 项，`decrypt_method == 4`）。`draw_runtime.cpp` 的 Combo 回调设 `config.breakpoint_decrypt = (decrypt_method == 4)`，不是自动开启；默认仍是「解密关」，需要在解密页手动选。
+- **config**：`Config::breakpoint_decrypt`（`BIND_BOOL`）随 ini 持久化；加载时 `decrypt_method == 4` → true。UI 卡片显示状态/断点地址/命中/入库/丢弃/最近错误。
+- **main.cpp**：每帧 `QingQingliyuanBreakpointDecrypt::Tick(pid, libUE4)`；`Tick` 只在 `config.breakpoint_decrypt` 为真时工作：
+  1. `driver->twt_bp_init()`（`BP_INIT_CMD` = ioctl 19）；
+  2. 读 libUE4 ELF program header，在 `PF_X` 的 `PT_LOAD` 中找 `kTargetFunction`（原 so `.rodata` 0x490f1a 的 54 字节特征）；`target_pc = 匹配地址 + 0x32`（`ret` 指令地址）；
+  3. `driver->twt_bp_inst(pid, target_pc, LEN_4, HW_BREAKPOINT_X, BP_FLAG_RECORD)`；
+  4. 轮询 `twt_bp_get_hit_count` / `twt_bp_get_hit_items`；每条 hit 用 `regs_info.sp` 算 `stack_src`、读 0x40B、取 `vregs[0]` 低 12B，`DecodeStackHit` 后读 `ptr` 前 4B 作 tag，写入 8192 槽哈希表。
+- **坐标消费**：`dfm_player_esp.cpp` 的 `ReadPlayerTransform` 在 `config.breakpoint_decrypt` 时依次按 root / actor / mesh 查 `TryReadCoordinate`，命中即作为位置坐标（与外部模拟相同的「仅位置」路径），`Source::Breakpoint`，统计 `coordBp`。
+- **driver.h/cpp**：新增 TwT BP ABI 结构（`twt_bp_user_pt_regs` 0x320 / `twt_bp_hit_item` 0x338 / `twt_bp_inst_args` 0x30）与 `twt_bp_init / twt_bp_inst / twt_bp_uninst / twt_bp_get_hit_count / twt_bp_get_hit_items` 封装，走现有 `twt_fd` + `twt_ioctl_locked`。
+
+**仍未在真机验证**；上面「待确定项」仍是运行时风险，尤其是 ring buffer 读取后是否消费、命中后 `pc` 是否自动推进 `RET`，以及原 `ptr` 键与本仓库 RootComponent/actor 指针是否同值。

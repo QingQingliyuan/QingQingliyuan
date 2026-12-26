@@ -12,6 +12,7 @@
 #include "decrypt/udp_coordinate_table.h"
 #include "decrypt/udp_self_test.h"
 #include "decrypt/udp_pipeline.h"
+#include "decrypt/breakpoint_decrypt.h"
 #include "emu/emu_runtime.h"
 
 #include <algorithm>
@@ -242,13 +243,14 @@ void DrawTabOverview(float fps)
         qqly::ui::KpiRow("人物", buf);
 
         std::snprintf(buf, sizeof(buf),
-                      "ok %d / fail %d | 网格 %d 根 %d UDP %d 外部 %d",
+                      "ok %d / fail %d | 网格 %d 根 %d UDP %d 外部 %d 断点 %d",
                       espStats.coordOk,
                       espStats.coordFail,
                       espStats.coordMesh,
                       espStats.coordRoot,
                       espStats.coordUdp,
-                      espStats.coordEmu);
+                      espStats.coordEmu,
+                      espStats.coordBp);
         qqly::ui::KpiRow("坐标", buf);
 
         std::snprintf(buf, sizeof(buf),
@@ -292,17 +294,18 @@ void DrawTabDecrypt()
     const ImVec4 dangerCol = qqly::ui::Danger();
 
     // 0 = 解密关 / 1 = 坐标解密（内存直读+候选校验） / 2 = UDP 解密
-    // 3 = 外部模拟解密（Unicorn 仿真，实验）
+    // 3 = 外部模拟解密（Unicorn 仿真，实验） / 4 = 断点解密（TwT 硬件断点）
     if (qqly::ui::BeginCard("##card_dec_method", "解密方式"))
     {
         static const char *const kMethods[] = {
-            "解密关", "坐标解密", "UDP解密", "外部模拟解密"};
+            "解密关", "坐标解密", "UDP解密", "外部模拟解密", "断点解密"};
         ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x * 0.62f, 160.0f));
-        if (ImGui::Combo("解密方式##method", &config.decrypt_method, kMethods, 4))
+        if (ImGui::Combo("解密方式##method", &config.decrypt_method, kMethods, 5))
         {
             config.coordinate_decrypt = (config.decrypt_method == 1);
             config.udp_decrypt = (config.decrypt_method == 2);
             config.emu_decrypt = (config.decrypt_method == 3);
+            config.breakpoint_decrypt = (config.decrypt_method == 4);
         }
 
         qqly::ui::ToggleRow("UDP 优先", &config.udp_priority);
@@ -317,8 +320,10 @@ void DrawTabDecrypt()
             ImGui::TextWrapped("坐标解密：A/B 候选矩阵 + 状态位放宽 + 帧间连续");
         else if (config.decrypt_method == 2)
             ImGui::TextWrapped("UDP解密：TwT 抓包 + RC4 + 33 进制校验");
-        else
+        else if (config.decrypt_method == 3)
             ImGui::TextWrapped("外部模拟解密：Unicorn 仿真，失败看状态行");
+        else
+            ImGui::TextWrapped("断点解密：TwT 硬件执行断点 + 0xc220f8 数据流，自动扫描特征并安装");
         ImGui::PopStyleColor();
     }
     qqly::ui::EndCard();
@@ -441,6 +446,40 @@ void DrawTabDecrypt()
                 ImGui::SameLine(0.0f, 8.0f);
                 qqly::ui::Badge("地址无效", qqly::ui::Danger());
             }
+        }
+        qqly::ui::EndCard();
+    }
+    else if (config.decrypt_method == 4)
+    {
+        if (qqly::ui::BeginCard("##card_dec_bp", "断点解密（TwT 硬件断点）"))
+        {
+            const QingQingliyuanBreakpointDecrypt::Status bs =
+                QingQingliyuanBreakpointDecrypt::GetStatus();
+            char buf[224]{};
+            std::snprintf(buf, sizeof(buf), "%s | 初始化 %s | 断点 %s",
+                          bs.wanted ? "开" : "关",
+                          bs.inited ? "OK" : "未初始化",
+                          bs.installed ? "已安装" : "未安装");
+            qqly::ui::KpiRow("状态", buf);
+
+            std::snprintf(buf, sizeof(buf), "0x%llX | 命中 %llu | 待读 %llu",
+                          static_cast<unsigned long long>(bs.target_pc),
+                          static_cast<unsigned long long>(bs.total_hits),
+                          static_cast<unsigned long long>(bs.pending));
+            qqly::ui::KpiRow("断点地址", buf);
+
+            std::snprintf(buf, sizeof(buf), "入库 %llu | 丢弃 %llu",
+                          static_cast<unsigned long long>(bs.stored),
+                          static_cast<unsigned long long>(bs.dropped));
+            qqly::ui::KpiRow("坐标表", buf);
+
+            if (bs.last_error[0] != '\0' && std::strcmp(bs.last_error, "-") != 0)
+                qqly::ui::KpiRow("最近错误", bs.last_error, &dangerCol);
+
+            ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
+            ImGui::TextWrapped("自动：扫描 libUE4 中 0x490f1a 的目标函数特征 → BP_INST(HW_BREAKPOINT_X) → "
+                               "轮询命中记录 → 栈切片解析 → 按 RootComponent/actor/mesh 查坐标表。");
+            ImGui::PopStyleColor();
         }
         qqly::ui::EndCard();
     }
@@ -1159,13 +1198,14 @@ void DrawWatermark(ImDrawList *draw)
     std::snprintf(
         coord,
         sizeof(coord),
-        "坐标 ok %d / fail %d ｜ 网格 %d 根 %d UDP %d 外部 %d",
+        "坐标 ok %d / fail %d ｜ 网格 %d 根 %d UDP %d 外部 %d 断点 %d",
         stats.coordOk,
         stats.coordFail,
         stats.coordMesh,
         stats.coordRoot,
         stats.coordUdp,
-        stats.coordEmu);
+        stats.coordEmu,
+        stats.coordBp);
 
     char fourthLine[160]{};
     ImU32 fourthColor = 0;

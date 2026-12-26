@@ -7,6 +7,7 @@
 #include "driver/driver.h"
 #include "emu/emu_log.h"
 #include "emu/emu_runtime.h"
+#include "decrypt/breakpoint_decrypt.h"
 #include "frame_pacer.h"
 #include "native_surface/ANativeWindowCreator.h"
 
@@ -127,6 +128,8 @@ int main()
                 const bool devTwt = ::access("/dev/TwT_driver", F_OK) == 0;
                 const bool devTwtShort = ::access("/dev/TWT", F_OK) == 0;
                 const bool sysDfm = ::access("/sys/module/dfm", F_OK) == 0;
+                const bool sysTwt = ::access("/sys/module/TwT", F_OK) == 0 ||
+                                    ::access("/sys/kernel/btf/TwT", F_OK) == 0;
                 char hits[256] = {};
                 std::size_t used = 0;
                 int total = 0;
@@ -171,8 +174,8 @@ int main()
                     std::fclose(mods);
                 }
                 EMU_LOGW("driver probe detail: /dev/TwT_driver=%d /dev/TWT=%d "
-                         "/sys/module/dfm=%d modules(all=%d twt/dfm=[%s])",
-                         devTwt ? 1 : 0, devTwtShort ? 1 : 0, sysDfm ? 1 : 0,
+                         "/sys/module/dfm=%d /sys/module/TwT=%d modules(all=%d twt/dfm=[%s])",
+                         devTwt ? 1 : 0, devTwtShort ? 1 : 0, sysDfm ? 1 : 0, sysTwt ? 1 : 0,
                          total, used != 0 ? hits : "none");
             }
             std::fprintf(stderr,
@@ -304,6 +307,9 @@ int main()
         {
             emu::Tick(gameReady ? game_pid : 0,
                       gameReady ? libUE4 : 0);
+            QingQingliyuanBreakpointDecrypt::Tick(
+                gameReady ? static_cast<int32_t>(game_pid) : 0,
+                gameReady ? static_cast<uint64_t>(libUE4) : 0);
 
             graphics->NewFrame();
             Layout_tick_UI();
@@ -357,6 +363,7 @@ int main()
         pacer.Wait();
     }
 
+    QingQingliyuanBreakpointDecrypt::Reset();
     Touch::Close();
     if (graphics)
         graphics->Shutdown();
