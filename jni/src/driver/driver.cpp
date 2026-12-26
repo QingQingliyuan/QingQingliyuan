@@ -295,8 +295,15 @@ bool TwtModuleLoaded()
 {
     if (::access("/dev/TwT_driver", F_OK) == 0 || ::access("/dev/TWT", F_OK) == 0)
         return true;
-    static const char *const kTwtModules[] = {"twt", "TwT_driver", "twt_driver"};
-    return CheckModulesList(kTwtModules, 3);
+    // v1.57 实际刷入后模块名是大小写混合的 "TwT"（dmesg: [TwT]: module init success），
+    // 而 sysfs 区分大小写：只查 /sys/module/twt 会漏判；模块又常从 /proc/modules 隐藏。
+    // 同时看 /sys/kernel/btf/TwT（insmod 时内核会为它建 BTF 节点）。
+    if (::access("/sys/module/TwT", F_OK) == 0 ||
+        ::access("/sys/kernel/btf/TwT", F_OK) == 0)
+        return true;
+    static const char *const kTwtModules[] = {
+        "twt", "TwT", "TWT", "twt_driver", "TwT_driver", "TWT_driver"};
+    return CheckModulesList(kTwtModules, 6);
 }
 
 bool ModuleLoaded()
