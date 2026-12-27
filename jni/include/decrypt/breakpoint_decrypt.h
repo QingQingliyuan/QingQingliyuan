@@ -71,13 +71,19 @@ struct Status
     int num_brps = -1;
     uint64_t total_hits = 0;   // 驱动总命中次数
     uint64_t entry_hits = 0;
-    uint64_t ret_hits = 0;
-    uint64_t probe_hits = 0;
-    uint64_t pending = 0;      // 上次查询时 ring buffer 可读条数
-    uint64_t stored = 0;       // 成功入库的记录数
-    uint64_t dropped = 0;      // 校验失败丢弃数
-    char bp_tid_name[32] = {};
-    char last_error[160] = {};
+      uint64_t ret_hits = 0;
+      uint64_t probe_hits = 0;
+      uint64_t probe_ret_hits = 0;
+      uint64_t pending = 0;      // 上次查询时 ring buffer 可读条数
+      uint64_t stored = 0;       // 成功入库的记录数
+      uint64_t dropped = 0;      // 校验失败丢弃数
+      uint64_t queued = 0;       // 等待配对的入口记录数
+      uint64_t elapsed_ms = 0;   // 本轮启动至今毫秒数
+      int thread_idx = 0;        // 当前线程轮换序号
+      int thread_count = 0;      // 候选线程总数
+      char phase[48] = {};       // 实时阶段
+      char bp_tid_name[32] = {};
+      char last_error[160] = {};
 };
 
 // 由 main loop 每帧调用（内部限速）；只有 config.breakpoint_decrypt 为真时才工作。

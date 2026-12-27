@@ -383,10 +383,12 @@ int main()
         if (now >= nextHeartbeat)
         {
             const DFMPlayerEsp::Stats esp = DFMPlayerEsp::GetStats();
+            const QingQingliyuanBreakpointDecrypt::Status bp =
+                QingQingliyuanBreakpointDecrypt::GetStatus();
             EMU_LOGI("loop: fps=%.1f ready=%d world=0x%llX actors=%d "
                      "prep=%d tf=%d/%d drawn=%d screen=%d bone=%d/%d "
                      "coord=%d/%d [M%d R%d U%d E%d] "
-                     "valid(R%d M%d) method=%d | %s",
+                     "valid(R%d M%d) method=%d bp:tid=%d/%d p=%llu e=%llu r=%llu s=%llu | %s",
                      ImGui::GetIO().Framerate,
                      gameReady ? 1 : 0,
                      static_cast<unsigned long long>(game_world()),
@@ -407,6 +409,12 @@ int main()
                      esp.coordRootValid,
                      esp.coordMeshValid,
                      config.decrypt_method,
+                     bp.bp_tid,
+                     bp.bp_tid_name[0] ? bp.bp_tid_name[0] : '-',
+                     static_cast<unsigned long long>(bp.probe_hits),
+                     static_cast<unsigned long long>(bp.entry_hits),
+                     static_cast<unsigned long long>(bp.ret_hits),
+                     static_cast<unsigned long long>(bp.stored),
                      DFMEspRuntime::Status());
             nextHeartbeat = now + std::chrono::seconds(2);
         }
