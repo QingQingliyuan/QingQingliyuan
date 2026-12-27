@@ -148,19 +148,28 @@ struct Config {
 
     // DFM 人物 / AI / 武器外观扩展
     bool dfm_boss_ai_highlight = true;  // Boss / 特殊兵种 AI 识别高亮
-    bool dfm_weapon_appearance = false; // QingQingliyuan DFM 武器外观/托管入口 v2（待接线）
+    bool dfm_weapon_appearance = false; // 武器外观托管入口 v2（UNSUPPORTED: 进程内换肤写入未接入）
+    int dfm_player_max_distance = 500;  // 人物最大绘制距离 (m)
+    float dfm_box_thickness = 1.0f;     // 方框与骨骼线宽 (px)
+    float dfm_fov_scale = 1.0f;         // 投影视野校准倍率
 
-    // DFM 自瞄 / 触发 / HUD 扩展
-    bool dfm_coord_assist = false;      // 坐标辅助瞄准（待接线）
-    bool dfm_auto_trigger = false;      // 自动扳机（待接线）
-    bool dfm_hud_button_view = false;   // HUD 开火/跳跃按键视图探测（待接线）
+    // DFM 坐标辅助 / 自瞄 / 触发 / HUD 扩展
+    bool dfm_coord_assist = false;      // 坐标辅助瞄准（基于坐标解密/映射结果锁敌与引导）
+    bool dfm_auto_trigger = false;      // 自动扳机（目标可见且在准星阈值内自动触发开火）
+    int dfm_fire_btn_x = 0;             // 自动扳机开火点 X（0=自动右侧默认区）
+    int dfm_fire_btn_y = 0;             // 自动扳机开火点 Y（0=自动右侧默认区）
+    bool dfm_hud_button_view = false;   // HUD 开火/跳跃按键视图探测
 
-    // DFM 物资 / 门卡 / 网页雷达
+    // DFM 物资 / 门卡 / 网页雷达 / 日志
     bool dfm_keycard = true;            // 门卡/高级门卡包显示过滤
-    bool dfm_web_radar = false;         // WebRadar 网页雷达开关（待接线）
+    int dfm_loot_max_distance = 300;    // 物资/容器最大绘制距离 (m)
+    int dfm_radar_range_m = 400;        // 小雷达半径对应游戏距离 (m)
+    bool dfm_web_radar = false;         // WebRadar 局域网网页雷达开关
     std::string dfm_radar_host = "0.0.0.0"; // --radar-host 绑定地址
     int dfm_radar_port = 8080;          // 网页雷达监听端口
-    bool dfm_radar_telemetry = true;    // X-DFM-Radar-View-Pitch / Elevation 上报（待接线）
+    bool dfm_radar_telemetry = true;    // X-DFM-Radar-View-Pitch / Elevation 上报
+    int dfm_log_filter = 0;             // 日志区过滤：0全部 / 1警告错误 / 2坐标 / 3解密
+    bool dfm_log_autoscroll = true;     // 日志区自动滚动到底部
 };
 
 extern struct Config config;
@@ -293,14 +302,23 @@ private:
 
         BIND_BOOL(dfm_boss_ai_highlight);
         BIND_BOOL(dfm_weapon_appearance);
+        BIND_INT(dfm_player_max_distance);
+        BIND_FLOAT(dfm_box_thickness);
+        BIND_FLOAT(dfm_fov_scale);
         BIND_BOOL(dfm_coord_assist);
         BIND_BOOL(dfm_auto_trigger);
+        BIND_INT(dfm_fire_btn_x);
+        BIND_INT(dfm_fire_btn_y);
         BIND_BOOL(dfm_hud_button_view);
         BIND_BOOL(dfm_keycard);
+        BIND_INT(dfm_loot_max_distance);
+        BIND_INT(dfm_radar_range_m);
         BIND_BOOL(dfm_web_radar);
         BIND_STRING(dfm_radar_host);
         BIND_INT(dfm_radar_port);
         BIND_BOOL(dfm_radar_telemetry);
+        BIND_INT(dfm_log_filter);
+        BIND_BOOL(dfm_log_autoscroll);
     }
 
     void EnsureDirectoryExists() {
@@ -530,6 +548,32 @@ public:
             config.dfm_radar_port = 8080;
         if (config.dfm_radar_host.empty())
             config.dfm_radar_host = "0.0.0.0";
+        if (config.dfm_player_max_distance < 50)
+            config.dfm_player_max_distance = 50;
+        else if (config.dfm_player_max_distance > 1000)
+            config.dfm_player_max_distance = 1000;
+        if (config.dfm_box_thickness < 1.0f)
+            config.dfm_box_thickness = 1.0f;
+        else if (config.dfm_box_thickness > 4.0f)
+            config.dfm_box_thickness = 4.0f;
+        if (config.dfm_fov_scale < 0.50f)
+            config.dfm_fov_scale = 0.50f;
+        else if (config.dfm_fov_scale > 2.00f)
+            config.dfm_fov_scale = 2.00f;
+        if (config.dfm_loot_max_distance < 20)
+            config.dfm_loot_max_distance = 20;
+        else if (config.dfm_loot_max_distance > 500)
+            config.dfm_loot_max_distance = 500;
+        if (config.dfm_radar_range_m < 100)
+            config.dfm_radar_range_m = 100;
+        else if (config.dfm_radar_range_m > 800)
+            config.dfm_radar_range_m = 800;
+        if (config.dfm_fire_btn_x < 0)
+            config.dfm_fire_btn_x = 0;
+        if (config.dfm_fire_btn_y < 0)
+            config.dfm_fire_btn_y = 0;
+        if (config.dfm_log_filter < 0 || config.dfm_log_filter > 3)
+            config.dfm_log_filter = 0;
     }
 
     bool Delete(const std::string& file) {

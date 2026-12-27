@@ -7,6 +7,7 @@
 #include "dfm_esp_runtime.h"
 #include "dfm_loot_esp.h"
 #include "dfm_visibility.h"
+#include "dfm_web_radar.h"
 #include "draw.h"
 #include "physx_los.h"
 #include "Android_draw/coordinate_diagnostics.h"
@@ -707,6 +708,69 @@ namespace
         }
     }
 
+    inline bool ReadDriverMem(uintptr_t addr, void *buf, size_t size)
+    {
+        if (!driver)
+            return false;
+        return config.frame_unlock
+            ? driver->read_fast(addr, buf, size)
+            : driver->read(addr, buf, size);
+    }
+
+    inline float ActiveRadarWorldScale()
+    {
+        const float zoom = std::clamp(
+            static_cast<float>(config.map_zoom) / 100.0f, 0.25f, 4.0f);
+        const float rangeCm =
+            static_cast<float>(std::clamp(config.dfm_radar_range_m, 100, 800)) * 100.0f;
+        return (rangeCm / static_cast<float>(kRadarRadius)) / zoom;
+    }
+
+    inline float ActiveRadarMarkerRadius()
+    {
+        if (config.icon_follow_avatar)
+            return std::clamp(static_cast<float>(config.avatar_size) * 0.25f, 3.0f, 14.0f);
+        return static_cast<float>(kRadarMarkerRadius);
+    }
+
+    inline float ActiveBigMapMarkerRadius()
+    {
+        if (config.icon_follow_avatar)
+            return std::clamp(static_cast<float>(config.avatar_size) * 0.22f, 3.0f, 12.0f);
+        return static_cast<float>(kBigMapPlayerRadius);
+    }
+
+    inline void ApplyPresetRadarAnchor()
+    {
+        if (config.radar_move || config.map_position <= 0 ||
+            abs_ScreenX <= 0 || abs_ScreenY <= 0)
+        {
+            return;
+        }
+        const float pad = static_cast<float>(kRadarRadius) + 36.0f;
+        switch (config.map_position)
+        {
+        case 1: // 居中
+            config.radar_center_x = abs_ScreenX / 2;
+            config.radar_center_y = abs_ScreenY / 2;
+            break;
+        case 2: // 右下
+            config.radar_center_x = static_cast<int>(std::max(pad, static_cast<float>(abs_ScreenX) - pad));
+            config.radar_center_y = static_cast<int>(std::max(pad, static_cast<float>(abs_ScreenY) - pad));
+            break;
+        case 3: // 右上
+            config.radar_center_x = static_cast<int>(std::max(pad, static_cast<float>(abs_ScreenX) - pad));
+            config.radar_center_y = static_cast<int>(pad);
+            break;
+        case 4: // 左侧
+            config.radar_center_x = static_cast<int>(pad);
+            config.radar_center_y = abs_ScreenY / 2;
+            break;
+        default:
+            break;
+        }
+    }
+
     bool ReadPlayerTransform(
         uintptr_t actor,
         uintptr_t mesh,
@@ -879,7 +943,7 @@ namespace
         FTransform meshTransform{};
         bool meshReadOk =
             IsPointer(mesh) &&
-            driver->read(
+            ReadDriverMem(
                 mesh + Offset::Mesh::Transform,
                 &meshTransform,
                 sizeof(meshTransform));
@@ -936,8 +1000,8 @@ namespace
         if (rootPointerValid)
             ++g_coordinateDiagnostics.root.attempted;
         bool rootReadOk = rootPointerValid &&
-            driver->read(root + Offset::Component::Transform,
-                         &rootTransform, sizeof(rootTransform));
+            ReadDriverMem(root + Offset::Component::Transform,
+                          &rootTransform, sizeof(rootTransform));
         bool rootEncrypted = false;
         if (rootReadOk)
         {
@@ -981,7 +1045,7 @@ namespace
         // 读取 AActor::ReplicatedMovement.Location（并按 FEncHandler 过滤密文）
         Vector3 repPos{};
         bool repReadOk =
-            driver->read(actor + Offset::RepMovement::LocationAbs, &repPos, sizeof(repPos));
+            ReadDriverMem(actor + Offset::RepMovement::LocationAbs, &repPos, sizeof(repPos));
         bool repEncrypted = false;
         if (repReadOk)
         {
@@ -1242,7 +1306,7 @@ namespace
         }
 
         std::array<uint8_t, kBoneBytes> buffer{};
-        if (!driver->read(
+        if (!ReadDriverMem(
                 boneArray.address,
                 buffer.data(),
                 buffer.size()))
@@ -1563,7 +1627,7 @@ namespace
         if (!std::isfinite(player.distance))
             return false;
 
-        if (config.aimbot)
+        if (config.aimbot || config.dfm_coord_assist)
         {
             uintptr_t movement =
                 driver->read<uintptr_t>(
@@ -1730,13 +1794,14 @@ namespace
             player.bones.screen[from],
             player.bones.screen[to],
             BoneColor(player, visibilityProbe),
-            1.0f);
+            std::clamp(config.dfm_box_thickness, 1.0f, 4.0f));
     }
 
     void DrawSkeleton(
         ImDrawList *draw,
         const PlayerData &player)
     {
+        const float lineWidth = std::clamp(config.dfm_box_thickness, 1.0f, 4.0f);
         const float headRadius =
             std::fabs(
                 player.bones.screen[Head].y -
@@ -1745,7 +1810,9 @@ namespace
         draw->AddCircle(
             player.bones.screen[Head],
             headRadius,
-            BoneColor(player, Head));
+            BoneColor(player, Head),
+            0,
+            lineWidth);
 
         // The sample calls a pelvis ray but deliberately does not consume it:
         // neck -> pelvis reuses the neck ray; every other segment uses its
@@ -1782,10 +1849,11 @@ namespace
             minimum.y + span * 2.0f);
         ImVec2 topRight(maximum.x, minimum.y);
         ImVec2 bottomLeft(minimum.x, maximum.y);
-        draw->AddLine(minimum, topRight, player.color, 1.0f);
-        draw->AddLine(topRight, maximum, player.color, 1.0f);
-        draw->AddLine(maximum, bottomLeft, player.color, 1.0f);
-        draw->AddLine(bottomLeft, minimum, player.color, 1.0f);
+        const float lineWidth = std::clamp(config.dfm_box_thickness, 1.0f, 4.0f);
+        draw->AddLine(minimum, topRight, player.color, lineWidth);
+        draw->AddLine(topRight, maximum, player.color, lineWidth);
+        draw->AddLine(maximum, bottomLeft, player.color, lineWidth);
+        draw->AddLine(bottomLeft, minimum, player.color, lineWidth);
     }
 
     void DrawHealth(
@@ -2008,17 +2076,28 @@ namespace
             g_radarDragging = false;
         }
 
+        ApplyPresetRadarAnchor();
         ImVec2 center(
             static_cast<float>(config.radar_center_x),
             static_cast<float>(config.radar_center_y));
+        draw->AddCircleFilled(
+            center,
+            static_cast<float>(kRadarRadius),
+            IM_COL32(16, 18, 24, 150));
         draw->AddCircle(
             center,
             static_cast<float>(kRadarRadius),
-            IM_COL32(255, 255, 255, 255));
-        draw->AddCircle(
-            center,
-            static_cast<float>(kRadarInnerRadius),
-            IM_COL32(255, 255, 255, 255));
+            IM_COL32(255, 255, 255, 220),
+            48,
+            1.2f);
+        const int nodes = std::clamp(config.radar_nodes, 0, 4);
+        for (int ring = 1; ring < nodes; ++ring)
+        {
+            const float r = static_cast<float>(kRadarRadius) *
+                            (static_cast<float>(ring) / static_cast<float>(nodes));
+            draw->AddCircle(center, r, kRadarGridColor, 36, 1.0f);
+        }
+        draw->AddCircleFilled(center, 3.5f, IM_COL32(76, 194, 255, 255));
         draw->AddLine(
             ImVec2(
                 center.x - static_cast<float>(kRadarRadius),
@@ -2060,14 +2139,15 @@ namespace
         float cosine = 0.0f;
         ::sincosf(angle, &sine, &cosine);
 
+        const float worldScale = ActiveRadarWorldScale();
         for (const qingqingliyuan::udp::CoordSample &sample : samples)
         {
             if (g_udpMatchedIds.count(sample.id) != 0)
                 continue;
             const float deltaX =
-                (frame.view.Location.x - sample.x) / kRadarWorldScale;
+                (frame.view.Location.x - sample.x) / worldScale;
             const float deltaY =
-                (frame.view.Location.y - sample.y) / kRadarWorldScale;
+                (frame.view.Location.y - sample.y) / worldScale;
             float markerX = deltaY * sine + deltaX * cosine;
             float markerY = deltaY * cosine - deltaX * sine;
             const float markerDistance =
@@ -2175,12 +2255,13 @@ namespace
         if (!config.radar)
             return;
 
+        const float worldScale = ActiveRadarWorldScale();
         float deltaX =
             (frame.view.Location.x - player.position.x) /
-            kRadarWorldScale;
+            worldScale;
         float deltaY =
             (frame.view.Location.y - player.position.y) /
-            kRadarWorldScale;
+            worldScale;
         float angle =
             (frame.view.Rotation.Yaw - 90.0f) *
             0.01745329238474369f;
@@ -2222,7 +2303,7 @@ namespace
                     config.radar_center_x + markerX),
                 static_cast<float>(
                     config.radar_center_y + markerY)),
-            static_cast<float>(kRadarMarkerRadius),
+            ActiveRadarMarkerRadius(),
             player.color);
     }
 
@@ -2281,7 +2362,7 @@ namespace
             ImVec2(
                 static_cast<float>(x),
                 static_cast<float>(y)),
-            static_cast<float>(kBigMapPlayerRadius),
+            ActiveBigMapMarkerRadius(),
             player.color);
         DrawCenteredText(
             draw,
@@ -2424,6 +2505,7 @@ namespace DFMPlayerEsp
             frame.view.Location.y,
             frame.view.Location.z);
         DrawCrosshairModel(draw, frame);
+        DFMEspRuntime::ProbeHudButtonViews(frame, config.dfm_hud_button_view);
 
         const std::vector<ActorRecord> &actors =
             DFMEspRuntime::GetActors(frame.world);
@@ -2526,7 +2608,7 @@ namespace DFMPlayerEsp
 
 
         std::vector<DFMAimbot::Candidate> aimCandidates;
-        const bool aimEnabled = config.aimbot && config.dfm_run_mode != 0;
+        const bool aimEnabled = config.aimbot || config.dfm_coord_assist;
         if (aimEnabled)
         {
             aimCandidates.reserve(players.size());
@@ -2539,6 +2621,12 @@ namespace DFMPlayerEsp
                     (config.aim_ignore_down && player.down) ||
                     player.bones.depth[Head] < 1.0f)
                     continue;
+                if (!config.aimbot && config.dfm_coord_assist && !player.udpPosition &&
+                    !player.memoryFallback)
+                {
+                    // 仅开坐标辅助且未开全局自瞄时，依然支持对所有已解析玩家引导；
+                    // 若未开全局自瞄，仍保持同一候选筛选逻辑。
+                }
 
                 ImVec2 headScreen =
                     player.bones.screen[Head];
@@ -2713,9 +2801,14 @@ namespace DFMPlayerEsp
                 aimCandidates.data(),
                 aimCandidates.size());
 
+        DrawRadarBackground(draw);
+
         for (const PlayerData &player : players)
         {
             if (!player.aimReady)
+                continue;
+            if (config.dfm_player_max_distance > 0 &&
+                player.distance > static_cast<float>(config.dfm_player_max_distance))
                 continue;
             ++g_espStats.readyPlayers;
             if (player.positionScreen.depth >= 1.0f)
@@ -2737,5 +2830,54 @@ namespace DFMPlayerEsp
             aimEnabled ? aimCandidates.size() : 0,
             aimEnabled ? selectedIndex : DFMAimbot::kNoCandidate,
             draw);
+
+        if (config.dfm_web_radar)
+        {
+            DFMWebRadar::FrameSnapshot webSnap{};
+            webSnap.ready = true;
+            webSnap.frameIndex = g_coordinateFrame;
+            webSnap.region = active_region_slug();
+            webSnap.selfX = frame.view.Location.x;
+            webSnap.selfY = frame.view.Location.y;
+            webSnap.selfZ = frame.view.Location.z;
+            webSnap.selfYaw = frame.view.Rotation.Yaw;
+            webSnap.viewPitch = frame.view.Rotation.Pitch;
+            webSnap.elevation = frame.view.Location.z;
+            webSnap.players.reserve(players.size());
+            for (const PlayerData &player : players)
+            {
+                if (!player.aimReady)
+                    continue;
+                DFMWebRadar::RadarPlayerEntry entry{};
+                entry.actor = static_cast<std::uint64_t>(player.actor);
+                entry.team = player.team;
+                entry.isBot = player.isBot;
+                entry.isBoss = (player.color == 0xFF00A5FF);
+                entry.x = player.actorPosition.x;
+                entry.y = player.actorPosition.y;
+                entry.z = player.actorPosition.z;
+                entry.health = player.health;
+                entry.maxHealth = player.maxHealth;
+                entry.distance = player.distance;
+                entry.name = player.name;
+                entry.weapon = player.weapon;
+                webSnap.players.push_back(std::move(entry));
+            }
+            DFMLootEsp::RadarLootItem lootBuf[96]{};
+            const std::size_t lootCount = DFMLootEsp::CopyRadarLoot(lootBuf, 96);
+            webSnap.loot.reserve(lootCount);
+            for (std::size_t i = 0; i < lootCount; ++i)
+            {
+                DFMWebRadar::RadarLootEntry le{};
+                le.x = lootBuf[i].x;
+                le.y = lootBuf[i].y;
+                le.z = lootBuf[i].z;
+                le.distance = lootBuf[i].distance;
+                le.color = lootBuf[i].color;
+                le.text = lootBuf[i].text;
+                webSnap.loot.push_back(std::move(le));
+            }
+            DFMWebRadar::PublishFrame(webSnap);
+        }
     }
 }

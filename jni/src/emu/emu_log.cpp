@@ -1,9 +1,11 @@
 #include "emu_log.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <cerrno>
 #include <cstring>
 #include <ctime>
+#include <deque>
 #include <mutex>
 #include <string>
 
@@ -18,10 +20,13 @@
 
 namespace
 {
+constexpr std::size_t kMaxLogRingEntries = 180;
 std::mutex g_mutex;
 int g_fd = -1;
 char g_path[160] = "(none)";
 bool g_ready = false;
+std::deque<emu::LogEntry> g_ring;
+uint32_t g_ringSeq = 0;
 
 bool TryOpen(const char *path)
 {
@@ -139,6 +144,14 @@ void LogV(const char *level, const char *format, va_list args)
 			(void)::write(g_fd, line, written);
 		else
 			(void)::write(STDERR_FILENO, line, written);
+
+		emu::LogEntry entry;
+		entry.seq = ++g_ringSeq;
+		entry.level = (level != nullptr && level[0] != '\0') ? level[0] : 'I';
+		entry.line.assign(line, written > 0 && line[written - 1] == '\n' ? written - 1 : written);
+		if (g_ring.size() >= kMaxLogRingEntries)
+			g_ring.pop_front();
+		g_ring.push_back(std::move(entry));
 	}
 #ifdef __ANDROID__
 	__android_log_print(
@@ -157,5 +170,43 @@ void Log(const char *level, const char *format, ...)
 	va_start(args, format);
 	LogV(level, format, args);
 	va_end(args);
+}
+
+void SnapshotLogLines(std::vector<LogEntry> &out, int filter, std::size_t maxCount)
+{
+	out.clear();
+	std::lock_guard<std::mutex> lock(g_mutex);
+	if (g_ring.empty() || maxCount == 0)
+		return;
+	out.reserve(std::min(maxCount, g_ring.size()));
+	for (auto it = g_ring.rbegin(); it != g_ring.rend() && out.size() < maxCount; ++it)
+	{
+		bool match = true;
+		if (filter == 1)
+		{
+			match = (it->level == 'W' || it->level == 'E');
+		}
+		else if (filter == 2)
+		{
+			match = it->line.find("dfm-coordinate") != std::string::npos ||
+					it->line.find("camera") != std::string::npos;
+		}
+		else if (filter == 3)
+		{
+			match = it->line.find("bpdecrypt") != std::string::npos ||
+					it->line.find("udp") != std::string::npos ||
+					it->line.find("emu") != std::string::npos ||
+					it->line.find("Bridge") != std::string::npos;
+		}
+		if (match)
+			out.push_back(*it);
+	}
+	std::reverse(out.begin(), out.end());
+}
+
+void ClearLogBuffer()
+{
+	std::lock_guard<std::mutex> lock(g_mutex);
+	g_ring.clear();
 }
 }

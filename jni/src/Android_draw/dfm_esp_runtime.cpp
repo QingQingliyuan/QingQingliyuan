@@ -181,6 +181,9 @@ namespace
     char g_runtimeStatus[128] = "尚未建立Frame";
     float g_fov_scale = 1.0f;
     char g_projectionDiag[160] = "未构建投影";
+    std::mutex g_hudProbeMutex;
+    DFMEspRuntime::HudButtonProbeStatus g_hudProbeStatus;
+    int g_hudProbeLastFrame = -100;
 
 
     void SetRuntimeStatus(const char *status)
@@ -2219,11 +2222,15 @@ namespace DFMEspRuntime
                 info.originY;
         }
 
-        return ImVec2(
-            mapX / info.width *
-                static_cast<float>(abs_ScreenX),
-            mapY / info.height *
-                static_cast<float>(abs_ScreenY));
+        const float baseX = mapX / info.width * static_cast<float>(abs_ScreenX);
+        const float baseY = mapY / info.height * static_cast<float>(abs_ScreenY);
+        if (config.map_zoom == 100)
+            return ImVec2(baseX, baseY);
+
+        const float zoom = std::clamp(static_cast<float>(config.map_zoom) / 100.0f, 0.25f, 4.0f);
+        const float cx = static_cast<float>(abs_ScreenX) * 0.5f;
+        const float cy = static_cast<float>(abs_ScreenY) * 0.5f;
+        return ImVec2(cx + (baseX - cx) * zoom, cy + (baseY - cy) * zoom);
     }
 
     bool InsideBigMap(const ImVec2 &point)
@@ -2488,5 +2495,122 @@ namespace DFMEspRuntime
     const char *ProjectionDiag()
     {
         return g_projectionDiag;
+    }
+
+    void ProbeHudButtonViews(const FrameContext &frame, bool enabled)
+    {
+        if (!enabled)
+        {
+            std::lock_guard<std::mutex> lock(g_hudProbeMutex);
+            if (g_hudProbeStatus.enabled)
+            {
+                g_hudProbeStatus = HudButtonProbeStatus{};
+                std::snprintf(g_hudProbeStatus.summary,
+                              sizeof(g_hudProbeStatus.summary),
+                              "未开启");
+            }
+            return;
+        }
+
+        const int curFrame = ImGui::GetFrameCount();
+        if (curFrame - g_hudProbeLastFrame < 30 && curFrame >= g_hudProbeLastFrame)
+            return;
+        g_hudProbeLastFrame = curFrame;
+
+        HudButtonProbeStatus next{};
+        next.enabled = true;
+        if (!driver || !IsPointer(frame.controller) || !GName)
+        {
+            std::snprintf(next.summary, sizeof(next.summary), "控制器/GName 未就绪");
+            std::lock_guard<std::mutex> lock(g_hudProbeMutex);
+            g_hudProbeStatus = next;
+            return;
+        }
+
+        const uintptr_t myHUD =
+            driver->read<uintptr_t>(frame.controller + Offset::PlayerController::MyHUD);
+        const uintptr_t hudManager =
+            IsPointer(myHUD) ? driver->read<uintptr_t>(myHUD + Offset::HUD::NewHudManager) : 0;
+        const uintptr_t hudEntity =
+            IsPointer(hudManager) ? driver->read<uintptr_t>(hudManager + Offset::HUD::HudEntity) : 0;
+        if (!IsPointer(hudEntity))
+        {
+            std::snprintf(next.summary, sizeof(next.summary), "HudEntity 未就绪");
+            std::lock_guard<std::mutex> lock(g_hudProbeMutex);
+            g_hudProbeStatus = next;
+            return;
+        }
+
+        next.hudReady = true;
+        const uintptr_t elements =
+            driver->read<uintptr_t>(hudEntity + Offset::HUD::HudControllerMap);
+        const int count =
+            driver->read<int>(hudEntity + Offset::HUD::HudControllerMap + sizeof(uintptr_t));
+        if (IsPointer(elements) && count > 0 && count <= kHudControllerMapMaxCount)
+        {
+            std::unordered_set<uintptr_t> seenCtrl;
+            std::unordered_set<uintptr_t> seenView;
+            for (int i = 0; i < count; ++i)
+            {
+                const uintptr_t controller = driver->read<uintptr_t>(
+                    elements +
+                    Offset::HUD::HudControllerMapValue +
+                    static_cast<uintptr_t>(i) * Offset::HUD::HudControllerMapStride);
+                if (controller < kMinHudController ||
+                    !IsPointer(controller) ||
+                    !seenCtrl.emplace(controller).second)
+                {
+                    continue;
+                }
+                for (uintptr_t off : Offset::HUD::HudControllerViewOffsets)
+                {
+                    const uintptr_t view = driver->read<uintptr_t>(controller + off);
+                    if (!IsPointer(view) || !seenView.emplace(view).second)
+                        continue;
+                    const std::string vn = ObjectName(view);
+                    const std::string cn = ObjectClassName(view);
+                    const auto contains = [&](const char *kw) {
+                        return vn.find(kw) != std::string::npos ||
+                               cn.find(kw) != std::string::npos;
+                    };
+                    if (!next.jumpButtonFound &&
+                        (contains("DFMMobileJumpButtonHudView") || contains("JumpButton")))
+                    {
+                        next.jumpButtonFound = true;
+                        next.jumpView = view;
+                        next.jumpVisibility = driver->read<uint8_t>(view + Offset::Widget::Visibility);
+                    }
+                    if (!next.fireButtonFound &&
+                        (contains("DFMLeftFireButtonNew") || contains("FireButton")))
+                    {
+                        next.fireButtonFound = true;
+                        next.fireView = view;
+                        next.fireVisibility = driver->read<uint8_t>(view + Offset::Widget::Visibility);
+                    }
+                    if (next.jumpButtonFound && next.fireButtonFound)
+                        break;
+                }
+                if (next.jumpButtonFound && next.fireButtonFound)
+                    break;
+            }
+        }
+
+        std::snprintf(
+            next.summary,
+            sizeof(next.summary),
+            "Jump=%s(vis=%u) Fire=%s(vis=%u)",
+            next.jumpButtonFound ? "命中" : "未见",
+            static_cast<unsigned int>(next.jumpVisibility),
+            next.fireButtonFound ? "命中" : "未见",
+            static_cast<unsigned int>(next.fireVisibility));
+
+        std::lock_guard<std::mutex> lock(g_hudProbeMutex);
+        g_hudProbeStatus = next;
+    }
+
+    HudButtonProbeStatus GetHudButtonProbeStatus()
+    {
+        std::lock_guard<std::mutex> lock(g_hudProbeMutex);
+        return g_hudProbeStatus;
     }
 }

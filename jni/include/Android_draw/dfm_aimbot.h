@@ -24,6 +24,23 @@ namespace DFMAimbot
         std::array<bool, 2> middleBlocked{};
     };
 
+    struct Status
+    {
+        bool enabled = false;
+        bool coordAssist = false;
+        bool autoTrigger = false;
+        bool firing = false;
+        bool scoping = false;
+        bool targetLocked = false;
+        bool autoTriggerFiring = false;
+        int runMode = 0;
+        int touchMode = 0;
+        uintptr_t lockedActor = 0;
+        float errorDeg = 0.0f;
+        char channelName[48] = "待机";
+        char note[96] = "-";
+    };
+
     size_t SelectCandidateIndex(
         const DFMEspRuntime::FrameContext *frame,
         const Candidate *candidates,
@@ -34,6 +51,7 @@ namespace DFMAimbot
         size_t count,
         size_t selectedIndex,
         ImDrawList *draw);
+    Status GetStatus();
     void Reset();
     void Shutdown();
 }

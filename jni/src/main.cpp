@@ -4,6 +4,7 @@
 #include "draw.h"
 #include "dfm_esp_runtime.h"
 #include "dfm_player_esp.h"
+#include "dfm_web_radar.h"
 #include "driver/driver.h"
 #include "emu/emu_log.h"
 #include "emu/emu_runtime.h"
@@ -362,6 +363,7 @@ int main()
         }
     }
     loadConfig();
+    DFMEspRuntime::SetFovScale(config.dfm_fov_scale);
     init_game();
 
     screen_config();
@@ -496,6 +498,11 @@ int main()
             g_volumeKeyMonitor.Tick(config.dfm_volume_key_toggle);
             if (config.dfm_mirror_display)
                 android::ANativeWindowCreator::ProcessMirrorDisplay();
+            DFMWebRadar::Tick(
+                config.dfm_web_radar,
+                config.dfm_radar_host,
+                config.dfm_radar_port,
+                config.dfm_radar_telemetry);
 
             emu::Tick(gameReady ? game_pid : 0,
                       gameReady ? libUE4 : 0);
@@ -567,6 +574,7 @@ int main()
     }
 
     g_volumeKeyMonitor.CloseAll();
+    DFMWebRadar::Shutdown();
     QingQingliyuanBreakpointDecrypt::Reset();
     Touch::Close();
     if (graphics)

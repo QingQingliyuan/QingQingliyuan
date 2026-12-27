@@ -51,6 +51,13 @@ namespace
     struct RuntimeConfig
     {
         bool enabled = false;
+        bool overlayEnabled = false;
+        bool coordAssist = false;
+        bool autoTrigger = false;
+        int runMode = 0;
+        int touchMode = 0;
+        int fireBtnX = 0;
+        int fireBtnY = 0;
         bool humanized = true;
         bool invertX = false;
         bool invertY = false;
@@ -218,8 +225,15 @@ namespace
     RuntimeConfig ReadRuntimeConfig()
     {
         RuntimeConfig result;
-        result.enabled = config.aimbot;
-        result.humanized = config.aim_humanized;
+        result.overlayEnabled = config.aimbot || config.dfm_coord_assist;
+        result.enabled = result.overlayEnabled && config.dfm_run_mode != 0;
+        result.coordAssist = config.dfm_coord_assist;
+        result.autoTrigger = config.dfm_auto_trigger;
+        result.runMode = config.dfm_run_mode;
+        result.touchMode = config.touch_mode;
+        result.fireBtnX = config.dfm_fire_btn_x;
+        result.fireBtnY = config.dfm_fire_btn_y;
+        result.humanized = config.aim_humanized || (config.touch_mode == 1);
         result.invertX = config.aim_invert_x;
         result.invertY = config.aim_invert_y;
         result.bonePriority = config.aim_bone_priority;
@@ -243,6 +257,98 @@ namespace
         result.visibility = config.model_miss_prevention;
         return result;
     }
+
+    class KernelTouchController
+    {
+    public:
+        ~KernelTouchController()
+        {
+            Restore();
+        }
+
+        bool Ensure()
+        {
+            if (!driver || !driver->is_kernel_driver_connected())
+                return false;
+            if (!inited_ && abs_ScreenX > 0 && abs_ScreenY > 0)
+                inited_ = driver->touch_init(abs_ScreenX, abs_ScreenY);
+            return inited_;
+        }
+
+        void MoveDelta(float dx, float dy)
+        {
+            if (!Ensure() || abs_ScreenX <= 0 || abs_ScreenY <= 0)
+                return;
+
+            const float marginX = 120.0f;
+            const float marginY = 100.0f;
+            const float resetX = static_cast<float>(abs_ScreenX) * 0.72f;
+            const float resetY = static_cast<float>(abs_ScreenY) * 0.55f;
+
+            if (!touchDown_)
+            {
+                curX_ = resetX;
+                curY_ = resetY;
+                touchDown_ = driver->touch_down(9, static_cast<int>(curX_), static_cast<int>(curY_));
+                return;
+            }
+
+            curX_ += dx;
+            curY_ += dy;
+            if (curX_ < marginX || curX_ > static_cast<float>(abs_ScreenX) - marginX ||
+                curY_ < marginY || curY_ > static_cast<float>(abs_ScreenY) - marginY)
+            {
+                driver->touch_up(9);
+                curX_ = resetX;
+                curY_ = resetY;
+                touchDown_ = driver->touch_down(9, static_cast<int>(curX_), static_cast<int>(curY_));
+                return;
+            }
+            driver->touch_move(9, static_cast<int>(curX_), static_cast<int>(curY_));
+        }
+
+        void ReleaseAim()
+        {
+            if (touchDown_ && driver)
+                driver->touch_up(9);
+            touchDown_ = false;
+        }
+
+        void SetAutoTrigger(bool fire, int customX, int customY)
+        {
+            if (!fire)
+            {
+                if (triggerDown_ && driver)
+                    driver->touch_up(8);
+                triggerDown_ = false;
+                return;
+            }
+            if (!Ensure() || abs_ScreenX <= 0 || abs_ScreenY <= 0)
+                return;
+            const int fx = customX > 0 ? customX : static_cast<int>(abs_ScreenX * 0.85f);
+            const int fy = customY > 0 ? customY : static_cast<int>(abs_ScreenY * 0.72f);
+            if (!triggerDown_)
+                triggerDown_ = driver->touch_down(8, fx, fy);
+        }
+
+        bool IsAutoTriggerFiring() const { return triggerDown_; }
+
+        void Restore()
+        {
+            ReleaseAim();
+            SetAutoTrigger(false, 0, 0);
+        }
+
+    private:
+        bool inited_ = false;
+        bool touchDown_ = false;
+        bool triggerDown_ = false;
+        float curX_ = 0.0f;
+        float curY_ = 0.0f;
+    };
+
+    std::mutex g_statusMutex;
+    DFMAimbot::Status g_aimStatus;
 
 
     class SensorGyro
@@ -1107,12 +1213,36 @@ namespace
     void WorkerMain()
     {
         SensorGyro gyro;
+        KernelTouchController ktouch;
         AimState state;
         std::mt19937 random(
             static_cast<uint32_t>(
                 std::chrono::steady_clock::now()
                     .time_since_epoch()
                     .count()));
+
+        const auto updateStatus = [&](const WorkerSnapshot &snap,
+                                      bool targetLocked,
+                                      float errDeg,
+                                      const char *chan,
+                                      const char *note) {
+            std::lock_guard<std::mutex> lock(g_statusMutex);
+            g_aimStatus.enabled = snap.config.overlayEnabled;
+            g_aimStatus.coordAssist = snap.config.coordAssist;
+            g_aimStatus.autoTrigger = snap.config.autoTrigger;
+            g_aimStatus.firing = snap.firing;
+            g_aimStatus.scoping = snap.scoping;
+            g_aimStatus.targetLocked = targetLocked;
+            g_aimStatus.autoTriggerFiring = ktouch.IsAutoTriggerFiring();
+            g_aimStatus.runMode = snap.config.runMode;
+            g_aimStatus.touchMode = snap.config.touchMode;
+            g_aimStatus.lockedActor = targetLocked ? snap.target.actor : 0;
+            g_aimStatus.errorDeg = errDeg;
+            std::snprintf(g_aimStatus.channelName, sizeof(g_aimStatus.channelName),
+                          "%s", chan ? chan : "-");
+            std::snprintf(g_aimStatus.note, sizeof(g_aimStatus.note),
+                          "%s", note ? note : "-");
+        };
 
         while (g_workerRunning.load(
             std::memory_order_acquire))
@@ -1126,218 +1256,185 @@ namespace
 
             if (!snapshot.config.enabled)
             {
-                g_lockedActor.store(
-                    0,
-                    std::memory_order_release);
+                g_lockedActor.store(0, std::memory_order_release);
                 state.Reset();
                 gyro.Restore();
-                std::this_thread::sleep_for(
-                    std::chrono::milliseconds(50));
+                ktouch.Restore();
+                const char *note = snapshot.config.runMode == 0
+                    ? (snapshot.config.overlayEnabled ? "单透安全模式：仅绘制引导指示" : "未开启")
+                    : "未开启";
+                updateStatus(snapshot, false, 0.0f, "暂停输出", note);
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 continue;
             }
-            else if (!gyro.Ensure())
+
+            if (snapshot.config.runMode == 2 && snapshot.config.touchMode != 2)
             {
-                g_lockedActor.store(
-                    0,
-                    std::memory_order_release);
+                g_lockedActor.store(0, std::memory_order_release);
                 state.Reset();
-                std::this_thread::sleep_for(
-                    std::chrono::milliseconds(50));
+                gyro.Restore();
+                ktouch.Restore();
+                updateStatus(snapshot, false, 0.0f, "普通触摸[UNSUPPORTED]",
+                             "UNSUPPORTED: 需独占/dev/uinput，与只读浮窗冲突，请用1.内核触摸");
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
                 continue;
             }
-            else
+
+            const bool useGyro = (snapshot.config.touchMode == 2);
+            const char *channelLabel =
+                useGyro ? "内核陀螺仪 (TwT)"
+                        : (snapshot.config.touchMode == 1 ? "内核触摸 AimV2" : "内核触摸 v1");
+
+            const bool backendReady = useGyro ? gyro.Ensure() : ktouch.Ensure();
+            if (!backendReady)
             {
-                const bool triggered =
-                    (snapshot.config.scopeTrigger && snapshot.scoping) ||
-                    (snapshot.config.fireTrigger && snapshot.firing);
-                if (!snapshot.frameValid ||
-                    !snapshot.target.valid ||
-                    !triggered)
-                {
+                g_lockedActor.store(0, std::memory_order_release);
+                state.Reset();
+                ktouch.Restore();
+                updateStatus(snapshot, false, 0.0f, channelLabel,
+                             useGyro ? "TwT 陀螺仪未连接或不支持" : "内核触摸未连接 (syscall/无fd)");
+                std::this_thread::sleep_for(std::chrono::milliseconds(50));
+                continue;
+            }
+
+            const bool triggered =
+                (snapshot.config.scopeTrigger && snapshot.scoping) ||
+                (snapshot.config.fireTrigger && snapshot.firing) ||
+                (snapshot.config.coordAssist && !snapshot.config.scopeTrigger && !snapshot.config.fireTrigger);
+            if (!snapshot.frameValid ||
+                !snapshot.target.valid ||
+                !triggered)
+            {
+                if (useGyro)
                     gyro.Write(0.0f, 0.0f);
-                    if (!triggered)
-                    {
-                        if (state.hasOutput &&
-                            snapshot.config.continuous)
-                        {
-                            g_lockedActor.store(
-                                0,
-                                std::memory_order_release);
-                        }
-                        state.Reset();
-                    }
-                    else
-                    {
-                        state.ClearTarget();
-                    }
+                else
+                    ktouch.ReleaseAim();
+                ktouch.SetAutoTrigger(false, snapshot.config.fireBtnX, snapshot.config.fireBtnY);
+                if (!triggered)
+                {
+                    if (state.hasOutput && snapshot.config.continuous)
+                        g_lockedActor.store(0, std::memory_order_release);
+                    state.Reset();
                 }
                 else
                 {
-                    const uint64_t now =
-                        NowMilliseconds();
-                    if (state.actor !=
-                        snapshot.target.actor)
-                    {
-                        state.ChangeTarget(
-                            snapshot.target.actor);
-                    }
-
-                    if (snapshot.config.continuous &&
-                        !state.hasOutput)
-                    {
-                        g_lockedActor.store(
-                            snapshot.target.actor,
-                            std::memory_order_release);
-                    }
-
-                    if (now - state.actorChangedAt <
-                        static_cast<uint64_t>(
-                            kTargetSettleTime.count()))
-                    {
-                        gyro.Write(0.0f, 0.0f);
-                    }
-                    else
-                    {
-                        const int controllerMode =
-                            snapshot.config.humanized
-                                ? 1
-                                : 0;
-                        if (state.controllerMode !=
-                            controllerMode)
-                        {
-                            state.ResetController(
-                                controllerMode);
-                        }
-
-                        float deltaTime =
-                            state.previousStepAt == 0
-                                ? 0.008f
-                                : Clamp(
-                                      static_cast<float>(
-                                          now -
-                                          state.previousStepAt) /
-                                          1000.0f,
-                                      0.001f,
-                                      0.04f);
-                        state.previousStepAt = now;
-
-                        Vector3 point{};
-                        if (!CalculateBallisticAimPoint(
-                                     snapshot.target,
-                                     snapshot.config,
-                                     snapshot.view,
-                                     snapshot.firing,
-                                     point))
-                        {
-                            gyro.Write(0.0f, 0.0f);
-                            state.ClearTarget();
-                            std::this_thread::sleep_for(
-                                kWorkerPeriod);
-                            continue;
-                        }
-
-                        const FMatrix matrix =
-                            RotatorToMatrix(
-                                snapshot.view.Rotation);
-                        const Vector3 forward(
-                            matrix.M[0][0],
-                            matrix.M[0][1],
-                            matrix.M[0][2]);
-                        const Vector3 right(
-                            matrix.M[1][0],
-                            matrix.M[1][1],
-                            matrix.M[1][2]);
-                        const Vector3 up(
-                            matrix.M[2][0],
-                            matrix.M[2][1],
-                            matrix.M[2][2]);
-                        const Vector3 delta(
-                            point.x -
-                                snapshot.view.Location.x,
-                            point.y -
-                                snapshot.view.Location.y,
-                            point.z -
-                                snapshot.view.Location.z);
-                        const float forwardDepth =
-                            delta.x * forward.x +
-                            delta.y * forward.y +
-                            delta.z * forward.z;
-                        const float rightDepth =
-                            delta.x * right.x +
-                            delta.y * right.y +
-                            delta.z * right.z;
-                        const float upDepth =
-                            delta.x * up.x +
-                            delta.y * up.y +
-                            delta.z * up.z;
-
-                        float pitchError = 0.0f;
-                        float yawError = 0.0f;
-                        if (forwardDepth >= 1.0f)
-                        {
-                            pitchError =
-                                std::atan2(
-                                    upDepth,
-                                    forwardDepth) *
-                                kRadiansToDegrees;
-                            yawError =
-                                std::atan2(
-                                    rightDepth,
-                                    forwardDepth) *
-                                kRadiansToDegrees;
-                        }
-
-                        const float strength =
-                            Clamp(
-                                static_cast<float>(
-                                    snapshot.config.strength) /
-                                    100.0f,
-                                0.01f,
-                                1.0f);
-                        std::pair<float, float> correction =
-                            snapshot.config.humanized
-                                ? StepHumanized(
-                                      state,
-                                      pitchError,
-                                      yawError,
-                                      strength,
-                                      deltaTime,
-                                      now,
-                                      random)
-                                : StepDirect(
-                                      state,
-                                      pitchError,
-                                      yawError,
-                                      strength,
-                                      deltaTime,
-                                      snapshot.firing);
-
-                        const float outputScale =
-                            static_cast<float>(
-                                snapshot.config.strength) /
-                            45.0f *
-                            kGyroScale;
-                        float gyroX =
-                            -correction.second *
-                            outputScale;
-                        float gyroY =
-                            -correction.first *
-                            outputScale;
-                        if (snapshot.config.invertX)
-                            gyroX = -gyroX;
-                        if (snapshot.config.invertY)
-                            gyroY = -gyroY;
-                        gyro.Write(gyroX, gyroY);
-                        state.hasOutput = true;
-                    }
+                    state.ClearTarget();
                 }
+                updateStatus(snapshot, false, 0.0f, channelLabel,
+                             snapshot.target.valid ? "待触发(等待开镜/开火)" : "等待目标");
+                std::this_thread::sleep_for(kWorkerPeriod);
+                continue;
             }
 
-            std::this_thread::sleep_for(
-                kWorkerPeriod);
+            const uint64_t now = NowMilliseconds();
+            if (state.actor != snapshot.target.actor)
+                state.ChangeTarget(snapshot.target.actor);
+
+            if (snapshot.config.continuous && !state.hasOutput)
+                g_lockedActor.store(snapshot.target.actor, std::memory_order_release);
+
+            if (now - state.actorChangedAt < static_cast<uint64_t>(kTargetSettleTime.count()))
+            {
+                if (useGyro)
+                    gyro.Write(0.0f, 0.0f);
+                updateStatus(snapshot, true, 0.0f, channelLabel, "切换目标稳定中");
+            }
+            else
+            {
+                const int controllerMode = snapshot.config.humanized ? 1 : 0;
+                if (state.controllerMode != controllerMode)
+                    state.ResetController(controllerMode);
+
+                float deltaTime =
+                    state.previousStepAt == 0
+                        ? 0.008f
+                        : Clamp(static_cast<float>(now - state.previousStepAt) / 1000.0f, 0.001f, 0.04f);
+                state.previousStepAt = now;
+
+                Vector3 point{};
+                if (!CalculateBallisticAimPoint(
+                        snapshot.target,
+                        snapshot.config,
+                        snapshot.view,
+                        snapshot.firing,
+                        point))
+                {
+                    if (useGyro)
+                        gyro.Write(0.0f, 0.0f);
+                    else
+                        ktouch.ReleaseAim();
+                    ktouch.SetAutoTrigger(false, snapshot.config.fireBtnX, snapshot.config.fireBtnY);
+                    state.ClearTarget();
+                    updateStatus(snapshot, false, 0.0f, channelLabel, "弹道点无效");
+                    std::this_thread::sleep_for(kWorkerPeriod);
+                    continue;
+                }
+
+                const FMatrix matrix = RotatorToMatrix(snapshot.view.Rotation);
+                const Vector3 forward(matrix.M[0][0], matrix.M[0][1], matrix.M[0][2]);
+                const Vector3 right(matrix.M[1][0], matrix.M[1][1], matrix.M[1][2]);
+                const Vector3 up(matrix.M[2][0], matrix.M[2][1], matrix.M[2][2]);
+                const Vector3 delta(
+                    point.x - snapshot.view.Location.x,
+                    point.y - snapshot.view.Location.y,
+                    point.z - snapshot.view.Location.z);
+                const float forwardDepth = delta.x * forward.x + delta.y * forward.y + delta.z * forward.z;
+                const float rightDepth = delta.x * right.x + delta.y * right.y + delta.z * right.z;
+                const float upDepth = delta.x * up.x + delta.y * up.y + delta.z * up.z;
+
+                float pitchError = 0.0f;
+                float yawError = 0.0f;
+                if (forwardDepth >= 1.0f)
+                {
+                    pitchError = std::atan2(upDepth, forwardDepth) * kRadiansToDegrees;
+                    yawError = std::atan2(rightDepth, forwardDepth) * kRadiansToDegrees;
+                }
+
+                const float errDeg = std::sqrt(pitchError * pitchError + yawError * yawError);
+                const float strength = Clamp(static_cast<float>(snapshot.config.strength) / 100.0f, 0.01f, 1.0f);
+                std::pair<float, float> correction =
+                    snapshot.config.humanized
+                        ? StepHumanized(state, pitchError, yawError, strength, deltaTime, now, random)
+                        : StepDirect(state, pitchError, yawError, strength, deltaTime, snapshot.firing);
+
+                if (useGyro)
+                {
+                    const float outputScale = static_cast<float>(snapshot.config.strength) / 45.0f * kGyroScale;
+                    float gyroX = -correction.second * outputScale;
+                    float gyroY = -correction.first * outputScale;
+                    if (snapshot.config.invertX) gyroX = -gyroX;
+                    if (snapshot.config.invertY) gyroY = -gyroY;
+                    gyro.Write(gyroX, gyroY);
+                }
+                else
+                {
+                    const float touchGain =
+                        (snapshot.config.touchMode == 1 ? 11.5f : 8.5f) *
+                        (0.45f + strength * 0.85f);
+                    float dx = correction.second * touchGain;
+                    float dy = -correction.first * touchGain;
+                    if (snapshot.config.invertX) dx = -dx;
+                    if (snapshot.config.invertY) dy = -dy;
+                    ktouch.MoveDelta(dx, dy);
+                }
+
+                const bool fireNow =
+                    snapshot.config.autoTrigger &&
+                    snapshot.config.runMode == 1 &&
+                    forwardDepth >= 1.0f &&
+                    errDeg <= 1.8f;
+                ktouch.SetAutoTrigger(fireNow, snapshot.config.fireBtnX, snapshot.config.fireBtnY);
+
+                state.hasOutput = true;
+                updateStatus(snapshot, true, errDeg, channelLabel,
+                             fireNow ? "锁定目标 + 自动扳机开火" : "锁定输出中");
+            }
+
+            std::this_thread::sleep_for(kWorkerPeriod);
         }
 
         gyro.Restore();
+        ktouch.Restore();
     }
 
     void EnsureWorker()
@@ -1453,7 +1550,7 @@ namespace DFMAimbot
     {
         const RuntimeConfig runtime = ReadRuntimeConfig();
         if (!frame ||
-            !runtime.enabled ||
+            !runtime.overlayEnabled ||
             !candidates ||
             count == 0)
         {
@@ -1487,7 +1584,7 @@ namespace DFMAimbot
         WorkerSnapshot snapshot;
         snapshot.config = ReadRuntimeConfig();
         if (!frame ||
-            !snapshot.config.enabled)
+            !snapshot.config.overlayEnabled)
         {
             Publish(snapshot);
             return;
@@ -1537,6 +1634,12 @@ namespace DFMAimbot
             *frame,
             snapshot);
         Publish(snapshot);
+    }
+
+    Status GetStatus()
+    {
+        std::lock_guard<std::mutex> lock(g_statusMutex);
+        return g_aimStatus;
     }
 
     void Reset()

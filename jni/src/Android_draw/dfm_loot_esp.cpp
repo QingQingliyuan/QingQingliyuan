@@ -6,11 +6,14 @@
 #include "dfm_esp_runtime.h"
 #include "draw.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -65,6 +68,9 @@ namespace
     };
 
     std::unordered_map<uint64_t, const ItemDefinition *> g_itemDefinitions;
+    std::mutex g_lootStatsMutex;
+    DFMLootEsp::Stats g_lootStats{};
+    std::vector<DFMLootEsp::RadarLootItem> g_radarLootCache;
 
     int ReadComputerPassword(
         uintptr_t actor,
@@ -486,6 +492,12 @@ namespace
         {
             return false;
         }
+        if (!isDevice &&
+            config.dfm_loot_max_distance > 0 &&
+            distance > static_cast<float>(config.dfm_loot_max_distance))
+        {
+            return false;
+        }
 
         record.text +=
             "(" +
@@ -554,6 +566,23 @@ namespace DFMLootEsp
         return item ? item->name : nullptr;
     }
 
+    Stats GetStats()
+    {
+        std::lock_guard<std::mutex> lock(g_lootStatsMutex);
+        return g_lootStats;
+    }
+
+    std::size_t CopyRadarLoot(RadarLootItem *out, std::size_t maxCount)
+    {
+        if (!out || maxCount == 0)
+            return 0;
+        std::lock_guard<std::mutex> lock(g_lootStatsMutex);
+        const std::size_t n = std::min(maxCount, g_radarLootCache.size());
+        for (std::size_t i = 0; i < n; ++i)
+            out[i] = g_radarLootCache[i];
+        return n;
+    }
+
     void Draw(ImDrawList *draw)
     {
         if (!draw)
@@ -581,13 +610,46 @@ namespace DFMLootEsp
         float rowHeight =
             static_cast<float>(fontHeight * 5 / 6);
 
+        Stats frameStats{};
+        std::vector<RadarLootItem> radarLoot;
+        radarLoot.reserve(128);
+
         for (const ActorRecord &actor : actors)
         {
             if (!actor.loot)
                 continue;
+            ++frameStats.totalLootActors;
             LootRecord record;
             if (!PrepareLoot(actor, frame, record))
                 continue;
+
+            ++frameStats.drawnLoot;
+            if (actor.className.find("CodedLock") != std::string::npos)
+                ++frameStats.doors;
+            else if (actor.className.find("DeadBody") != std::string::npos ||
+                     actor.className.find("DeathBox") != std::string::npos ||
+                     actor.className.find("RewardBox") != std::string::npos)
+                ++frameStats.deadBoxes;
+            else if (record.text.find("电脑[") == 0)
+                ++frameStats.computers;
+            else if (record.text.find("[门卡]") == 0)
+                ++frameStats.keycards;
+            else if (actor.className.find("InventoryPickup") != std::string::npos)
+                ++frameStats.materials;
+            else
+                ++frameStats.containers;
+
+            if (radarLoot.size() < 128)
+            {
+                RadarLootItem r{};
+                r.x = record.position.x;
+                r.y = record.position.y;
+                r.z = record.position.z;
+                r.distance = getDistance3d(frame.view.Location, record.position) / 100.0f;
+                r.color = record.color;
+                std::snprintf(r.text, sizeof(r.text), "%s", record.text.c_str());
+                radarLoot.push_back(r);
+            }
 
             if (drawBigMap)
                 DrawBigMapLoot(
@@ -614,5 +676,9 @@ namespace DFMLootEsp
                 record.color);
             occupied.push_back(position);
         }
+
+        std::lock_guard<std::mutex> lock(g_lootStatsMutex);
+        g_lootStats = frameStats;
+        g_radarLootCache = std::move(radarLoot);
     }
 }
