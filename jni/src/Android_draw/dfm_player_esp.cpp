@@ -1174,6 +1174,11 @@ uint64_t g_repEncryptedSeen = 0;
             }
         }
 
+        // 断点解密模式：没有命中坐标表时绝不回退到明文候选/RepMovement/密文 FEncHandler，
+        // 否则在 breakpoint 采样尚未命中时会把错误位置画到人物以外（视频里看到的偏移）。
+        if (config.breakpoint_decrypt && rootPointerValid)
+            return false;
+
         // 解密方式 = UDP 且「UDP 优先」时，先用解出来的坐标；
         // 没命中（或未开优先）才走内存直读。
         if (config.udp_decrypt && config.udp_priority)
