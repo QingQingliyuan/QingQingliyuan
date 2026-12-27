@@ -1,4 +1,4 @@
-#include "emu_log.h"
+﻿#include "emu_log.h"
 
 #include <cstdio>
 #include <cerrno>
@@ -78,9 +78,9 @@ void InitLog(const char *path)
 		if (!opened)
 		{
 			static const char *kCandidates[] = {
-				"/sdcard/JoJo_emu.log",
-				"/data/local/tmp/JoJo_emu.log",
-				"/data/adb/JoJo_emu.log",
+				"/sdcard/QingQingliyuan_emu.log",
+				"/data/local/tmp/QingQingliyuan_emu.log",
+				"/data/adb/QingQingliyuan_emu.log",
 			};
 			for (const char *candidate : kCandidates)
 			{
@@ -103,7 +103,7 @@ void InitLog(const char *path)
 	}
 	else
 	{
-		const char *fallback = "[JoJoEmu][W] no log file writable (/sdcard, /data/local/tmp, /data/adb), stderr only\n";
+		const char *fallback = "[QingQingliyuanEmu][W] no log file writable (/sdcard, /data/local/tmp, /data/adb), stderr only\n";
 		(void)::write(STDERR_FILENO, fallback, std::strlen(fallback));
 	}
 }
@@ -126,7 +126,7 @@ void LogV(const char *level, const char *format, va_list args)
 	const int length = std::snprintf(
 		line,
 		sizeof(line),
-		"[%s][%s][JoJoEmu] %s\n",
+		"[%s][%s][QingQingliyuanEmu] %s\n",
 		timeBuffer,
 		level,
 		message);
@@ -145,7 +145,7 @@ void LogV(const char *level, const char *format, va_list args)
 		std::strcmp(level, "E") == 0 ? ANDROID_LOG_ERROR
 		: std::strcmp(level, "W") == 0 ? ANDROID_LOG_WARN
 									   : ANDROID_LOG_INFO,
-		"JoJoEmu",
+		"QingQingliyuanEmu",
 		"%s",
 		message);
 #endif
@@ -159,3 +159,4 @@ void Log(const char *level, const char *format, ...)
 	va_end(args);
 }
 }
+

@@ -1,9 +1,9 @@
-#include "decrypt/babao_coordinate_decoder.h"
+﻿#include "decrypt/babao_coordinate_decoder.h"
 
 #include <cmath>
 #include <limits>
 
-namespace jojo::babao
+namespace qingqingliyuan::babao
 {
 std::uint64_t ClearPointerTag(std::uint64_t rawComponent) noexcept
 {
@@ -140,4 +140,5 @@ const char *FailureName(Failure failure) noexcept
     }
     return "unknown";
 }
-} // namespace jojo::babao
+} // namespace qingqingliyuan::babao
+

@@ -1,10 +1,10 @@
-#pragma once
+﻿#pragma once
 
 #include <cstddef>
 #include <cstdint>
 #include <sys/types.h>
 
-namespace jojo
+namespace qingqingliyuan
 {
 struct WorldSlot
 {
@@ -65,3 +65,4 @@ uintptr_t FindWorldViaActorOuter(pid_t pid,
 								 char *detail,
 								 size_t detailSize);
 }
+

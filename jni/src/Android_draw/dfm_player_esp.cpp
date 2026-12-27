@@ -1,4 +1,4 @@
-#include "dfm_player_esp.h"
+﻿#include "dfm_player_esp.h"
 
 #include "Offsets.h"
 #include "UEhelper.h"
@@ -162,7 +162,7 @@ namespace
     int g_radarDragOffsetX = 0;
     int g_radarDragOffsetY = 0;
     DFMPlayerEsp::Stats g_espStats{};
-    JoJoCoordinates::Diagnostics g_coordinateDiagnostics{};
+    QingQingliyuanCoordinates::Diagnostics g_coordinateDiagnostics{};
     std::uint64_t g_coordinateFrame = 0;
 
     // 坐标解密：记录每个 Actor 上一帧采用的位置，用于「候选矩阵」的
@@ -185,7 +185,7 @@ namespace
 
     bool IsPlausibleDecryptedPosition(const Vector3 &position)
     {
-        return jojo::babao::IsValidCoordinate(
+        return qingqingliyuan::babao::IsValidCoordinate(
             {position.x, position.y, position.z});
     }
 
@@ -196,25 +196,25 @@ namespace
     //   4) A/B 优先，Mesh/Root 加惩罚，避免骨骼矩阵把点甩飞。
     bool PickDecryptedCandidate(
         uintptr_t actor,
-        const jojo::babao::EntitySnapshot &snapshot,
+        const qingqingliyuan::babao::EntitySnapshot &snapshot,
         bool meshValid,
         const Vector3 &meshPosition,
         bool rootValid,
         const Vector3 &rootPosition,
         const Vector3 &observer,
         Vector3 &out,
-        JoJoCoordinates::Source &source)
+        QingQingliyuanCoordinates::Source &source)
     {
         struct Candidate
         {
             Vector3 position{};
-            JoJoCoordinates::Source source = JoJoCoordinates::Source::None;
+            QingQingliyuanCoordinates::Source source = QingQingliyuanCoordinates::Source::None;
             float penalty = 0.0f;
         };
         Candidate candidates[4]{};
         size_t count = 0;
         const auto addCandidate =
-            [&](const Vector3 &position, JoJoCoordinates::Source kind, float penalty)
+            [&](const Vector3 &position, QingQingliyuanCoordinates::Source kind, float penalty)
         {
             if (count >= 4 || !IsPlausibleDecryptedPosition(position))
                 return;
@@ -223,16 +223,16 @@ namespace
         if (snapshot.candidateARead)
             addCandidate({snapshot.candidateA.x, snapshot.candidateA.y,
                           snapshot.candidateA.z},
-                         JoJoCoordinates::Source::CandidateA, 0.0f);
+                         QingQingliyuanCoordinates::Source::CandidateA, 0.0f);
         if (snapshot.candidateBRead)
             addCandidate(Vector3{snapshot.candidateB.x,
                                  snapshot.candidateB.y,
                                  snapshot.candidateB.z},
-                         JoJoCoordinates::Source::CandidateB, 0.0f);
+                         QingQingliyuanCoordinates::Source::CandidateB, 0.0f);
         if (meshValid)
-            addCandidate(meshPosition, JoJoCoordinates::Source::Mesh, 5000.0f);
+            addCandidate(meshPosition, QingQingliyuanCoordinates::Source::Mesh, 5000.0f);
         if (rootValid)
-            addCandidate(rootPosition, JoJoCoordinates::Source::Root, 8000.0f);
+            addCandidate(rootPosition, QingQingliyuanCoordinates::Source::Root, 8000.0f);
         if (count == 0)
             return false;
 
@@ -307,11 +307,11 @@ namespace
     {
         if (!config.udp_decrypt)
             return;
-        jojo::udp::CoordinateTable &table =
-            jojo::udp::SharedCoordinates();
-        jojo::udp::SharedPipeline().DrainNew(
+        qingqingliyuan::udp::CoordinateTable &table =
+            qingqingliyuan::udp::SharedCoordinates();
+        qingqingliyuan::udp::SharedPipeline().DrainNew(
             g_udpMessageCursor,
-            [&table](const jojo::udp::Message &message) {
+            [&table](const qingqingliyuan::udp::Message &message) {
                 table.Ingest(message);
             });
     }
@@ -883,14 +883,14 @@ namespace
         ++g_coordinateDiagnostics.sampled;
         CountUnpackSample();
 
-        jojo::babao::EntitySnapshot snapshot{};
+        qingqingliyuan::babao::EntitySnapshot snapshot{};
         const bool rootPointerRead = driver->read(
             actor + Offset::Actor::RootComponent,
             &snapshot.rawComponent, sizeof(snapshot.rawComponent));
         const uintptr_t root = static_cast<uintptr_t>(
-            jojo::babao::ClearPointerTag(snapshot.rawComponent));
+            qingqingliyuan::babao::ClearPointerTag(snapshot.rawComponent));
         const bool rootPointerValid = rootPointerRead &&
-            jojo::babao::IsValidComponent(root);
+            qingqingliyuan::babao::IsValidComponent(root);
 
         // 外部模拟解密（Unicorn）：按 RootComponent 查坐标环。
         // 这条链路只有位置，没有骨骼旋转，所以按「仅位置」模式绘制。
@@ -914,7 +914,7 @@ namespace
                 ++g_coordinateDiagnostics.succeeded;
                 CountUnpackCoordinate();
                 g_coordinateDiagnostics.lastSource =
-                    JoJoCoordinates::Source::Emu;
+                    QingQingliyuanCoordinates::Source::Emu;
                 g_coordinateDiagnostics.lastX = ex;
                 g_coordinateDiagnostics.lastY = ey;
                 g_coordinateDiagnostics.lastZ = ez;
@@ -946,7 +946,7 @@ namespace
                 ++g_coordinateDiagnostics.succeeded;
                 CountUnpackCoordinate();
                 g_coordinateDiagnostics.lastSource =
-                    JoJoCoordinates::Source::None;
+                    QingQingliyuanCoordinates::Source::None;
                 g_coordinateDiagnostics.lastX = bx;
                 g_coordinateDiagnostics.lastY = by;
                 g_coordinateDiagnostics.lastZ = bz;
@@ -960,7 +960,7 @@ namespace
         {
             float ux = 0.0f, uy = 0.0f, uz = 0.0f;
             std::uint32_t matched = 0;
-            if (jojo::udp::SharedCoordinates().Lookup(
+            if (qingqingliyuan::udp::SharedCoordinates().Lookup(
                     actor, ux, uy, uz, &matched))
             {
                 component = {};
@@ -979,7 +979,7 @@ namespace
                 ++g_udpCoordHits;
                 g_udpMatchedIds.insert(matched);
                 g_coordinateDiagnostics.lastSource =
-                    JoJoCoordinates::Source::Udp;
+                    QingQingliyuanCoordinates::Source::Udp;
                 g_coordinateDiagnostics.lastX = ux;
                 g_coordinateDiagnostics.lastY = uy;
                 g_coordinateDiagnostics.lastZ = uz;
@@ -1046,12 +1046,12 @@ namespace
         if (rootTranslationOk)
             ++g_espStats.coordRootValid;
 
-        const auto mode = static_cast<JoJoCoordinates::Mode>(
+        const auto mode = static_cast<QingQingliyuanCoordinates::Mode>(
             std::clamp(config.coordinate_mode, 0, 4));
-        const bool readA = mode == JoJoCoordinates::Mode::Automatic ||
-            mode == JoJoCoordinates::Mode::CandidateA;
-        const bool readB = mode == JoJoCoordinates::Mode::Automatic ||
-            mode == JoJoCoordinates::Mode::CandidateB;
+        const bool readA = mode == QingQingliyuanCoordinates::Mode::Automatic ||
+            mode == QingQingliyuanCoordinates::Mode::CandidateA;
+        const bool readB = mode == QingQingliyuanCoordinates::Mode::Automatic ||
+            mode == QingQingliyuanCoordinates::Mode::CandidateB;
         if (rootPointerValid && readA)
         {
             ++g_coordinateDiagnostics.candidateA.attempted;
@@ -1061,8 +1061,8 @@ namespace
             g_coordinateDiagnostics.candidateA.readOk += snapshot.candidateARead;
         }
         const bool candidateAValid = snapshot.candidateARead &&
-            jojo::babao::IsCandidateAStatusValid(snapshot.candidateA) &&
-            jojo::babao::IsValidCoordinate(
+            qingqingliyuan::babao::IsCandidateAStatusValid(snapshot.candidateA) &&
+            qingqingliyuan::babao::IsValidCoordinate(
                 {snapshot.candidateA.x, snapshot.candidateA.y, snapshot.candidateA.z});
         g_coordinateDiagnostics.candidateA.valid += candidateAValid;
         // v14：Automatic 也总是读 B。B 是世界坐标，A 只是相对坐标；
@@ -1076,7 +1076,7 @@ namespace
             g_coordinateDiagnostics.candidateB.readOk += snapshot.candidateBRead;
         }
         const bool candidateBValid = snapshot.candidateBRead &&
-            jojo::babao::IsValidCoordinate(snapshot.candidateB);
+            qingqingliyuan::babao::IsValidCoordinate(snapshot.candidateB);
         g_coordinateDiagnostics.candidateB.valid += candidateBValid;
         // A/B 都读到且差值 >1m：说明 A 确实被改写/加密。只统计，不参与选择。
         if (candidateAValid && candidateBValid)
@@ -1093,7 +1093,7 @@ namespace
             }
         }
 
-        JoJoCoordinates::SelectionInput input{};
+        QingQingliyuanCoordinates::SelectionInput input{};
         input.snapshot = snapshot;
         input.observer = {observer.x, observer.y, observer.z};
         input.meshPosition = {component.Translation.x, component.Translation.y, component.Translation.z};
@@ -1101,7 +1101,7 @@ namespace
         input.meshValid = meshTranslationOk;
         input.rootValid = rootTranslationOk;
         // Original mode preserves the legacy relative-location fallback.
-        if (mode == JoJoCoordinates::Mode::Original && !input.rootValid && rootPointerValid)
+        if (mode == QingQingliyuanCoordinates::Mode::Original && !input.rootValid && rootPointerValid)
         {
             Vector3 relative{};
             const bool relativeReadOk = driver->read(root + Offset::Component::Position,
@@ -1112,15 +1112,15 @@ namespace
             g_coordinateDiagnostics.root.valid += input.rootValid;
             input.rootPosition = {relative.x, relative.y, relative.z};
         }
-        JoJoCoordinates::SelectionResult selected{};
+        QingQingliyuanCoordinates::SelectionResult selected{};
         // 坐标解密（候选矩阵）：加密账号的 A/B 状态位可能被改写，
         // 这里不再信任 flag，用「坐标本身合理 + 帧间连续」来挑选。
         // 只要该模式开启，就先走候选矩阵；挑不出再回落到标准选择。
         if (config.coordinate_decrypt)
         {
             Vector3 decrypted{};
-            JoJoCoordinates::Source decryptedSource =
-                JoJoCoordinates::Source::None;
+            QingQingliyuanCoordinates::Source decryptedSource =
+                QingQingliyuanCoordinates::Source::None;
             if (PickDecryptedCandidate(
                     actor,
                     snapshot,
@@ -1138,7 +1138,7 @@ namespace
             }
         }
         if (!selected.valid)
-            selected = JoJoCoordinates::Select(input, mode);
+            selected = QingQingliyuanCoordinates::Select(input, mode);
 
         const uintptr_t capsule =
             driver->read<uintptr_t>(
@@ -1163,7 +1163,7 @@ namespace
             {
                 float ux = 0.0f, uy = 0.0f, uz = 0.0f;
                 std::uint32_t matched = 0;
-                if (jojo::udp::SharedCoordinates().Lookup(
+                if (qingqingliyuan::udp::SharedCoordinates().Lookup(
                         actor, ux, uy, uz, &matched))
                 {
                     component.Translation = Vector3{
@@ -1179,7 +1179,7 @@ namespace
                     ++g_udpCoordHits;
                     g_udpMatchedIds.insert(matched);
                     g_coordinateDiagnostics.lastSource =
-                        JoJoCoordinates::Source::Udp;
+                        QingQingliyuanCoordinates::Source::Udp;
                     g_coordinateDiagnostics.lastX = ux;
                     g_coordinateDiagnostics.lastY = uy;
                     g_coordinateDiagnostics.lastZ = uz;
@@ -1188,9 +1188,9 @@ namespace
             }
             ++g_espStats.coordFail;
             if ((snapshot.candidateARead &&
-                 !jojo::babao::IsCandidateAStatusValid(snapshot.candidateA)) ||
+                 !qingqingliyuan::babao::IsCandidateAStatusValid(snapshot.candidateA)) ||
                 (snapshot.candidateBRead &&
-                 !jojo::babao::IsValidCoordinate(snapshot.candidateB)) ||
+                 !qingqingliyuan::babao::IsValidCoordinate(snapshot.candidateB)) ||
                 !rootPointerValid)
             {
                 ++g_espStats.coordSuspect;
@@ -1204,27 +1204,27 @@ namespace
         // 这是 id 语义未闭合时的通用解法：绑定一次后 Lookup 直接命中。
         if (config.udp_decrypt)
         {
-            jojo::udp::SharedCoordinates().Associate(
+            qingqingliyuan::udp::SharedCoordinates().Associate(
                 actor,
                 component.Translation.x,
                 component.Translation.y,
                 component.Translation.z,
                 400.0f);
         }
-        result.memoryFallback = selected.source != JoJoCoordinates::Source::Mesh;
+        result.memoryFallback = selected.source != QingQingliyuanCoordinates::Source::Mesh;
         // 没有可信 Mesh 旋转时一律只画位置，避免用单位矩阵解骨骼画飞。
         result.udp = !meshTransformOk &&
-            selected.source != JoJoCoordinates::Source::Mesh;
+            selected.source != QingQingliyuanCoordinates::Source::Mesh;
         g_lastActorPositions[actor] = {
             Vector3{selected.position.x, selected.position.y, selected.position.z},
             g_coordinateFrame};
         ++g_espStats.coordOk;
         switch (selected.source)
         {
-        case JoJoCoordinates::Source::CandidateA: ++g_espStats.coordA; break;
-        case JoJoCoordinates::Source::CandidateB: ++g_espStats.coordB; break;
-        case JoJoCoordinates::Source::Mesh: ++g_espStats.coordMesh; break;
-        case JoJoCoordinates::Source::Root: ++g_espStats.coordRoot; break;
+        case QingQingliyuanCoordinates::Source::CandidateA: ++g_espStats.coordA; break;
+        case QingQingliyuanCoordinates::Source::CandidateB: ++g_espStats.coordB; break;
+        case QingQingliyuanCoordinates::Source::Mesh: ++g_espStats.coordMesh; break;
+        case QingQingliyuanCoordinates::Source::Root: ++g_espStats.coordRoot; break;
         default: break;
         }
         ++g_coordinateDiagnostics.succeeded;
@@ -1235,10 +1235,10 @@ namespace
         g_coordinateDiagnostics.lastZ = selected.position.z;
         switch (selected.source)
         {
-        case JoJoCoordinates::Source::CandidateA: ++g_coordinateDiagnostics.candidateA.selected; break;
-        case JoJoCoordinates::Source::CandidateB: ++g_coordinateDiagnostics.candidateB.selected; break;
-        case JoJoCoordinates::Source::Mesh: ++g_coordinateDiagnostics.mesh.selected; break;
-        case JoJoCoordinates::Source::Root: ++g_coordinateDiagnostics.root.selected; break;
+        case QingQingliyuanCoordinates::Source::CandidateA: ++g_coordinateDiagnostics.candidateA.selected; break;
+        case QingQingliyuanCoordinates::Source::CandidateB: ++g_coordinateDiagnostics.candidateB.selected; break;
+        case QingQingliyuanCoordinates::Source::Mesh: ++g_coordinateDiagnostics.mesh.selected; break;
+        case QingQingliyuanCoordinates::Source::Root: ++g_coordinateDiagnostics.root.selected; break;
         default: break;
         }
 
@@ -1996,8 +1996,8 @@ namespace
         if (!config.radar || !config.udp_decrypt)
             return;
 
-        const std::vector<jojo::udp::CoordSample> samples =
-            jojo::udp::SharedCoordinates().Snapshot(64);
+        const std::vector<qingqingliyuan::udp::CoordSample> samples =
+            qingqingliyuan::udp::SharedCoordinates().Snapshot(64);
         if (samples.empty())
             return;
 
@@ -2010,7 +2010,7 @@ namespace
         float cosine = 0.0f;
         ::sincosf(angle, &sine, &cosine);
 
-        for (const jojo::udp::CoordSample &sample : samples)
+        for (const qingqingliyuan::udp::CoordSample &sample : samples)
         {
             if (g_udpMatchedIds.count(sample.id) != 0)
                 continue;
@@ -2046,13 +2046,13 @@ namespace
         if (!config.udp_decrypt)
             return;
 
-        const std::vector<jojo::udp::CoordSample> samples =
-            jojo::udp::SharedCoordinates().Snapshot(64);
+        const std::vector<qingqingliyuan::udp::CoordSample> samples =
+            qingqingliyuan::udp::SharedCoordinates().Snapshot(64);
         if (samples.empty())
             return;
 
         int drawn = 0;
-        for (const jojo::udp::CoordSample &sample : samples)
+        for (const qingqingliyuan::udp::CoordSample &sample : samples)
         {
             if (drawn >= kUdpMaxScreenDots)
                 break;
@@ -2244,7 +2244,7 @@ namespace
     }
 }
 
-namespace JoJoCoordinates
+namespace QingQingliyuanCoordinates
 {
     Diagnostics GetDiagnostics() noexcept { return g_coordinateDiagnostics; }
     void ResetDiagnostics() noexcept
@@ -2262,7 +2262,7 @@ namespace DFMPlayerEsp
         DFMAimbot::Reset();
         dfm::visibility::Reset();
         g_espStats = {};
-        JoJoCoordinates::ResetDiagnostics();
+        QingQingliyuanCoordinates::ResetDiagnostics();
         g_udpMatchedIds.clear();
         g_lastActorPositions.clear();
         g_radarDragging = false;
@@ -2275,7 +2275,7 @@ namespace DFMPlayerEsp
         DFMAimbot::Shutdown();
         dfm::visibility::Reset();
         g_espStats = {};
-        JoJoCoordinates::ResetDiagnostics();
+        QingQingliyuanCoordinates::ResetDiagnostics();
         g_lastActorPositions.clear();
     }
 
@@ -2298,7 +2298,7 @@ namespace DFMPlayerEsp
         g_udpCoordHits = 0;
         g_udpMessageCursor = 0;
         g_udpMatchedIds.clear();
-        jojo::udp::SharedCoordinates().Reset();
+        qingqingliyuan::udp::SharedCoordinates().Reset();
     }
 
     void GetUdpCoordCounters(unsigned long long &hits,
@@ -2306,8 +2306,8 @@ namespace DFMPlayerEsp
                              unsigned long long &walked,
                              unsigned long long &scanned)
     {
-        const jojo::udp::CoordinateStats stats =
-            jojo::udp::SharedCoordinates().GetStats();
+        const qingqingliyuan::udp::CoordinateStats stats =
+            qingqingliyuan::udp::SharedCoordinates().GetStats();
         hits = g_udpCoordHits;
         tableSize = static_cast<unsigned long long>(stats.table_size);
         walked = static_cast<unsigned long long>(stats.walked_coords);
@@ -2664,3 +2664,4 @@ namespace DFMPlayerEsp
             draw);
     }
 }
+

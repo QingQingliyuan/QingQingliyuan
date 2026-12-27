@@ -1,4 +1,4 @@
-#include "decrypt/udp_socket_finder.h"
+﻿#include "decrypt/udp_socket_finder.h"
 
 #include <android/log.h>
 
@@ -13,11 +13,11 @@
 #include <vector>
 
 #define SF_LOGI(...) \
-    __android_log_print(ANDROID_LOG_INFO, "JoJoUdp", __VA_ARGS__)
+    __android_log_print(ANDROID_LOG_INFO, "QingQingliyuanUdp", __VA_ARGS__)
 #define SF_LOGW(...) \
-    __android_log_print(ANDROID_LOG_WARN, "JoJoUdp", __VA_ARGS__)
+    __android_log_print(ANDROID_LOG_WARN, "QingQingliyuanUdp", __VA_ARGS__)
 
-namespace jojo::udp
+namespace qingqingliyuan::udp
 {
 namespace
 {
@@ -191,4 +191,5 @@ int PickGameUdpSocket(pid_t pid)
     return best.fd;
 }
 
-} // namespace jojo::udp
+} // namespace qingqingliyuan::udp
+

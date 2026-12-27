@@ -1,11 +1,11 @@
-#include "decrypt/udp_coordinate_table.h"
+﻿#include "decrypt/udp_coordinate_table.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstring>
 
-namespace jojo::udp
+namespace qingqingliyuan::udp
 {
 namespace
 {
@@ -584,4 +584,5 @@ CoordinateTable &SharedCoordinates()
     return instance;
 }
 
-} // namespace jojo::udp
+} // namespace qingqingliyuan::udp
+

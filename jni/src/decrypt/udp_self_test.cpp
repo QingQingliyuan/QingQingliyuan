@@ -1,4 +1,4 @@
-#include "decrypt/udp_self_test.h"
+﻿#include "decrypt/udp_self_test.h"
 
 #include "decrypt/udp_coordinate_table.h"
 #include "decrypt/udp_packet_decoder.h"
@@ -15,11 +15,11 @@
 #include <zlib.h>
 
 #define ST_LOGI(...) \
-    __android_log_print(ANDROID_LOG_INFO, "JoJoUdp", __VA_ARGS__)
+    __android_log_print(ANDROID_LOG_INFO, "QingQingliyuanUdp", __VA_ARGS__)
 #define ST_LOGW(...) \
-    __android_log_print(ANDROID_LOG_WARN, "JoJoUdp", __VA_ARGS__)
+    __android_log_print(ANDROID_LOG_WARN, "QingQingliyuanUdp", __VA_ARGS__)
 
-namespace jojo::udp
+namespace qingqingliyuan::udp
 {
 namespace
 {
@@ -320,4 +320,5 @@ const char *LastSelfTestReport()
     return g_report;
 }
 
-} // namespace jojo::udp
+} // namespace qingqingliyuan::udp
+

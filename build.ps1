@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$NdkRoot,
     [int]$Jobs = 0,
@@ -97,7 +97,7 @@ if ($LASTEXITCODE -ne 0) {
     throw "ndk-build failed with exit code $LASTEXITCODE"
 }
 
-$output = Join-Path $projectRoot "libs\arm64-v8a\JoJo"
+$output = Join-Path $projectRoot "libs\arm64-v8a\QingQingliyuan"
 if (-not (Test-Path -LiteralPath $output)) {
     throw "Build completed without producing $output"
 }
@@ -106,3 +106,4 @@ $artifact = Get-Item -LiteralPath $output
 Write-Host ""
 Write-Host "Built:   $($artifact.FullName)"
 Write-Host "Size:    $($artifact.Length) bytes"
+

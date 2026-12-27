@@ -1,4 +1,4 @@
-#include "AndroidImgui.h"
+﻿#include "AndroidImgui.h"
 #include "Android_touch/TouchHelperA.h"
 #include "GraphicsManager.h"
 #include "draw.h"
@@ -19,10 +19,10 @@
 #include <exception>
 #include <unwind.h>
 
-#define JOJO_LOGI(...) \
-    __android_log_print(ANDROID_LOG_INFO, "JoJo", __VA_ARGS__)
-#define JOJO_LOGE(...) \
-    __android_log_print(ANDROID_LOG_ERROR, "JoJo", __VA_ARGS__)
+#define QINGQINGLIYUAN_LOGI(...) \
+    __android_log_print(ANDROID_LOG_INFO, "QingQingliyuan", __VA_ARGS__)
+#define QINGQINGLIYUAN_LOGE(...) \
+    __android_log_print(ANDROID_LOG_ERROR, "QingQingliyuan", __VA_ARGS__)
 
 // Android arm64 Bionic requires PT_TLS to advertise at least 64-byte
 // alignment.  The migrated Embree/tasking archives only contribute small
@@ -90,7 +90,7 @@ int main()
     std::set_terminate(TerminateHandler);
     g_dfm_tls_alignment_anchor = 1;
     emu::InitLog();
-    EMU_LOGI("JoJo start, log=%s", emu::LogPath());
+    EMU_LOGI("QingQingliyuan start, log=%s", emu::LogPath());
     driver = new paradise_driver();
     loadConfig();
     init_game();
@@ -98,14 +98,14 @@ int main()
     screen_config();
     native_window_screen_x = abs_ScreenX;
     native_window_screen_y = abs_ScreenY;
-    JOJO_LOGI(
+    QINGQINGLIYUAN_LOGI(
         "display: %dx%d orientation=%d",
         native_window_screen_x,
         native_window_screen_y,
         displayInfo.orientation);
     if (native_window_screen_x <= 0 || native_window_screen_y <= 0)
     {
-        JOJO_LOGE(
+        QINGQINGLIYUAN_LOGE(
             "invalid display size: %dx%d",
             native_window_screen_x,
             native_window_screen_y);
@@ -118,7 +118,7 @@ int main()
             return false;
 
         window = android::ANativeWindowCreator::Create(
-            "JoJoOverlay",
+            "QingQingliyuanOverlay",
             native_window_screen_x,
             native_window_screen_y,
             false);
@@ -128,11 +128,11 @@ int main()
                 static_cast<float>(native_window_screen_x),
                 static_cast<float>(native_window_screen_y)))
         {
-            JOJO_LOGI("graphics initialized");
+            QINGQINGLIYUAN_LOGI("graphics initialized");
             return true;
         }
 
-        JOJO_LOGE(
+        QINGQINGLIYUAN_LOGE(
             "%s graphics initialization failed",
             graphics ? graphics->RenderName : "unknown");
         if (window != nullptr)
@@ -145,7 +145,7 @@ int main()
     if (!initGraphics(GraphicsManager::VULKAN) &&
         !initGraphics(GraphicsManager::OPENGL))
     {
-        JOJO_LOGE("no graphics backend could create the overlay window");
+        QINGQINGLIYUAN_LOGE("no graphics backend could create the overlay window");
         return 1;
     }
 
@@ -265,3 +265,4 @@ int main()
     // "terminate" 和已销毁互斥锁的 FORTIFY abort，直接退出更干净。
     std::_Exit(0);
 }
+

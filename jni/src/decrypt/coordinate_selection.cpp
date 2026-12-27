@@ -1,15 +1,15 @@
-#include "decrypt/coordinate_selection.h"
+﻿#include "decrypt/coordinate_selection.h"
 
 #include <cmath>
 
-namespace JoJoCoordinates
+namespace QingQingliyuanCoordinates
 {
 SelectionResult Select(const SelectionInput &input, Mode mode) noexcept
 {
-    using jojo::babao::SourceType;
+    using qingqingliyuan::babao::SourceType;
     if (!std::isfinite(input.observer.x) || !std::isfinite(input.observer.y) ||
         !std::isfinite(input.observer.z)) return {};
-    const auto legacyValid = [](const jojo::babao::Vector3 &v) {
+    const auto legacyValid = [](const qingqingliyuan::babao::Vector3 &v) {
         return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z) &&
             !(v.x == 0 && v.y == 0 && v.z == 0);
     };
@@ -30,14 +30,14 @@ SelectionResult Select(const SelectionInput &input, Mode mode) noexcept
         auto snapshot = input.snapshot;
         if (mode == Mode::CandidateA) snapshot.candidateBRead = false;
         if (mode == Mode::CandidateB) snapshot.candidateARead = false;
-        const auto decoded = jojo::babao::Decode(snapshot, input.observer);
+        const auto decoded = qingqingliyuan::babao::Decode(snapshot, input.observer);
         if (decoded.valid)
             return {true, decoded.position,
                 decoded.sourceType == SourceType::CandidateA ? Source::CandidateA : Source::CandidateB};
         if (mode != Mode::Automatic) return {};
         // Invalid observer/distance must not be bypassed with a legacy fallback.
-        if (decoded.failure == jojo::babao::Failure::InvalidObserver ||
-            decoded.failure == jojo::babao::Failure::DistanceOutOfRange)
+        if (decoded.failure == qingqingliyuan::babao::Failure::InvalidObserver ||
+            decoded.failure == qingqingliyuan::babao::Failure::DistanceOutOfRange)
             return {};
     }
     else if (mode != Mode::Original && mode != Mode::Mesh)
@@ -65,3 +65,4 @@ const char *SourceName(Source source) noexcept
     return "Unknown";
 }
 }
+

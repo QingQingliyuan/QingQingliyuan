@@ -1,4 +1,4 @@
-// ============================================================================
+﻿// ============================================================================
 //  udp_self_test.h —— UDP 解码链路自检（不依赖抓包、不依赖真密钥）
 //
 //  为什么需要它：
@@ -21,7 +21,7 @@
 
 #include <cstdint>
 
-namespace jojo::udp
+namespace qingqingliyuan::udp
 {
 
 struct SelfTestReport
@@ -40,11 +40,12 @@ struct SelfTestReport
     bool compressed = false;
 };
 
-// 跑一次自检并写入内部「最近一次结果」缓冲（同时打 logcat: JoJoUdp）。
+// 跑一次自检并写入内部「最近一次结果」缓冲（同时打 logcat: QingQingliyuanUdp）。
 SelfTestReport RunDecoderSelfTest();
 
 // 最近一次自检的可读结论（多行文本，供 UI 直接 TextUnformatted）。
 // 还没跑过时返回提示语。
 const char *LastSelfTestReport();
 
-} // namespace jojo::udp
+} // namespace qingqingliyuan::udp
+

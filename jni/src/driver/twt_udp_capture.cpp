@@ -1,4 +1,4 @@
-#include "driver/twt_udp_capture.h"
+﻿#include "driver/twt_udp_capture.h"
 
 #include <android/log.h>
 #include <dirent.h>
@@ -24,10 +24,10 @@
 #define TWT_INSTALL_MAGIC1 0x1919810UL
 #define TWT_INSTALL_CMD    0x2778UL
 
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "JoJoTwT", __VA_ARGS__)
-#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "JoJoTwT", __VA_ARGS__)
+#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, "QingQingliyuanTwT", __VA_ARGS__)
+#define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, "QingQingliyuanTwT", __VA_ARGS__)
 
-namespace jojo::twt
+namespace qingqingliyuan::twt
 {
 namespace
 {
@@ -310,4 +310,5 @@ UdpCapture &Shared()
     return instance;
 }
 
-} // namespace jojo::twt
+} // namespace qingqingliyuan::twt
+

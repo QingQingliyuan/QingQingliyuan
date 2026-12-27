@@ -1,9 +1,9 @@
-#include "decrypt/udp_packet_decoder.h"
+﻿#include "decrypt/udp_packet_decoder.h"
 
 #include <cstring>
 #include <zlib.h>
 
-namespace jojo::udp
+namespace qingqingliyuan::udp
 {
 namespace
 {
@@ -395,4 +395,5 @@ Decoder &Shared()
     return instance;
 }
 
-} // namespace jojo::udp
+} // namespace qingqingliyuan::udp
+

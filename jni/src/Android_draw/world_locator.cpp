@@ -1,4 +1,4 @@
-#include "world_locator.h"
+﻿#include "world_locator.h"
 
 #include "driver/driver.h"
 #include "emu/emu_log.h"
@@ -232,7 +232,7 @@ const uint32_t kLevelOffsets[] = {
 };
 }
 
-namespace jojo
+namespace qingqingliyuan
 {
 int FindGWorldSlots(pid_t pid,
 					uintptr_t libUE4,
@@ -1142,3 +1142,4 @@ uintptr_t FindWorldViaActorOuter(pid_t pid,
 	return 0;
 }
 }
+

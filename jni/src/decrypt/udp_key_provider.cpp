@@ -1,10 +1,10 @@
-#include "decrypt/udp_key_provider.h"
+﻿#include "decrypt/udp_key_provider.h"
 
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
 
-namespace jojo::udp
+namespace qingqingliyuan::udp
 {
 namespace
 {
@@ -374,4 +374,5 @@ bool KeyProvider::Harvest(
     return false;
 }
 
-} // namespace jojo::udp
+} // namespace qingqingliyuan::udp
+

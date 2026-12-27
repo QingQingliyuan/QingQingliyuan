@@ -1,4 +1,4 @@
-#include "draw.h"
+﻿#include "draw.h"
 
 #include "Android_draw/Offsets.h"
 #include "dfm_esp_runtime.h"
@@ -146,8 +146,8 @@ long long SteadyNowMs()
 }
 
 const char *const kWorldOffsetFiles[] = {
-    "/sdcard/JoJo_gworld.txt",
-    "/data/adb/AXIOM/config/jojo_gworld.txt",
+    "/sdcard/QingQingliyuan_gworld.txt",
+    "/data/adb/AXIOM/config/qingqingliyuan_gworld.txt",
 };
 
 void LoadWorldOffsetOverride()
@@ -215,10 +215,10 @@ void StartWorldScan(pid_t pid, uintptr_t ue4)
              static_cast<unsigned long long>(ue4));
 
     std::thread worker([pid, ue4]() {
-        jojo::WorldSlot hits[8]{};
+        qingqingliyuan::WorldSlot hits[8]{};
         uintptr_t moduleEnd = 0;
         char detail[512]{};
-        const int count = jojo::FindGWorldSlots(pid, ue4, hits, 8, &moduleEnd,
+        const int count = qingqingliyuan::FindGWorldSlots(pid, ue4, hits, 8, &moduleEnd,
                                                 detail, sizeof(detail));
         if (count > 0)
         {
@@ -227,7 +227,7 @@ void StartWorldScan(pid_t pid, uintptr_t ue4)
             for (int i = 0; i < count; ++i)
             {
                 char check[256]{};
-                if (!jojo::ValidateWorld(pid, hits[i].world, ue4,
+                if (!qingqingliyuan::ValidateWorld(pid, hits[i].world, ue4,
                                          ue4 + 0x40000000ULL,
                                          check, sizeof(check)))
                 {
@@ -285,7 +285,7 @@ void StartObjectsScan(pid_t pid, uintptr_t ue4)
         uintptr_t world = 0;
         if (arrayOffset != 0)
         {
-            world = jojo::FindWorldViaObjects(pid, ue4, ue4 + 0x40000000ULL,
+            world = qingqingliyuan::FindWorldViaObjects(pid, ue4, ue4 + 0x40000000ULL,
                                               arrayOffset, detail, sizeof(detail));
         }
         else
@@ -295,7 +295,7 @@ void StartObjectsScan(pid_t pid, uintptr_t ue4)
 
         char check[256]{};
         if (world != 0 &&
-            jojo::ValidateWorld(pid, world, ue4, ue4 + 0x40000000ULL,
+            qingqingliyuan::ValidateWorld(pid, world, ue4, ue4 + 0x40000000ULL,
                                 check, sizeof(check)))
         {
             EMU_LOGI("objects-scan HIT: %s | %s", detail, check);
@@ -316,7 +316,7 @@ void StartObjectsScan(pid_t pid, uintptr_t ue4)
                                                       sizeof(recoverDetail));
             char recoverCheck[192]{};
             if (recovered != 0 &&
-                jojo::ValidateWorld(pid, recovered, ue4, ue4 + 0x40000000ULL,
+                qingqingliyuan::ValidateWorld(pid, recovered, ue4, ue4 + 0x40000000ULL,
                                     recoverCheck, sizeof(recoverCheck)))
             {
                 EMU_LOGI("objects-scan HIT(recover): %s | %s",
@@ -351,7 +351,7 @@ uintptr_t game_world()
         return world;
 
     char detail[256]{};
-    if (!jojo::ValidateWorld(game_pid, world, libUE4,
+    if (!qingqingliyuan::ValidateWorld(game_pid, world, libUE4,
                              libUE4 + 0x40000000ULL,
                              detail, sizeof(detail)))
     {
@@ -458,7 +458,7 @@ void init_game()
     }
 
     // 本赛季 GWorld 无静态偏移，World 解析优先级：
-    //   1) 已知/缓存 GWorld 槽（磁盘缓存 JoJo_gworld.txt 或 SDK 给出偏移时）
+    //   1) 已知/缓存 GWorld 槽（磁盘缓存 QingQingliyuan_gworld.txt 或 SDK 给出偏移时）
     //   2) FUObjectArray 枚举直接拿到的 UWorld*（g_worldDirect）
     //   3) 后台：GObjects 枚举 -> 失败再退模块全局槽扫描（都不依赖静态偏移）
     uintptr_t world = 0;
@@ -472,7 +472,7 @@ void init_game()
             &world,
             sizeof(world));
         if (worldRead && IsGamePointer(world) &&
-            jojo::ValidateWorld(pid, world, ue4, ue4 + 0x40000000ULL,
+            qingqingliyuan::ValidateWorld(pid, world, ue4, ue4 + 0x40000000ULL,
                                 worldDetail, sizeof(worldDetail)))
         {
             EMU_LOGI("GWorld 槽命中: off=0x%llX %s",
@@ -500,7 +500,7 @@ void init_game()
         const uintptr_t direct = g_worldDirect.load();
         if (direct != 0)
         {
-            if (jojo::ValidateWorld(pid, direct, ue4, ue4 + 0x40000000ULL,
+            if (qingqingliyuan::ValidateWorld(pid, direct, ue4, ue4 + 0x40000000ULL,
                                     worldDetail, sizeof(worldDetail)))
             {
                 world = direct;
@@ -528,7 +528,7 @@ void init_game()
                  backend);
 
         char nameCheck[256]{};
-        const bool gnamesOk = jojo::ValidateGNames(
+        const bool gnamesOk = qingqingliyuan::ValidateGNames(
             pid, ue4 + Offset::Module::GName, nameCheck, sizeof(nameCheck));
         EMU_LOGW("globals: GNames(0x%llX) %s -> %s; FUObjectArray(0x%llX)",
                  static_cast<unsigned long long>(ue4 + Offset::Module::GName),
@@ -555,7 +555,7 @@ void init_game()
     libtersafe = tersafe;
     GName = libUE4 + Offset::Module::GName;
     char nameCheck[256]{};
-    const bool gnamesOk = jojo::ValidateGNames(
+    const bool gnamesOk = qingqingliyuan::ValidateGNames(
         pid, GName, nameCheck, sizeof(nameCheck));
     EMU_LOGI("init_game OK: pid=%d world=0x%llX GName=0x%llX(%s) backend=%s",
              static_cast<int>(pid),
@@ -619,7 +619,7 @@ void DrawPlayer(ImDrawList *draw)
     // UDP 解密（大肥鱼粥 4.9 方式）：开启时每帧推进一次抓包/解密管线。
     // 与内存直读并存，互不影响；关闭时只在仍运行时停一次。
     {
-        jojo::udp::Pipeline &udp = jojo::udp::SharedPipeline();
+        qingqingliyuan::udp::Pipeline &udp = qingqingliyuan::udp::SharedPipeline();
         if (config.udp_decrypt)
             udp.Tick(game_pid, config.udp_backend);
         else if (udp.Running())
@@ -635,3 +635,4 @@ void DrawLoot(ImDrawList *draw)
         return;
     DFMLootEsp::Draw(draw);
 }
+

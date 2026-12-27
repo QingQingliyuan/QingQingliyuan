@@ -1,4 +1,4 @@
-// ============================================================================
+﻿// ============================================================================
 //  udp_pipeline.h —— UDP 解密管线（抓包 → 取密钥 → 解密 → 记录）
 //
 //  三种解密方式并列，互不替代：
@@ -31,7 +31,7 @@
 #include <mutex>
 #include <vector>
 
-namespace jojo::udp
+namespace qingqingliyuan::udp
 {
 
 enum class PipelineState
@@ -70,7 +70,7 @@ struct PipelineStats
     std::uint32_t last_stream = 0;
     std::uint32_t last_records = 0;
     KeySource key_source = KeySource::None;
-    jojo::twt::Stats capture{};
+    qingqingliyuan::twt::Stats capture{};
     bool capture_twt = false;           // 抓包后端：true=TwT，false=DFM 主 fd
     bool capture_bound = false;         // 是否 bind 到具体 socket
     std::int32_t capture_fd = -1;       // 绑定的游戏 UDP socket fd（-1=没找到）
@@ -137,9 +137,10 @@ private:
     int init_failures_ = 0;
     std::uint64_t next_init_tick_ = 0;
     bool init_disabled_ = false;
-    std::vector<jojo::twt::UdpCapPacket> read_buffer_;
+    std::vector<qingqingliyuan::twt::UdpCapPacket> read_buffer_;
 };
 
 Pipeline &SharedPipeline();
 
-} // namespace jojo::udp
+} // namespace qingqingliyuan::udp
+

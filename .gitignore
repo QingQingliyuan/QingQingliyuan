@@ -1,5 +1,5 @@
-obj/
-libs/arm64-v8a/JoJo
+﻿obj/
+libs/arm64-v8a/QingQingliyuan
 *.o
 *.log
 *.bak-*

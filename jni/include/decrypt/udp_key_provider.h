@@ -1,4 +1,4 @@
-// ============================================================================
+﻿// ============================================================================
 //  udp_key_provider.h —— UDP 解密密钥的运行时获取
 //
 //  样本事实（sub_4F9ED0 @0x4F9ED0 + sub_4CBFC8 的候选循环）：
@@ -24,7 +24,7 @@
 #include <string>
 #include <vector>
 
-namespace jojo::udp
+namespace qingqingliyuan::udp
 {
 
 struct KeyCandidate
@@ -130,4 +130,5 @@ private:
     KeySource source_ = KeySource::None;
 };
 
-} // namespace jojo::udp
+} // namespace qingqingliyuan::udp
+

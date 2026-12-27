@@ -1,4 +1,4 @@
-// ============================================================================
+﻿// ============================================================================
 //  udp_coordinate_table.h —— 把 UDP 解密出来的 0x40B 记录体解析成坐标表
 //
 //  这是「UDP 解密 → 看得见人」之间缺失的那一环。
@@ -31,7 +31,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace jojo::udp
+namespace qingqingliyuan::udp
 {
 
 struct CoordSample
@@ -104,4 +104,5 @@ private:
 
 CoordinateTable &SharedCoordinates();
 
-} // namespace jojo::udp
+} // namespace qingqingliyuan::udp
+

@@ -1,5 +1,5 @@
 ﻿// ============================================================================
-//  paradise_driver.cpp —— JoJo 驱动后端 DFM 实现草案
+//  paradise_driver.cpp —— QingQingliyuan 驱动后端 DFM 实现草案
 //
 //  对应头文件：paradise_driver.h（替换 jni/include/driver/driver.h）
 //  编译：与 paradise 版同一套 ndk-build 参数，仅需在 Android.mk 里换源文件。
@@ -54,9 +54,9 @@
 #endif
 
 #define DRIVER_LOGI(...) \
-    __android_log_print(ANDROID_LOG_INFO, "JoJo", __VA_ARGS__)
+    __android_log_print(ANDROID_LOG_INFO, "QingQingliyuan", __VA_ARGS__)
 #define DRIVER_LOGE(...) \
-    __android_log_print(ANDROID_LOG_ERROR, "JoJo", __VA_ARGS__)
+    __android_log_print(ANDROID_LOG_ERROR, "QingQingliyuan", __VA_ARGS__)
 
 // 单次 pwrite 上限：KO process_mem_rw_core@0x7aac 是 `cmp x25,#1,lsl#12`
 // 超过 0x1000 直接返回 -E2BIG(-7)，所以用户态必须切片。
@@ -196,7 +196,7 @@ void paradise_driver::ensure_connected()
     // 与 Paradise 版的行为差异：Paradise 版默认纯 C（因为它在本内核上必失败），
     // DFM 版默认**先试内核**，失败静默回退纯 C。
     int choice = 2;
-    const char *requestedMode = std::getenv("JOJO_DRIVER_MODE");
+    const char *requestedMode = std::getenv("QINGQINGLIYUAN_DRIVER_MODE");
     if (requestedMode != nullptr && *requestedMode != '\0')
     {
         const bool want_kernel =
@@ -692,7 +692,7 @@ bool paradise_driver::udp_capture_init(pid_t target_pid, uint32_t queue_bytes,
     }
 
     dfm_udp_scratch_.assign(
-        static_cast<size_t>(kDfmUdpReadMax) * sizeof(jojo::twt::UdpCapPacket), 0);
+        static_cast<size_t>(kDfmUdpReadMax) * sizeof(qingqingliyuan::twt::UdpCapPacket), 0);
     dfm_udp_enabled_ = true;
     dfm_udp_pid_ = target_pid;
     dfm_udp_bound_ = false;
@@ -714,12 +714,12 @@ bool paradise_driver::udp_capture_read(void *buffer, uint32_t max_records,
 
     if (twt_udp_enabled_)
     {
-        std::vector<jojo::twt::UdpCapPacket> packets;
+        std::vector<qingqingliyuan::twt::UdpCapPacket> packets;
         const size_t got = twt_udp_.Read(packets, max_records);
         if (got == 0)
             return true; // 空读不是错误：驱动这一拍没抓到包
         std::memcpy(buffer, packets.data(),
-                    got * sizeof(jojo::twt::UdpCapPacket));
+                    got * sizeof(qingqingliyuan::twt::UdpCapPacket));
         if (records_read)
             *records_read = static_cast<uint32_t>(got);
         return true;
@@ -820,12 +820,12 @@ bool paradise_driver::udp_capture_bind(pid_t target_pid, int target_fd)
     return true;
 }
 
-jojo::twt::Stats paradise_driver::udp_capture_stats() const
+qingqingliyuan::twt::Stats paradise_driver::udp_capture_stats() const
 {
     if (twt_udp_enabled_ || twt_udp_.GetStats().opened)
         return twt_udp_.GetStats();
 
-    jojo::twt::Stats stats{};
+    qingqingliyuan::twt::Stats stats{};
     stats.opened = dfm_udp_enabled_;
     stats.running = dfm_udp_enabled_;
     stats.exact_bound = dfm_udp_bound_;
@@ -1210,4 +1210,5 @@ bool paradise_driver::touch_destroy()
     // TODO(DFM 无对应命令): 触摸槽位随进程退出由内核回收，无需显式销毁
     return fd >= 0;
 }
+
 

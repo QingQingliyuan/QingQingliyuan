@@ -1,7 +1,7 @@
-JoJo 内核 · v13（无 World 兜底 + 扫描日志细化 + 指针范围对齐）
+QingQingliyuan 内核 · v13（无 World 兜底 + 扫描日志细化 + 指针范围对齐）
 =========================================================
 构建: 2026-12-13 00:18
-文件: JoJo_emu_20261213_0021
+文件: QingQingliyuan_emu_20261213_0021
 大小: 11594408 字节
 SHA256: 68af15ba623f6dd07cddc8b4cf75bf1c65b938d7f45e3e6768f282178f5f7114
 
@@ -43,4 +43,4 @@ v11/v12 保留
 3) 若一直失败：把 objects-scan summary / cand[i] / world-recover 三类行 + 一行 loop 发我，
    能直接判断是“没有活 World”还是“World 有但 Actor 链读不到”。
 
-默认仍不解密：解密只由你在「解密」页开启。日志 /sdcard/JoJo_emu.log，tag JoJoEmu。
+默认仍不解密：解密只由你在「解密」页开启。日志 /sdcard/QingQingliyuan_emu.log，tag QingQingliyuanEmu。

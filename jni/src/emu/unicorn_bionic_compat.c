@@ -1,8 +1,8 @@
-/*
+﻿/*
  * unicorn_bionic_compat.c
  *
  * libunicorn.a (prebuilt with NDK r28, minSdk >= 23) references two bionic
- * symbols that do not exist in the android-21 sysroot JoJo builds against:
+ * symbols that do not exist in the android-21 sysroot QingQingliyuan builds against:
  *
  *   - `stderr`      : exported as a real symbol only from API 23. Older bionic
  *                     exposes stdio through the legacy `__sF[]` FILE array.
@@ -29,3 +29,4 @@ size_t __fread_chk(void* dest, size_t dest_size, size_t size, size_t count,
     }
     return fread(dest, size, count, stream);
 }
+
