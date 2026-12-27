@@ -18,9 +18,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <cxxabi.h>
+#include <dirent.h>
 #include <exception>
+#include <fcntl.h>
+#include <linux/input.h>
+#include <sys/ioctl.h>
 #include <unistd.h>
 #include <unwind.h>
+#include <vector>
 
 #define QQLY_LOGI(...) \
     __android_log_print(ANDROID_LOG_INFO, "QingQingliyuan", __VA_ARGS__)
@@ -86,7 +91,123 @@ void TerminateHandler()
     }
     std::_Exit(3);
 }
+
+class VolumeKeyMonitor
+{
+public:
+    void Tick(bool enabled)
+    {
+        if (!enabled)
+        {
+            if (inited_)
+                CloseAll();
+            std::snprintf(status_, sizeof(status_), "未开启");
+            return;
+        }
+        if (!inited_)
+            Init();
+        if (fds_.empty())
+            return;
+
+        input_event ev{};
+        for (int fd : fds_)
+        {
+            while (::read(fd, &ev, sizeof(ev)) == static_cast<ssize_t>(sizeof(ev)))
+            {
+                if (ev.type == EV_KEY &&
+                    ev.value == 1 &&
+                    (ev.code == KEY_VOLUMEDOWN || ev.code == KEY_VOLUMEUP))
+                {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now - lastToggle_ >= std::chrono::milliseconds(220))
+                    {
+                        lastToggle_ = now;
+                        g_menu_collapsed = !g_menu_collapsed;
+                    }
+                }
+            }
+        }
+    }
+
+    void CloseAll()
+    {
+        for (int fd : fds_)
+        {
+            if (fd >= 0)
+                ::close(fd);
+        }
+        fds_.clear();
+        inited_ = false;
+    }
+
+    const char *Status() const { return status_; }
+
+private:
+    static bool HasKeyBit(const uint8_t *bits, int key)
+    {
+        return (bits[key / 8] & (1u << (key % 8))) != 0;
+    }
+
+    void Init()
+    {
+        inited_ = true;
+        fds_.clear();
+        DIR *dir = ::opendir("/dev/input");
+        if (!dir)
+        {
+            std::snprintf(status_, sizeof(status_), "[DFM]音量键输入初始化失败");
+            return;
+        }
+        while (dirent *ent = ::readdir(dir))
+        {
+            if (std::strncmp(ent->d_name, "event", 5) != 0)
+                continue;
+            char path[64]{};
+            std::snprintf(path, sizeof(path), "/dev/input/%s", ent->d_name);
+            const int fd = ::open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+            if (fd < 0)
+                continue;
+            uint8_t evBits[(EV_MAX + 7) / 8]{};
+            uint8_t keyBits[(KEY_MAX + 7) / 8]{};
+            if (::ioctl(fd, EVIOCGBIT(0, sizeof(evBits)), evBits) >= 0 &&
+                HasKeyBit(evBits, EV_KEY) &&
+                ::ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(keyBits)), keyBits) >= 0 &&
+                (HasKeyBit(keyBits, KEY_VOLUMEDOWN) || HasKeyBit(keyBits, KEY_VOLUMEUP)))
+            {
+                fds_.push_back(fd);
+            }
+            else
+            {
+                ::close(fd);
+            }
+        }
+        ::closedir(dir);
+
+        if (fds_.empty())
+            std::snprintf(status_, sizeof(status_), "[DFM]音量键输入初始化失败");
+        else
+            std::snprintf(status_, sizeof(status_), "已就绪 (%zu 个按键设备)", fds_.size());
+    }
+
+    bool inited_ = false;
+    std::vector<int> fds_;
+    std::chrono::steady_clock::time_point lastToggle_{};
+    char status_[64] = "未开启";
+};
+
+VolumeKeyMonitor g_volumeKeyMonitor;
+char g_activeRenderName[32] = "Unknown";
 } // namespace
+
+const char *volume_key_status()
+{
+    return g_volumeKeyMonitor.Status();
+}
+
+const char *active_render_name()
+{
+    return g_activeRenderName;
+}
 
 int main()
 {
@@ -269,14 +390,21 @@ int main()
             "QingQingliyuanOverlay",
             native_window_screen_x,
             native_window_screen_y,
-            false);
+            config.dfm_anti_screen_record);
         if (window != nullptr &&
             graphics->Init_Render(
                 window,
                 static_cast<float>(native_window_screen_x),
                 static_cast<float>(native_window_screen_y)))
         {
-            QQLY_LOGI("graphics initialized");
+            std::snprintf(
+                g_activeRenderName,
+                sizeof(g_activeRenderName),
+                "%s",
+                graphics->RenderName[0] != '\0' ? graphics->RenderName : "Unknown");
+            QQLY_LOGI("graphics initialized (%s, skipScreenshot=%d)",
+                      g_activeRenderName,
+                      config.dfm_anti_screen_record ? 1 : 0);
             return true;
         }
 
@@ -290,8 +418,15 @@ int main()
         return false;
     };
 
-    if (!initGraphics(GraphicsManager::VULKAN) &&
-        !initGraphics(GraphicsManager::OPENGL))
+    bool gfxReady = false;
+    if (config.dfm_render_api == 1)
+        gfxReady = initGraphics(GraphicsManager::VULKAN) || initGraphics(GraphicsManager::OPENGL);
+    else if (config.dfm_render_api == 2)
+        gfxReady = initGraphics(GraphicsManager::OPENGL) || initGraphics(GraphicsManager::VULKAN);
+    else
+        gfxReady = initGraphics(GraphicsManager::VULKAN) || initGraphics(GraphicsManager::OPENGL);
+
+    if (!gfxReady)
     {
         QQLY_LOGE("no graphics backend could create the overlay window");
         return 1;
@@ -358,6 +493,10 @@ int main()
 
         try
         {
+            g_volumeKeyMonitor.Tick(config.dfm_volume_key_toggle);
+            if (config.dfm_mirror_display)
+                android::ANativeWindowCreator::ProcessMirrorDisplay();
+
             emu::Tick(gameReady ? game_pid : 0,
                       gameReady ? libUE4 : 0);
             QingQingliyuanBreakpointDecrypt::Tick(
@@ -368,7 +507,8 @@ int main()
             Layout_tick_UI();
             DrawPlayer(ImGui::GetBackgroundDrawList());
             DrawLoot(ImGui::GetBackgroundDrawList());
-            DrawWatermark(ImGui::GetBackgroundDrawList());
+            if (config.dfm_overlay_hud)
+                DrawWatermark(ImGui::GetBackgroundDrawList());
             graphics->EndFrame();
         }
         catch (const std::exception &error)
@@ -424,6 +564,7 @@ int main()
         pacer.Wait();
     }
 
+    g_volumeKeyMonitor.CloseAll();
     QingQingliyuanBreakpointDecrypt::Reset();
     Touch::Close();
     if (graphics)

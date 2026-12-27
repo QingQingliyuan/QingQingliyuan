@@ -11,6 +11,7 @@
 #include "physx_los.h"
 #include "decrypt/coordinate_selection.h"
 #include "decrypt/breakpoint_decrypt.h"
+#include "decrypt/dfm_coordinate_mapping.h"
 #include "decrypt/udp_coordinate_table.h"
 #include "emu/emu_runtime.h"
 
@@ -508,6 +509,34 @@ namespace
         }
     }
 
+    std::string SpecialAiTag(const std::string &className, bool &isBoss)
+    {
+        isBoss = false;
+        if (className.find("Boss") != std::string::npos)
+        {
+            isBoss = true;
+            return "[Boss]";
+        }
+        if (className.find("ShielderLight") != std::string::npos)
+            return "[盾兵]";
+        if (className.find("Firebat") != std::string::npos)
+            return "[喷火]";
+        if (className.find("HeavyMachineGun") != std::string::npos)
+            return "[重机枪]";
+        if (className.find("Sniper") != std::string::npos)
+            return "[狙击]";
+        if (className.find("Shark") != std::string::npos)
+            return "[鲨鱼AI]";
+        if (className.find("Crocodile") != std::string::npos)
+            return "[鳄鱼AI]";
+        if (className.find("Maurice") != std::string::npos)
+            return "[莫里斯]";
+        if (className.find("SafeHouse") != std::string::npos ||
+            className.find("Range") != std::string::npos)
+            return "[靶场]";
+        return "";
+    }
+
     uintptr_t BotNameAddress(uintptr_t actor)
     {
         uintptr_t name =
@@ -900,13 +929,11 @@ namespace
             float ex = 0.0f, ey = 0.0f, ez = 0.0f;
             if (emu::TryReadCoordinate(root, ex, ey, ez))
             {
+                const float finalZ = ez + static_cast<float>(config.coordinate_compensation);
                 component = {};
                 component.Rotation.w = 1.0f;
                 component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
-                component.Translation = Vector3{
-                    ex,
-                    ey,
-                    ez + static_cast<float>(config.coordinate_compensation)};
+                component.Translation = Vector3{ex, ey, finalZ};
                 result.memoryFallback = true;
                 result.udp = true;
                 ++g_espStats.coordOk;
@@ -918,6 +945,14 @@ namespace
                 g_coordinateDiagnostics.lastX = ex;
                 g_coordinateDiagnostics.lastY = ey;
                 g_coordinateDiagnostics.lastZ = ez;
+                dfm::coord::SharedMapping().RecordExternalResult(
+                    actor, root, mesh,
+                    dfm::coord::CoordinateSource::EmuDecrypt,
+                    {ex, ey, finalZ},
+                    g_coordinateFrame,
+                    static_cast<std::uint64_t>(game_world()),
+                    config.dfm_region,
+                    config.dfm_coord_log);
                 return true;
             }
         }
@@ -926,24 +961,18 @@ namespace
         if (config.breakpoint_decrypt && rootPointerValid)
         {
             float bx = 0.0f, by = 0.0f, bz = 0.0f;
-            bool matchedMesh = false;
             bool hit = QingQingliyuanBreakpointDecrypt::TryReadCoordinate(root, bx, by, bz);
             if (!hit && actor != 0 && actor != root)
                 hit = QingQingliyuanBreakpointDecrypt::TryReadCoordinate(actor, bx, by, bz);
             if (!hit && mesh != 0 && mesh != root && mesh != actor)
-            {
                 hit = QingQingliyuanBreakpointDecrypt::TryReadCoordinate(mesh, bx, by, bz);
-                matchedMesh = hit;
-            }
             if (hit)
             {
+                const float finalZ = bz + static_cast<float>(config.coordinate_compensation);
                 component = {};
                 component.Rotation.w = 1.0f;
                 component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
-                component.Translation = Vector3{
-                    bx,
-                    by,
-                    bz + static_cast<float>(config.coordinate_compensation)};
+                component.Translation = Vector3{bx, by, finalZ};
                 result.memoryFallback = true;
                 result.udp = true;
                 ++g_espStats.coordOk;
@@ -955,41 +984,50 @@ namespace
                 g_coordinateDiagnostics.lastX = bx;
                 g_coordinateDiagnostics.lastY = by;
                 g_coordinateDiagnostics.lastZ = bz;
+                dfm::coord::SharedMapping().RecordExternalResult(
+                    actor, root, mesh,
+                    dfm::coord::CoordinateSource::BreakpointDecrypt,
+                    {bx, by, finalZ},
+                    g_coordinateFrame,
+                    static_cast<std::uint64_t>(game_world()),
+                    config.dfm_region,
+                    config.dfm_coord_log);
                 return true;
             }
         }
 
-        // 解密方式 = UDP 且「UDP 优先」时，先用解出来的坐标；
-        // 没命中（或未开优先）才走内存直读。
-        if (config.udp_decrypt && config.udp_priority)
+        // UDP 坐标读取（供 DFM 坐标映射或原有 UDP 优先路径使用）
+        float udpX = 0.0f, udpY = 0.0f, udpZ = 0.0f;
+        std::uint32_t udpMatchedId = 0;
+        const bool udpLookupHit =
+            config.udp_decrypt &&
+            qingqingliyuan::udp::SharedCoordinates().Lookup(
+                actor, udpX, udpY, udpZ, &udpMatchedId);
+
+        // 解密方式 = UDP 且「UDP 优先」（未开启 DFM 映射管线时走原直通路径）
+        if (!config.dfm_coord_mapping && config.udp_decrypt && config.udp_priority && udpLookupHit)
         {
-            float ux = 0.0f, uy = 0.0f, uz = 0.0f;
-            std::uint32_t matched = 0;
-            if (qingqingliyuan::udp::SharedCoordinates().Lookup(
-                    actor, ux, uy, uz, &matched))
-            {
-                component = {};
-                component.Rotation.w = 1.0f;
-                component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
-                component.Translation = Vector3{
-                    ux,
-                    uy,
-                    uz + static_cast<float>(config.coordinate_compensation)};
-                result.memoryFallback = true;
-                result.udp = true;
-                ++g_espStats.coordOk;
-                ++g_espStats.coordUdp;
-                ++g_coordinateDiagnostics.succeeded;
-                CountUnpackCoordinate();
-                ++g_udpCoordHits;
-                g_udpMatchedIds.insert(matched);
-                g_coordinateDiagnostics.lastSource =
-                    QingQingliyuanCoordinates::Source::Udp;
-                g_coordinateDiagnostics.lastX = ux;
-                g_coordinateDiagnostics.lastY = uy;
-                g_coordinateDiagnostics.lastZ = uz;
-                return true;
-            }
+            component = {};
+            component.Rotation.w = 1.0f;
+            component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
+            component.Translation = Vector3{
+                udpX,
+                udpY,
+                udpZ + static_cast<float>(config.coordinate_compensation)};
+            result.memoryFallback = true;
+            result.udp = true;
+            ++g_espStats.coordOk;
+            ++g_espStats.coordUdp;
+            ++g_coordinateDiagnostics.succeeded;
+            CountUnpackCoordinate();
+            ++g_udpCoordHits;
+            g_udpMatchedIds.insert(udpMatchedId);
+            g_coordinateDiagnostics.lastSource =
+                QingQingliyuanCoordinates::Source::Udp;
+            g_coordinateDiagnostics.lastX = udpX;
+            g_coordinateDiagnostics.lastY = udpY;
+            g_coordinateDiagnostics.lastZ = udpZ;
+            return true;
         }
 
         ++g_coordinateDiagnostics.mesh.attempted;
@@ -1121,11 +1159,12 @@ namespace
         // 坐标解密（候选矩阵）：加密账号的 A/B 状态位可能被改写，
         // 这里不再信任 flag，用「坐标本身合理 + 帧间连续」来挑选。
         // 只要该模式开启，就先走候选矩阵；挑不出再回落到标准选择。
-        if (config.coordinate_decrypt)
+        bool coordInterpValid = false;
+        Vector3 coordInterpPos{};
+        QingQingliyuanCoordinates::Source coordInterpSource =
+            QingQingliyuanCoordinates::Source::None;
+        if (config.coordinate_decrypt || config.dfm_coord_interpreter)
         {
-            Vector3 decrypted{};
-            QingQingliyuanCoordinates::Source decryptedSource =
-                QingQingliyuanCoordinates::Source::None;
             if (PickDecryptedCandidate(
                     actor,
                     snapshot,
@@ -1134,12 +1173,13 @@ namespace
                     rootTransformPositionOk,
                     rootTransform.Translation,
                     observer,
-                    decrypted,
-                    decryptedSource))
+                    coordInterpPos,
+                    coordInterpSource))
             {
+                coordInterpValid = true;
                 selected.valid = true;
-                selected.position = {decrypted.x, decrypted.y, decrypted.z};
-                selected.source = decryptedSource;
+                selected.position = {coordInterpPos.x, coordInterpPos.y, coordInterpPos.z};
+                selected.source = coordInterpSource;
             }
         }
         if (!selected.valid)
@@ -1161,60 +1201,214 @@ namespace
             }
         }
 
+        // 读取 AActor::ReplicatedMovement.Location（供 DFM 坐标映射管线与兜底共用）
+        Vector3 repPos{};
+        const bool repValid =
+            driver->read(actor + Offset::RepMovement::LocationAbs, &repPos, sizeof(repPos)) &&
+            IsFiniteVector(repPos) &&
+            IsWorldVector(repPos) &&
+            qingqingliyuan::babao::IsValidCoordinate({repPos.x, repPos.y, repPos.z});
+
+        if (config.dfm_coord_mapping)
+        {
+            dfm::coord::MappingInput mapIn{};
+            mapIn.actor = actor;
+            mapIn.root = root;
+            mapIn.mesh = mesh;
+            mapIn.observer = {observer.x, observer.y, observer.z};
+            mapIn.frameIndex = g_coordinateFrame;
+            mapIn.sessionId = static_cast<std::uint64_t>(game_world());
+            mapIn.regionCode = config.dfm_region;
+            mapIn.coordinateCompensation = static_cast<float>(config.coordinate_compensation);
+            mapIn.allowJumpSuppression = config.dfm_jump_suppress;
+            mapIn.allowLastGoodHold = config.dfm_last_good_hold;
+            mapIn.jumpThresholdCm = static_cast<float>(config.dfm_jump_threshold_cm);
+            mapIn.holdMaxFrames = static_cast<std::uint32_t>(config.dfm_hold_max_frames);
+            mapIn.sourcePriorityMode = config.dfm_coord_priority;
+            mapIn.enableCoordLog = config.dfm_coord_log;
+            mapIn.udpEnabled = config.udp_decrypt;
+            mapIn.udpRunningOk =
+                qingqingliyuan::udp::SharedPipeline().GetStats().state ==
+                qingqingliyuan::udp::PipelineState::Decoding;
+            mapIn.coordInterpEnabled =
+                config.coordinate_decrypt || config.dfm_coord_interpreter;
+
+            if (udpLookupHit && (config.udp_priority || config.dfm_coord_priority == 3))
+            {
+                mapIn.udpInterpreter = {true, {udpX, udpY, udpZ}, false};
+            }
+            if (coordInterpValid)
+            {
+                mapIn.coordInterpreter = {
+                    true, {coordInterpPos.x, coordInterpPos.y, coordInterpPos.z}, false};
+            }
+            else if (selected.valid &&
+                     (selected.source == QingQingliyuanCoordinates::Source::CandidateA ||
+                      selected.source == QingQingliyuanCoordinates::Source::CandidateB))
+            {
+                mapIn.coordInterpreter = {
+                    true,
+                    {selected.position.x, selected.position.y, selected.position.z},
+                    false};
+            }
+            if (repValid)
+            {
+                mapIn.replicatedMovement = {true, {repPos.x, repPos.y, repPos.z}, false};
+            }
+            if (rootTranslationOk)
+            {
+                mapIn.rootComponent = {
+                    true,
+                    {rootTransform.Translation.x,
+                     rootTransform.Translation.y,
+                     rootTransform.Translation.z},
+                    rootTransformBasisOk};
+            }
+            if (meshTranslationOk)
+            {
+                mapIn.meshComponent = {
+                    true,
+                    {component.Translation.x,
+                     component.Translation.y,
+                     component.Translation.z},
+                    meshTransformOk};
+            }
+
+            dfm::coord::MappingResult mapped =
+                dfm::coord::SharedMapping().Resolve(mapIn);
+            // 若优先级模式没选中但未走 UDP 优先的 UDP 坐标有效，按配置兜底一次
+            if (!mapped.valid && udpLookupHit)
+            {
+                mapIn.udpInterpreter = {true, {udpX, udpY, udpZ}, false};
+                mapped = dfm::coord::SharedMapping().Resolve(mapIn);
+            }
+
+            if (!mapped.valid)
+            {
+                ++g_espStats.coordFail;
+                if ((snapshot.candidateARead &&
+                     !qingqingliyuan::babao::IsCandidateAStatusValid(snapshot.candidateA)) ||
+                    (snapshot.candidateBRead &&
+                     !qingqingliyuan::babao::IsValidCoordinate(snapshot.candidateB)) ||
+                    !rootPointerValid)
+                {
+                    ++g_espStats.coordSuspect;
+                }
+                ++g_coordinateDiagnostics.failed;
+                return false;
+            }
+
+            component.Translation = Vector3{
+                mapped.position.x,
+                mapped.position.y,
+                mapped.position.z};
+            if (config.udp_decrypt &&
+                mapped.source != dfm::coord::CoordinateSource::DfmUdpInterpreter)
+            {
+                qingqingliyuan::udp::SharedCoordinates().Associate(
+                    actor,
+                    component.Translation.x,
+                    component.Translation.y,
+                    component.Translation.z,
+                    400.0f);
+            }
+
+            const bool isMeshOrRoot =
+                mapped.source == dfm::coord::CoordinateSource::MeshComponentToWorld ||
+                mapped.source == dfm::coord::CoordinateSource::RootComponent;
+            result.memoryFallback =
+                mapped.source != dfm::coord::CoordinateSource::MeshComponentToWorld;
+            result.udp = !meshTransformOk && !isMeshOrRoot;
+
+            g_lastActorPositions[actor] = {component.Translation, g_coordinateFrame};
+            ++g_espStats.coordOk;
+            ++g_coordinateDiagnostics.succeeded;
+            CountUnpackCoordinate();
+
+            switch (mapped.source)
+            {
+            case dfm::coord::CoordinateSource::DfmUdpInterpreter:
+                ++g_espStats.coordUdp;
+                if (udpLookupHit)
+                {
+                    ++g_udpCoordHits;
+                    g_udpMatchedIds.insert(udpMatchedId);
+                }
+                g_coordinateDiagnostics.lastSource = QingQingliyuanCoordinates::Source::Udp;
+                break;
+            case dfm::coord::CoordinateSource::CoordinateDfmInterpreter:
+                ++g_espStats.coordB;
+                g_coordinateDiagnostics.lastSource =
+                    coordInterpSource != QingQingliyuanCoordinates::Source::None
+                        ? coordInterpSource
+                        : QingQingliyuanCoordinates::Source::CandidateB;
+                ++g_coordinateDiagnostics.candidateB.selected;
+                break;
+            case dfm::coord::CoordinateSource::RootComponent:
+                ++g_espStats.coordRoot;
+                g_coordinateDiagnostics.lastSource = QingQingliyuanCoordinates::Source::Root;
+                ++g_coordinateDiagnostics.root.selected;
+                break;
+            case dfm::coord::CoordinateSource::MeshComponentToWorld:
+                ++g_espStats.coordMesh;
+                g_coordinateDiagnostics.lastSource = QingQingliyuanCoordinates::Source::Mesh;
+                ++g_coordinateDiagnostics.mesh.selected;
+                break;
+            case dfm::coord::CoordinateSource::ReplicatedMovement:
+            case dfm::coord::CoordinateSource::LastGoodHold:
+            default:
+                g_coordinateDiagnostics.lastSource = QingQingliyuanCoordinates::Source::None;
+                break;
+            }
+            g_coordinateDiagnostics.lastX = mapped.position.x;
+            g_coordinateDiagnostics.lastY = mapped.position.y;
+            g_coordinateDiagnostics.lastZ = mapped.position.z;
+            return true;
+        }
+
         if (!selected.valid)
         {
             // UDP 解密兜底：内存候选全废时，用解出来的坐标表按 actor 命中。
-            if (config.udp_decrypt)
+            if (udpLookupHit)
             {
-                float ux = 0.0f, uy = 0.0f, uz = 0.0f;
-                std::uint32_t matched = 0;
-                if (qingqingliyuan::udp::SharedCoordinates().Lookup(
-                        actor, ux, uy, uz, &matched))
-                {
-                    component.Translation = Vector3{
-                        ux,
-                        uy,
-                        uz + static_cast<float>(config.coordinate_compensation)};
-                    result.memoryFallback = true;
-                    result.udp = true;
-                    ++g_espStats.coordOk;
-                    ++g_espStats.coordUdp;
-                    ++g_coordinateDiagnostics.succeeded;
-                    CountUnpackCoordinate();
-                    ++g_udpCoordHits;
-                    g_udpMatchedIds.insert(matched);
-                    g_coordinateDiagnostics.lastSource =
-                        QingQingliyuanCoordinates::Source::Udp;
-                    g_coordinateDiagnostics.lastX = ux;
-                    g_coordinateDiagnostics.lastY = uy;
-                    g_coordinateDiagnostics.lastZ = uz;
-                    return true;
-                }
+                component.Translation = Vector3{
+                    udpX,
+                    udpY,
+                    udpZ + static_cast<float>(config.coordinate_compensation)};
+                result.memoryFallback = true;
+                result.udp = true;
+                ++g_espStats.coordOk;
+                ++g_espStats.coordUdp;
+                ++g_coordinateDiagnostics.succeeded;
+                CountUnpackCoordinate();
+                ++g_udpCoordHits;
+                g_udpMatchedIds.insert(udpMatchedId);
+                g_coordinateDiagnostics.lastSource =
+                    QingQingliyuanCoordinates::Source::Udp;
+                g_coordinateDiagnostics.lastX = udpX;
+                g_coordinateDiagnostics.lastY = udpY;
+                g_coordinateDiagnostics.lastZ = udpZ;
+                return true;
             }
             // 备用坐标源：AActor::ReplicatedMovement.Location。远端真人的
             // 权威位置通常在这里；即使 ComponentToWorld 被加密/改写，它仍可能可用。
+            if (repValid)
             {
-                Vector3 rep{};
-                if (driver->read(actor + Offset::RepMovement::LocationAbs, &rep, sizeof(rep)) &&
-                    IsFiniteVector(rep) &&
-                    (rep.x != 0.0f || rep.y != 0.0f || rep.z != 0.0f))
-                {
-                    component.Translation = Vector3{
-                        rep.x,
-                        rep.y,
-                        rep.z + static_cast<float>(config.coordinate_compensation)};
-                    result.memoryFallback = true;
-                    result.udp = true;
-                    ++g_espStats.coordOk;
-                    ++g_coordinateDiagnostics.succeeded;
-                    CountUnpackCoordinate();
-                    g_coordinateDiagnostics.lastSource =
-                        QingQingliyuanCoordinates::Source::None;
-                    g_coordinateDiagnostics.lastX = rep.x;
-                    g_coordinateDiagnostics.lastY = rep.y;
-                    g_coordinateDiagnostics.lastZ = rep.z;
-                    return true;
-                }
+                component.Translation = Vector3{
+                    repPos.x,
+                    repPos.y,
+                    repPos.z + static_cast<float>(config.coordinate_compensation)};
+                result.memoryFallback = true;
+                result.udp = true;
+                ++g_espStats.coordOk;
+                ++g_coordinateDiagnostics.succeeded;
+                CountUnpackCoordinate();
+                g_coordinateDiagnostics.lastSource =
+                    QingQingliyuanCoordinates::Source::None;
+                g_coordinateDiagnostics.lastX = repPos.x;
+                g_coordinateDiagnostics.lastY = repPos.y;
+                g_coordinateDiagnostics.lastZ = repPos.z;
+                return true;
             }
             ++g_espStats.coordFail;
             if ((snapshot.candidateARead &&
@@ -1451,15 +1645,23 @@ namespace
 
         if (config.ignore_bot && player.isBot)
             return false;
-        player.color = player.isBot ? kBotColor : kPlayerColor;
+        bool isBossAi = false;
+        const std::string aiTag = SpecialAiTag(actorRecord.className, isBossAi);
+        if (config.dfm_boss_ai_highlight && isBossAi)
+            player.color = 0xFF00A5FF; // 橙金高亮 Boss AI
+        else
+            player.color = player.isBot ? kBotColor : kPlayerColor;
 
         if (player.isBot && !IsPointer(player.playerState))
         {
             uintptr_t name = BotNameAddress(actor);
-            player.name =
+            std::string baseName =
                 name
                     ? DFMEspRuntime::ReadUtf16(name, 32)
                     : "人机";
+            player.name = (config.identity && !aiTag.empty())
+                ? (aiTag + " " + baseName)
+                : baseName;
         }
         else
         {
@@ -1644,6 +1846,21 @@ namespace
             y -= lineHeight;
             DrawCenteredText(draw, ImVec2(x, y), player.name);
         }
+        if (config.avatar)
+        {
+            const float radius = std::clamp(
+                static_cast<float>(config.avatar_size) * 0.45f, 6.0f, 36.0f);
+            const ImVec2 badgeCenter(x, y - lineHeight * 0.6f - radius);
+            draw->AddCircleFilled(badgeCenter, radius, 0xCC191D26);
+            draw->AddCircle(badgeCenter, radius, player.color, 0, 1.5f);
+            char badgeText[8]{};
+            if (player.isBot)
+                std::snprintf(badgeText, sizeof(badgeText), "AI");
+            else
+                std::snprintf(badgeText, sizeof(badgeText), "%d", player.team);
+            DrawCenteredText(draw, ImVec2(badgeCenter.x, badgeCenter.y - 8.0f), badgeText, player.color);
+            y -= (radius * 2.0f + 4.0f);
+        }
         if (config.equipment && !player.isBot)
         {
             const ImVec2 equipmentAnchor(
@@ -1779,27 +1996,49 @@ namespace
         if (player.maxHealth <= 0.0f)
             return;
 
-        float span = PlayerSpan(player, 1.3f);
-        float height = span * 2.0f;
-        const ImVec2 &feet = player.bones.screen[Pelvis];
-        float x = feet.x - span * 0.65f - 9.0f;
-        float y = feet.y - span;
-
-        draw->AddRectFilled(
-            ImVec2(x, y),
-            ImVec2(x + 4.0f, y + height),
-            kHealthBackground);
-
         float ratio =
             std::clamp(
                 player.health / player.maxHealth,
                 0.0f,
                 1.0f);
-        float filled = height * ratio;
-        draw->AddRectFilled(
-            ImVec2(x, y + height - filled),
-            ImVec2(x + 4.0f, y + height),
-            kVisibleColor);
+
+        if (config.health_bar)
+        {
+            float span = PlayerSpan(player, 1.3f);
+            float height = span * 2.0f;
+            const ImVec2 &feet = player.bones.screen[Pelvis];
+            float x = feet.x - span * 0.65f - 9.0f;
+            float y = feet.y - span;
+
+            draw->AddRectFilled(
+                ImVec2(x, y),
+                ImVec2(x + 4.0f, y + height),
+                kHealthBackground);
+
+            float filled = height * ratio;
+            draw->AddRectFilled(
+                ImVec2(x, y + height - filled),
+                ImVec2(x + 4.0f, y + height),
+                kVisibleColor);
+        }
+
+        if (config.health_ring)
+        {
+            const ImVec2 center = player.bones.screen[Head];
+            const float radius = std::clamp(
+                std::fabs(player.bones.screen[Head].y - player.bones.screen[Neck].y) * 1.45f,
+                8.0f, 32.0f);
+            constexpr float kPi = 3.14159265f;
+            draw->AddCircle(center, radius, kHealthBackground, 24, 2.5f);
+            draw->PathClear();
+            draw->PathArcTo(
+                center,
+                radius,
+                -kPi * 0.5f,
+                -kPi * 0.5f + 2.0f * kPi * ratio,
+                24);
+            draw->PathStroke(kVisibleColor, 0, 2.5f);
+        }
     }
 
     void DrawOffscreenArrow(
@@ -2291,6 +2530,7 @@ namespace DFMPlayerEsp
     {
         DFMAimbot::Reset();
         dfm::visibility::Reset();
+        dfm::coord::SharedMapping().Reset();
         g_espStats = {};
         QingQingliyuanCoordinates::ResetDiagnostics();
         g_udpMatchedIds.clear();
@@ -2304,6 +2544,7 @@ namespace DFMPlayerEsp
     {
         DFMAimbot::Shutdown();
         dfm::visibility::Reset();
+        dfm::coord::SharedMapping().Reset();
         g_espStats = {};
         QingQingliyuanCoordinates::ResetDiagnostics();
         g_lastActorPositions.clear();
@@ -2356,6 +2597,17 @@ namespace DFMPlayerEsp
         // UDP 解密结果 → 坐标表（每帧一次，与相机帧是否建立无关）
         g_udpMatchedIds.clear();
         PollUdpCoords();
+
+        {
+            const auto udpStats = qingqingliyuan::udp::SharedPipeline().GetStats();
+            dfm::coord::SharedMapping().BeginFrame(
+                g_coordinateFrame,
+                static_cast<std::uint64_t>(game_world()),
+                config.dfm_region,
+                config.udp_decrypt,
+                udpStats.state == qingqingliyuan::udp::PipelineState::Decoding,
+                config.coordinate_decrypt || config.dfm_coord_interpreter);
+        }
 
         // 模型构建不依赖相机帧是否已经建立，避免相机偏移异常时模型永远不启动。
         const bool modelRequested =
@@ -2482,7 +2734,8 @@ namespace DFMPlayerEsp
 
 
         std::vector<DFMAimbot::Candidate> aimCandidates;
-        if (config.aimbot)
+        const bool aimEnabled = config.aimbot && config.dfm_run_mode != 0;
+        if (aimEnabled)
         {
             aimCandidates.reserve(players.size());
             for (size_t playerIndex = 0;
@@ -2688,9 +2941,9 @@ namespace DFMPlayerEsp
 
         DFMAimbot::Update(
             &frame,
-            aimCandidates.data(),
-            aimCandidates.size(),
-            selectedIndex,
+            aimEnabled ? aimCandidates.data() : nullptr,
+            aimEnabled ? aimCandidates.size() : 0,
+            aimEnabled ? selectedIndex : DFMAimbot::kNoCandidate,
             draw);
     }
 }

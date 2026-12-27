@@ -11,6 +11,7 @@
 #include <sys/types.h>
 
 extern bool running_flag;
+extern bool g_menu_collapsed;
 extern std::unique_ptr<AndroidImgui> graphics;
 extern ANativeWindow *window;
 extern android::ANativeWindowCreator::DisplayInfo displayInfo;
@@ -37,6 +38,10 @@ void init_game();
 bool validate_game_target();
 const char *game_runtime_status();
 void refresh_game_backend_status();
+const char *active_region_label();
+const char *active_region_slug();
+const char *volume_key_status();
+const char *active_render_name();
 void DrawPlayer(ImDrawList *draw);
 void DrawLoot(ImDrawList *draw);
 void DrawWatermark(ImDrawList *draw);

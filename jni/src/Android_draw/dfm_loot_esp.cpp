@@ -10,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -268,15 +269,21 @@ namespace
         switch (boxId)
         {
         case 0x398:
+            if (!config.safe_box)
+                return false;
             record.text = "保险箱";
             break;
         case 0x3A9:
             record.text = "服务器";
             break;
         case 0x3AF:
+            if (!config.air_box)
+                return false;
             record.text = "航空箱";
             break;
         case 0x3B6:
+            if (!config.safe_box)
+                return false;
             record.text = "小保险";
             break;
         default:
@@ -356,12 +363,29 @@ namespace
                 price = value;
         }
 
-        if (price < static_cast<float>(config.item_price))
+        const bool isKeycard =
+            item->name != nullptr &&
+            (std::strstr(item->name, "门卡") != nullptr ||
+             std::strstr(item->name, "房卡") != nullptr ||
+             std::strstr(item->name, "钥匙") != nullptr);
+        if (isKeycard && !config.dfm_keycard)
             return false;
 
-        record.color = DFMLootEsp::ItemTierColor(item->tier);
+        const bool isVoucher =
+            item->name != nullptr &&
+            std::strstr(item->name, "券") != nullptr;
+        if (isVoucher && !config.loot_voucher)
+            return false;
+
+        if (!isKeycard && price < static_cast<float>(config.item_price))
+            return false;
+
+        record.color = isKeycard
+            ? 0xFFFF60FF
+            : DFMLootEsp::ItemTierColor(item->tier);
 
         record.text =
+            std::string(isKeycard ? "[门卡] " : "") +
             std::string(item->name) +
             "(" +
             std::to_string(static_cast<int>(price)) +
@@ -403,7 +427,7 @@ namespace
         else if (actorRecord.className.find("BP_Interactor_CodedLock") !=
             std::string::npos)
         {
-            if (!PreparePasswordDoor(actor, record))
+            if (!config.password_door || !PreparePasswordDoor(actor, record))
                 return false;
             isDevice = true;
         }
