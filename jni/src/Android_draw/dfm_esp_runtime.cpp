@@ -417,6 +417,68 @@ namespace
         return false;
     }
 
+    float NormalizeAngle180(float angle)
+    {
+        if (!std::isfinite(angle))
+            return angle;
+        angle = std::fmod(angle, 360.0f);
+        if (angle > 180.0f)
+            angle -= 360.0f;
+        else if (angle < -180.0f)
+            angle += 360.0f;
+        return angle;
+    }
+
+    float AngleDeltaDeg(float a, float b)
+    {
+        float delta = std::fabs(NormalizeAngle180(a) - NormalizeAngle180(b));
+        if (delta > 180.0f)
+            delta = 360.0f - delta;
+        return delta;
+    }
+
+    bool TryReadControlRotation(uintptr_t controller, FRotator &out)
+    {
+        if (!DFMEspRuntime::IsPointer(controller))
+            return false;
+        static constexpr uint32_t kControlOffsets[] = {
+            Offset::Controller::ControlRotation, 0x3E0, 0x3D0, 0x3E8};
+        for (uint32_t offset : kControlOffsets)
+        {
+            FRotator probe{};
+            if (!driver->read(controller + offset, &probe, sizeof(probe)))
+                continue;
+            if (!std::isfinite(probe.Pitch) ||
+                !std::isfinite(probe.Yaw) ||
+                !std::isfinite(probe.Roll))
+                continue;
+            if (std::fabs(probe.Pitch) > 720.0f ||
+                std::fabs(probe.Yaw) > 720.0f ||
+                std::fabs(probe.Roll) > 720.0f)
+                continue;
+            // UE ControlRotation 按 [0, 360) 存储：向下俯视时 Pitch 为 271°~359.9°。
+            // 必须先归一化到 [-180, 180] 再做范围校验，避免 Pitch<0 时跳过 0x3D8。
+            const float pitch = NormalizeAngle180(probe.Pitch);
+            const float yaw = NormalizeAngle180(probe.Yaw);
+            const float roll = NormalizeAngle180(probe.Roll);
+            if (std::fabs(pitch) > 89.9f || std::fabs(roll) > 90.0f)
+                continue;
+            if (pitch == 0.0f && yaw == 0.0f)
+                continue;
+            // 0x3E0 位于 0x3D8(ControlRotation).Roll 上且后接 0；
+            // 禁止非主偏移把残余 Roll 当成 (Pitch≈0, Yaw=0) 的有效瞄准角。
+            if (offset != Offset::Controller::ControlRotation &&
+                std::fabs(yaw) < 0.01f &&
+                std::fabs(pitch) < 5.0f)
+                continue;
+            out.Pitch = pitch;
+            out.Yaw = yaw;
+            out.Roll = roll;
+            return true;
+        }
+        return false;
+    }
+
     // 相机 POV 全部失效时，用本地 Pawn 合成视角：
     //   位置 = Pawn 世界坐标 + 眼高
     //   旋转 = ControlRotation 候选 → Pawn ViewYaw/ViewPitch
@@ -446,8 +508,6 @@ namespace
         FRotator rotation{};
         const char *source = "none";
         bool haveRotation = false;
-        static const uint32_t kControlRotationOffsets[] = {
-            0x3D8, 0x3E0, 0x3D0, 0x3E8};
         // v23 P2: ControlRotation 帧间一致性。
         // 真机日志：0x3D8 会间歇性读到垃圾（yaw 在 214.8 / 98.2 / 0 之间乱跳），
         // yaw=0 的合成视角会把所有实体投到屏幕正前方 —— 这就是
@@ -465,34 +525,19 @@ namespace
             s_lastCtrlController = controller;
             s_pendingCount = 0;
         }
-        for (uint32_t offset : kControlRotationOffsets)
+        FRotator probe{};
+        if (TryReadControlRotation(controller, probe))
         {
-            FRotator probe{};
-            if (!driver->read(controller + offset, &probe, sizeof(probe)))
-                continue;
-            if (!std::isfinite(probe.Pitch) ||
-                !std::isfinite(probe.Yaw) ||
-                !std::isfinite(probe.Roll))
-                continue;
-            if (std::fabs(probe.Pitch) > 89.0f ||
-                std::fabs(probe.Yaw) > 720.0f ||
-                std::fabs(probe.Roll) > 90.0f)
-                continue;
-            if (probe.Pitch == 0.0f && probe.Yaw == 0.0f &&
-                probe.Roll == 0.0f)
-                continue;
+            bool accepted = true;
             if (s_hasLastCtrl)
             {
-                float dYaw = std::fabs(probe.Yaw - s_lastCtrl.Yaw);
-                if (dYaw > 180.0f)
-                    dYaw = 360.0f - dYaw;
-                const float dPitch =
-                    std::fabs(probe.Pitch - s_lastCtrl.Pitch);
+                const float dYaw = AngleDeltaDeg(probe.Yaw, s_lastCtrl.Yaw);
+                const float dPitch = AngleDeltaDeg(probe.Pitch, s_lastCtrl.Pitch);
                 if (dYaw > 60.0f && dPitch < 30.0f)
                 {
                     // 只跳 yaw 不跳 pitch：单帧垃圾，要求连续两帧同值。
                     if (s_pendingCount > 0 &&
-                        std::fabs(probe.Yaw - s_pendingYaw) < 10.0f)
+                        AngleDeltaDeg(probe.Yaw, s_pendingYaw) < 10.0f)
                     {
                         ++s_pendingCount;
                     }
@@ -502,14 +547,16 @@ namespace
                         s_pendingCount = 1;
                     }
                     if (s_pendingCount < 2)
-                        continue;
+                        accepted = false;
                 }
             }
-            s_pendingCount = 0;
-            rotation = probe;
-            source = "ctrl";
-            haveRotation = true;
-            break;
+            if (accepted)
+            {
+                s_pendingCount = 0;
+                rotation = probe;
+                source = "ctrl";
+                haveRotation = true;
+            }
         }
         if (haveRotation)
         {
@@ -518,21 +565,26 @@ namespace
         }
         if (!haveRotation)
         {
-            const float yaw =
+            const float rawYaw =
                 driver->read<float>(pawn + Offset::Actor::ViewYaw);
-            const float pitch =
+            const float rawPitch =
                 driver->read<float>(pawn + Offset::Actor::ViewPitch);
-            if (std::isfinite(yaw) && std::isfinite(pitch) &&
-                std::fabs(yaw) <= 720.0f && std::fabs(pitch) <= 89.0f &&
-                !(yaw == 0.0f && pitch == 0.0f))
+            if (std::isfinite(rawYaw) && std::isfinite(rawPitch) &&
+                std::fabs(rawYaw) <= 720.0f && std::fabs(rawPitch) <= 720.0f)
             {
-                rotation.Pitch = pitch;
-                rotation.Yaw = yaw;
-                rotation.Roll = 0.0f;
-                source = "view";
-                haveRotation = true;
-                s_lastCtrl = rotation;
-                s_hasLastCtrl = true;
+                const float yaw = NormalizeAngle180(rawYaw);
+                const float pitch = NormalizeAngle180(rawPitch);
+                if (std::fabs(pitch) <= 89.9f &&
+                    !(yaw == 0.0f && pitch == 0.0f))
+                {
+                    rotation.Pitch = pitch;
+                    rotation.Yaw = yaw;
+                    rotation.Roll = 0.0f;
+                    source = "view";
+                    haveRotation = true;
+                    s_lastCtrl = rotation;
+                    s_hasLastCtrl = true;
+                }
             }
         }
         // v23: 全部候选都失败时沿用上一帧的有效旋转，绝不拿 yaw=0 去投影。
@@ -621,8 +673,14 @@ namespace
             !std::isfinite(rotation.Yaw) ||
             !std::isfinite(rotation.Roll))
             return false;
-        if (std::fabs(rotation.Pitch) > 89.0f ||
+        if (std::fabs(rotation.Pitch) > 720.0f ||
             std::fabs(rotation.Yaw) > 720.0f ||
+            std::fabs(rotation.Roll) > 720.0f)
+            return false;
+        rotation.Pitch = NormalizeAngle180(rotation.Pitch);
+        rotation.Yaw = NormalizeAngle180(rotation.Yaw);
+        rotation.Roll = NormalizeAngle180(rotation.Roll);
+        if (std::fabs(rotation.Pitch) > 89.9f ||
             std::fabs(rotation.Roll) > 90.0f)
             return false;
         if (!(fov > 20.0f && fov < 140.0f))
@@ -1131,75 +1189,48 @@ namespace
             }
 
             // 旋转一致性：ControlRotation 是玩家的瞄准方向，相机必须跟着它。
-            float controlYaw = 0.0f;
-            float controlPitch = 0.0f;
-            bool haveControl = false;
-            if (DFMEspRuntime::IsPointer(frame.controller))
-            {
-                static const uint32_t kControlOffsets[] = {
-                    0x3D8, 0x3E0, 0x3D0, 0x3E8};
-                for (uint32_t offset : kControlOffsets)
-                {
-                    FRotator probe{};
-                    if (!driver->read(frame.controller + offset,
-                                      &probe, sizeof(probe)))
-                        continue;
-                    if (!std::isfinite(probe.Pitch) ||
-                        !std::isfinite(probe.Yaw) ||
-                        !std::isfinite(probe.Roll))
-                        continue;
-                    if (std::fabs(probe.Pitch) > 89.0f ||
-                        std::fabs(probe.Yaw) > 720.0f)
-                        continue;
-                    if (probe.Pitch == 0.0f && probe.Yaw == 0.0f)
-                        continue;
-                    controlYaw = probe.Yaw;
-                    controlPitch = probe.Pitch;
-                    haveControl = true;
-                    break;
-                }
-            }
+            FRotator controlRot{};
+            const bool haveControl =
+                TryReadControlRotation(frame.controller, controlRot);
+            const float controlYaw = haveControl ? controlRot.Yaw : 0.0f;
+            const float controlPitch = haveControl ? controlRot.Pitch : 0.0f;
             if (plausible && haveControl)
             {
-                float dYaw = std::fabs(view.Rotation.Yaw - controlYaw);
-                if (dYaw > 180.0f)
-                    dYaw = 360.0f - dYaw;
+                const float dYaw = AngleDeltaDeg(view.Rotation.Yaw, controlYaw);
                 const float dPitch =
-                    std::fabs(view.Rotation.Pitch - controlPitch);
+                    AngleDeltaDeg(view.Rotation.Pitch, controlPitch);
                 if (dYaw > 30.0f || dPitch > 30.0f)
                     plausible = false;
             }
             // 读不到 ControlRotation 时的兜底判据：
             // 允许快速甩枪（连续两帧落在同一新朝向即采信），只过滤单帧毛刺，
             // 避免剧烈转身后 s_lastPov 不更新而长期锁死在 synthetic(hold)。
+            static MinimalViewInfo s_lastPov{};
+            static bool s_hasLastPov = false;
+            static MinimalViewInfo s_pendingPov{};
+            static bool s_hasPendingPov = false;
             if (plausible && !haveControl)
             {
-                static MinimalViewInfo s_lastPov{};
-                static bool s_hasLastPov = false;
-                static MinimalViewInfo s_pendingPov{};
-                static bool s_hasPendingPov = false;
                 if (s_hasLastPov)
                 {
                     const float dLoc =
                         std::fabs(view.Location.x - s_lastPov.Location.x) +
                         std::fabs(view.Location.y - s_lastPov.Location.y) +
                         std::fabs(view.Location.z - s_lastPov.Location.z);
-                    float dYaw = std::fabs(view.Rotation.Yaw -
-                                           s_lastPov.Rotation.Yaw);
-                    if (dYaw > 180.0f)
-                        dYaw = 360.0f - dYaw;
-                    const float dPitch =
-                        std::fabs(view.Rotation.Pitch -
-                                  s_lastPov.Rotation.Pitch);
+                    const float dYaw =
+                        AngleDeltaDeg(view.Rotation.Yaw, s_lastPov.Rotation.Yaw);
+                    const float dPitch = AngleDeltaDeg(
+                        view.Rotation.Pitch, s_lastPov.Rotation.Pitch);
                     if (dLoc < 600.0f && (dYaw > 20.0f || dPitch > 20.0f))
                     {
                         bool pendingMatches = false;
                         if (s_hasPendingPov)
                         {
-                            float pYaw = std::fabs(view.Rotation.Yaw - s_pendingPov.Rotation.Yaw);
-                            if (pYaw > 180.0f)
-                                pYaw = 360.0f - pYaw;
-                            const float pPitch = std::fabs(view.Rotation.Pitch - s_pendingPov.Rotation.Pitch);
+                            const float pYaw = AngleDeltaDeg(
+                                view.Rotation.Yaw, s_pendingPov.Rotation.Yaw);
+                            const float pPitch = AngleDeltaDeg(
+                                view.Rotation.Pitch,
+                                s_pendingPov.Rotation.Pitch);
                             pendingMatches = (pYaw < 25.0f && pPitch < 25.0f);
                         }
                         if (pendingMatches)
@@ -1218,11 +1249,13 @@ namespace
                         s_hasPendingPov = false;
                     }
                 }
-                if (plausible)
-                {
-                    s_lastPov = view;
-                    s_hasLastPov = true;
-                }
+            }
+            if (plausible)
+            {
+                s_lastPov = view;
+                s_hasLastPov = true;
+                if (haveControl)
+                    s_hasPendingPov = false;
             }
 
             static long long lastCamLog = -1;
