@@ -1,7 +1,8 @@
-// v40: 断点解密（decrypt_method=4）运行时。
-// 流程：解析 libUE4 +0x200beb60 运行时解密函数 + 热函数自检探针(+0x102D20AC) ->
-//       TwT 硬件执行断点(BP_INST, RECORD) + 线程自适应(tgid -> GameThread/RenderThread) ->
-//       entry x0(FEncHandler*) & RET Q0 采样 -> 坐标哈希表。
+// v40+: 断点解密（decrypt_method=4）运行时。
+// 驱动层（保留原 TwT BP_* ABI）：解析 libUE4 +0x200beb60 运行时解密函数 + 热函数探针 ->
+//   TwT 硬件执行断点(BP_INST, RECORD) + 线程自适应 -> entry x0(FEncHandler*) & RET Q0 采样。
+// 非驱动层（复刻扩展）：FEncHandler/FEncVector/FEncTransform 解析、多键优先级生成、
+//   坐标哈希表写入/年龄校验查询、明密文门禁回退、100cm 跳变抑制与 Last-Good Hold。
 
 #include "decrypt/breakpoint_decrypt.h"
 
@@ -10,6 +11,7 @@
 #include "emu/emu_log.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cctype>
 #include <cmath>
@@ -53,11 +55,28 @@ struct Slot
     float a[3] = {0.0f, 0.0f, 0.0f};
     float b[3] = {0.0f, 0.0f, 0.0f};
     uint64_t seq = 0;
+    uint64_t ts_ms = 0;
+};
+
+struct EntitySampleHistory
+{
+    bool has_last_good = false;
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    uint64_t last_good_frame = 0;
+    uint64_t last_good_ms = 0;
+    uint64_t last_seen_frame = 0;
+    SampleSource last_source = SampleSource::None;
 };
 
 std::mutex g_table_mu;
 Slot g_slots[kHashSlots];
 uint64_t g_seq = 0;
+
+std::mutex g_sample_mu;
+std::unordered_map<uint64_t, EntitySampleHistory> g_sample_history;
+uint64_t g_sample_session_id = 0;
 
 int32_t g_pid = 0;
 uint64_t g_base = 0;
@@ -98,8 +117,15 @@ uint64_t g_entry_hits = 0;
 uint64_t g_ret_hits = 0;
 uint64_t g_probe_hits = 0;
 uint64_t g_pending = 0;
-uint64_t g_stored = 0;
-uint64_t g_dropped = 0;
+std::atomic<uint64_t> g_stored{0};
+std::atomic<uint64_t> g_dropped{0};
+std::atomic<uint64_t> g_table_hits{0};
+std::atomic<uint64_t> g_table_misses{0};
+std::atomic<uint64_t> g_fallback_hits{0};
+std::atomic<uint64_t> g_hold_hits{0};
+std::atomic<uint64_t> g_encrypted_skips{0};
+std::atomic<uint64_t> g_jump_rejects{0};
+
 uint64_t g_last_init_try_ms = 0;
 uint64_t g_last_scan_try_ms = 0;
 uint64_t g_last_error_log_ms = 0;
@@ -109,13 +135,12 @@ int g_logged_ret_hits = 0;
 int g_logged_probe_hits = 0;
 int g_logged_lookup_hits = 0;
 int g_logged_raw_hits = 0;
-int g_logged_probe_ret_hits = 0;
 char g_last_error[160] = "-";
 
 std::mutex g_pending_mu;
 std::unordered_map<uint64_t, std::deque<uint64_t>> g_pending_by_tid;
 
-uint64_t NowMs()
+uint64_t NowMs() noexcept
 {
     using namespace std::chrono;
     return static_cast<uint64_t>(
@@ -127,39 +152,41 @@ void SetError(const char *msg)
     std::snprintf(g_last_error, sizeof(g_last_error), "%s", msg ? msg : "-");
 }
 
-bool ReadTarget(uint64_t addr, void *buf, size_t len)
+bool IsValidUserPtr(uint64_t addr) noexcept
+{
+    return addr >= 0x10000ULL && addr < 0x0001000000000000ULL;
+}
+
+bool ReadTarget(uint64_t addr, void *buf, size_t len) noexcept
 {
     if (!driver || g_pid <= 0 || addr == 0 || buf == nullptr || len == 0)
         return false;
     return driver->read_process(static_cast<pid_t>(g_pid), static_cast<uintptr_t>(addr), buf, len);
 }
 
-bool AllFiniteNonZero(const float v[3])
+bool ReadWithFn(uint64_t addr, void *buf, size_t len, ReadMemFn read_fn, void *read_ctx) noexcept
+{
+    const uint64_t clean = ClearPointerTag(addr);
+    if (!IsValidUserPtr(clean) || buf == nullptr || len == 0)
+        return false;
+    if (read_fn != nullptr)
+        return read_fn(clean, buf, len, read_ctx);
+    return ReadTarget(clean, buf, len);
+}
+
+bool AllFiniteNonZero(const float v[3]) noexcept
 {
     if (!std::isfinite(v[0]) || !std::isfinite(v[1]) || !std::isfinite(v[2]))
         return false;
     return v[0] != 0.0f || v[1] != 0.0f || v[2] != 0.0f;
 }
 
-bool IsValidWorldCoord(const float v[3])
+float DistanceCm(const float a[3], const float b[3]) noexcept
 {
-    if (!AllFiniteNonZero(v))
-        return false;
-    if (std::fabs(v[0]) <= 1.0f &&
-        std::fabs(v[1]) <= 1.0f &&
-        std::fabs(v[2]) <= 1.0f)
-    {
-        return false;
-    }
-    if (std::fabs(v[0] - 100.0f) < 2.0f &&
-        std::fabs(v[1] - 100.0f) < 2.0f)
-    {
-        return false;
-    }
-    constexpr float kMaxWorldCoordCm = 100000.0f;
-    return std::fabs(v[0]) <= kMaxWorldCoordCm &&
-           std::fabs(v[1]) <= kMaxWorldCoordCm &&
-           std::fabs(v[2]) <= kMaxWorldCoordCm;
+    const float dx = a[0] - b[0];
+    const float dy = a[1] - b[1];
+    const float dz = a[2] - b[2];
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
 uint64_t ReadThreadCpuTicks(int32_t pid, int32_t tid)
@@ -176,8 +203,6 @@ uint64_t ReadThreadCpuTicks(int32_t pid, int32_t tid)
     const char *rparen = std::strrchr(buf, ')');
     if (!rparen)
         return 0;
-    // After ')': state(3) ppid(4) pgrp(5) session(6) tty(7) tpgid(8) flags(9)
-    // minflt(10) cminflt(11) majflt(12) cmajflt(13) utime(14) stime(15)
     unsigned long long utime = 0, stime = 0;
     char state = 0;
     long dummy = 0;
@@ -228,8 +253,9 @@ void BuildThreadCandidates(int32_t pid)
             const size_t n = std::fread(name, 1, sizeof(name) - 1, f);
             std::fclose(f);
             name[n] = '\0';
-            while (n > 0 && (name[std::strlen(name) - 1] == '\n' ||
-                             name[std::strlen(name) - 1] == '\r'))
+            while (std::strlen(name) > 0 &&
+                   (name[std::strlen(name) - 1] == '\n' ||
+                    name[std::strlen(name) - 1] == '\r'))
             {
                 name[std::strlen(name) - 1] = '\0';
             }
@@ -263,7 +289,6 @@ void BuildThreadCandidates(int32_t pid)
         return a.cpu_ticks > b.cpu_ticks;
     });
 
-    // 保留高优 UE4 线程 + 最活跃线程，避免无谓轮询休眠线程
     constexpr size_t kMaxExtra = 6;
     for (size_t i = 0; i < extras.size() && i < kMaxExtra; ++i)
         g_thread_candidates.push_back(std::move(extras[i]));
@@ -311,7 +336,7 @@ bool ResolveCurrentDecryptFunction(uint64_t &entry, std::vector<uint64_t> &rets)
         return false;
     }
     fn &= kPtrMask;
-    if (fn < 0x10000ULL || fn >= 0x0001000000000000ULL)
+    if (!IsValidUserPtr(fn))
     {
         SetError("libUE4 +0x200beb60 解密函数指针非法");
         return false;
@@ -419,7 +444,6 @@ bool InstallBreakpointsForTid(int32_t targetTid, const char *tidName)
     std::snprintf(g_bp_tid_name, sizeof(g_bp_tid_name), "%s", tidName ? tidName : "-");
 
     // 只装 2 个硬件槽：优先用调用点对（blr -> 返回地址），可直接拿到 x0=FEncHandler* 与 Q0=FVector。
-    // 旧版每线程装 4 个（decryptFn entry/ret + probe + probe_ret），GameThread 上被占满导致 BP_INST 返回 ENOSPC(28)。
     const bool useCallSite = (g_probe_pc != 0 && g_probe_ret_pc != 0);
     const uint64_t entryAddr = useCallSite ? g_probe_pc : g_entry_pc;
     const uint64_t retAddr = useCallSite ? g_probe_ret_pc : g_target_pc;
@@ -485,28 +509,6 @@ bool InstallBreakpointsForTid(int32_t targetTid, const char *tidName)
     return true;
 }
 
-void StoreRecord(const HitDecoded &d)
-{
-    std::lock_guard<std::mutex> lock(g_table_mu);
-    uint32_t idx = HashSlot(d.ptr);
-    for (uint32_t probe = 0; probe < 64; ++probe)
-    {
-        Slot &s = g_slots[(idx + probe) & (kHashSlots - 1)];
-        if (!s.used || s.key == d.ptr)
-        {
-            s.used = true;
-            s.key = d.ptr;
-            s.tag = d.tag;
-            std::memcpy(s.a, d.vec3_a, sizeof(s.a));
-            std::memcpy(s.b, d.vec3_b, sizeof(s.b));
-            s.seq = ++g_seq;
-            ++g_stored;
-            return;
-        }
-    }
-    ++g_dropped;
-}
-
 void ProcessHit(const twt_bp_hit_item &it, uint64_t expected_pc)
 {
     const twt_bp_user_pt_regs &r = it.regs_info;
@@ -525,11 +527,10 @@ void ProcessHit(const twt_bp_hit_item &it, uint64_t expected_pc)
                      static_cast<unsigned long long>(r.regs[0]),
                      static_cast<unsigned long long>(r.regs[30]));
         }
-        // 调用点探针（blr x8）：x0 = FEncHandler*，入队等待返回地址的 Q0。
         if (g_probe_ret_pc != 0)
         {
             const uint64_t handler = r.regs[0] & kPtrMask;
-            if (handler >= 0x10000ULL && handler < 0x0001000000000000ULL)
+            if (IsValidUserPtr(handler))
             {
                 std::lock_guard<std::mutex> lock(g_pending_mu);
                 auto &q = g_pending_by_tid[it.task_id];
@@ -556,7 +557,7 @@ void ProcessHit(const twt_bp_hit_item &it, uint64_t expected_pc)
     if (g_entry_pc != 0 && (expected_pc == g_entry_pc || addr == g_entry_pc || pc == g_entry_pc))
     {
         const uint64_t handler = r.regs[0] & kPtrMask; // x0 = FEncHandler*
-        if (handler < 0x10000ULL || handler >= 0x0001000000000000ULL)
+        if (!IsValidUserPtr(handler))
             return;
         if (g_logged_entry_hits < 5)
         {
@@ -588,7 +589,7 @@ void ProcessHit(const twt_bp_hit_item &it, uint64_t expected_pc)
         auto itq = g_pending_by_tid.find(it.task_id);
         if (itq == g_pending_by_tid.end() || itq->second.empty())
         {
-            ++g_dropped;
+            g_dropped.fetch_add(1, std::memory_order_relaxed);
             return;
         }
         handler = itq->second.front();
@@ -599,28 +600,198 @@ void ProcessHit(const twt_bp_hit_item &it, uint64_t expected_pc)
 
     HitDecoded d{};
     d.ptr = handler;
-    d.tag = 0;
+    uint32_t handlerTag = 0;
+    if (ReadTarget(handler, &handlerTag, sizeof(handlerTag)))
+        d.tag = handlerTag;
     std::memcpy(d.vec3_b, &r.vregs[0], 12);
     std::memcpy(d.vec3_a, d.vec3_b, sizeof(d.vec3_a));
     if (!IsValidWorldCoord(d.vec3_b))
     {
-        ++g_dropped;
+        g_dropped.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     d.valid = true;
     if (g_logged_ret_hits < 5)
     {
         ++g_logged_ret_hits;
-        EMU_LOGI("bpdecrypt: %s hit tid=%llu handler=0x%llX Q0=(%.3f,%.3f,%.3f)",
+        EMU_LOGI("bpdecrypt: %s hit tid=%llu handler=0x%llX tag=0x%08X Q0=(%.3f,%.3f,%.3f)",
                  expected_pc == g_probe_ret_pc ? "call-site ret" : "decryptFn ret",
                  static_cast<unsigned long long>(it.task_id),
                  static_cast<unsigned long long>(handler),
+                 d.tag,
                  d.vec3_b[0], d.vec3_b[1], d.vec3_b[2]);
     }
-    StoreRecord(d);
+    StoreHitRecord(d, NowMs());
+}
+
+bool LookupSlotLocked(uint64_t key, uint64_t nowMs, uint64_t maxAgeMs,
+                      KeyKind kind, CoordTableMatch &out) noexcept
+{
+    const uint64_t normKey = ClearPointerTag(key);
+    if (!IsValidUserPtr(normKey))
+        return false;
+
+    const uint32_t idx = HashSlot(normKey);
+    for (uint32_t probe = 0; probe < 64; ++probe)
+    {
+        const Slot &s = g_slots[(idx + probe) & (kHashSlots - 1)];
+        if (!s.used)
+            break;
+        if (s.key != normKey)
+            continue;
+
+        const bool q0Ok = IsValidWorldCoord(s.b);
+        const bool stackOk = !q0Ok && IsValidWorldCoord(s.a);
+        if (!q0Ok && !stackOk)
+            continue;
+
+        const float *v = q0Ok ? s.b : s.a;
+        const uint64_t age = (s.ts_ms > 0 && nowMs >= s.ts_ms) ? (nowMs - s.ts_ms) : 0;
+        out.hit = true;
+        out.matched_key = normKey;
+        out.key_kind = kind;
+        out.tag = s.tag;
+        out.x = v[0];
+        out.y = v[1];
+        out.z = v[2];
+        out.from_stack_fallback = stackOk;
+        out.stale = (maxAgeMs > 0 && s.ts_ms > 0 && age > maxAgeMs);
+        out.seq = s.seq;
+        out.age_ms = age;
+        return true;
+    }
+    return false;
+}
+
+bool CandidateAcceptedByHandler(const FEncHandler &h) noexcept
+{
+    if (!h.read_ok)
+        return true; // 无法读取 handler 时交给坐标范围/跳变门禁判定
+    if (h.IsEncrypted())
+        return false;
+    return h.IsPlain() || h.IsUnmarkedZero();
 }
 
 } // namespace
+
+bool IsValidWorldCoord(const float v[3]) noexcept
+{
+    if (v == nullptr || !AllFiniteNonZero(v))
+        return false;
+    if (std::fabs(v[0]) <= 1.0f &&
+        std::fabs(v[1]) <= 1.0f &&
+        std::fabs(v[2]) <= 1.0f)
+    {
+        return false;
+    }
+    if (std::fabs(v[0] - 100.0f) < 2.0f &&
+        std::fabs(v[1] - 100.0f) < 2.0f)
+    {
+        return false;
+    }
+    // NOTES_v24 §4：被标量密文广播的假坐标特征 y == -x
+    if (std::fabs(v[0]) > 10.0f &&
+        std::fabs(v[0] + v[1]) < 0.05f)
+    {
+        return false;
+    }
+    return std::fabs(v[0]) <= kMaxWorldCoordCm &&
+           std::fabs(v[1]) <= kMaxWorldCoordCm &&
+           std::fabs(v[2]) <= kMaxWorldCoordCm;
+}
+
+FEncHandler DecodeFEncHandler(uint32_t raw) noexcept
+{
+    FEncHandler h{};
+    h.read_ok = true;
+    h.raw_u32 = raw;
+    h.index = static_cast<uint16_t>(raw & 0xFFFFU);
+    h.b_encrypted = static_cast<int8_t>((raw >> 16) & 0xFFU);
+    h.flags = static_cast<uint8_t>((raw >> 24) & 0xFFU);
+    return h;
+}
+
+bool DecodeFEncVector(const uint8_t buf[16], FEncVectorData &out) noexcept
+{
+    out = {};
+    if (buf == nullptr)
+        return false;
+    std::memcpy(out.xyz, buf, sizeof(out.xyz));
+    uint32_t rawHandler = 0;
+    std::memcpy(&rawHandler, buf + 0x0C, sizeof(rawHandler));
+    out.handler = DecodeFEncHandler(rawHandler);
+    out.read_ok = true;
+    return true;
+}
+
+bool DecodeFEncTransform(const uint8_t buf[48], FEncTransformData &out) noexcept
+{
+    out = {};
+    if (buf == nullptr)
+        return false;
+    std::memcpy(out.rotation, buf + 0x00, sizeof(out.rotation));
+    std::memcpy(out.translation, buf + 0x10, sizeof(out.translation));
+    std::memcpy(out.scale, buf + 0x1C, sizeof(out.scale));
+    uint32_t rawHandler = 0;
+    std::memcpy(&rawHandler, buf + 0x28, sizeof(rawHandler));
+    out.handler = DecodeFEncHandler(rawHandler);
+    out.read_ok = true;
+
+    const float qLen2 =
+        out.rotation[0] * out.rotation[0] +
+        out.rotation[1] * out.rotation[1] +
+        out.rotation[2] * out.rotation[2] +
+        out.rotation[3] * out.rotation[3];
+    const bool rotFinite =
+        std::isfinite(out.rotation[0]) && std::isfinite(out.rotation[1]) &&
+        std::isfinite(out.rotation[2]) && std::isfinite(out.rotation[3]) &&
+        std::isfinite(qLen2) && qLen2 >= 0.25f && qLen2 <= 4.0f;
+    const bool scaleFinite =
+        std::isfinite(out.scale[0]) && std::isfinite(out.scale[1]) &&
+        std::isfinite(out.scale[2]) &&
+        std::fabs(out.scale[0]) >= 0.01f && std::fabs(out.scale[0]) <= 10.0f &&
+        std::fabs(out.scale[1]) >= 0.01f && std::fabs(out.scale[1]) <= 10.0f &&
+        std::fabs(out.scale[2]) >= 0.01f && std::fabs(out.scale[2]) <= 10.0f;
+    out.basis_ok = rotFinite && scaleFinite;
+    return true;
+}
+
+bool ReadFEncHandler(uint64_t handler_addr,
+                     FEncHandler &out,
+                     ReadMemFn read_fn,
+                     void *read_ctx) noexcept
+{
+    out = {};
+    uint32_t raw = 0;
+    if (!ReadWithFn(handler_addr, &raw, sizeof(raw), read_fn, read_ctx))
+        return false;
+    out = DecodeFEncHandler(raw);
+    return true;
+}
+
+bool ReadFEncVector(uint64_t vec_addr,
+                    FEncVectorData &out,
+                    ReadMemFn read_fn,
+                    void *read_ctx) noexcept
+{
+    out = {};
+    uint8_t buf[16]{};
+    if (!ReadWithFn(vec_addr, buf, sizeof(buf), read_fn, read_ctx))
+        return false;
+    return DecodeFEncVector(buf, out);
+}
+
+bool ReadFEncTransform(uint64_t tf_addr,
+                       FEncTransformData &out,
+                       ReadMemFn read_fn,
+                       void *read_ctx) noexcept
+{
+    out = {};
+    uint8_t buf[48]{};
+    if (!ReadWithFn(tf_addr, buf, sizeof(buf), read_fn, read_ctx))
+        return false;
+    return DecodeFEncTransform(buf, out);
+}
 
 bool DecodeStackHit(const uint8_t *stack_buf, size_t stack_len,
                     const uint8_t *q0_16, HitDecoded *out) noexcept
@@ -636,7 +807,7 @@ bool DecodeStackHit(const uint8_t *stack_buf, size_t stack_len,
     uint64_t raw = 0;
     std::memcpy(&raw, stack_buf + kOffA, sizeof(raw));
     const uint64_t ptr = raw & kPtrMask;
-    if (ptr < 0x10000ULL || ptr >= 0x0001000000000000ULL)
+    if (!IsValidUserPtr(ptr))
         return false;
 
     out->ptr = ptr;
@@ -644,6 +815,550 @@ bool DecodeStackHit(const uint8_t *stack_buf, size_t stack_len,
     std::memcpy(out->vec3_b, q0_16, 12);
     out->valid = true;
     return true;
+}
+
+size_t BuildCoordinateKeys(uint64_t actor,
+                           uint64_t root,
+                           uint64_t mesh,
+                           KeyCandidate *out_keys,
+                           size_t max_keys) noexcept
+{
+    if (out_keys == nullptr || max_keys == 0)
+        return 0;
+
+    size_t count = 0;
+    const auto pushKey = [&](uint64_t key, KeyKind kind) {
+        const uint64_t clean = ClearPointerTag(key);
+        if (!IsValidUserPtr(clean) || count >= max_keys)
+            return;
+        for (size_t i = 0; i < count; ++i)
+        {
+            if (out_keys[i].key == clean)
+                return;
+        }
+        out_keys[count++] = KeyCandidate{clean, kind};
+    };
+
+    const uint64_t cleanRoot = ClearPointerTag(root);
+    const uint64_t cleanActor = ClearPointerTag(actor);
+    const uint64_t cleanMesh = ClearPointerTag(mesh);
+
+    // 1. RootComponent FEncHandler* 键（blr x8 调用点 x0=handler）
+    if (IsValidUserPtr(cleanRoot))
+    {
+        pushKey(cleanRoot + kCompTransformHandlerOff, KeyKind::RootTransformHandler);
+        pushKey(cleanRoot + kCompEncVectorHandlerOff, KeyKind::RootEncVectorHandler);
+        pushKey(cleanRoot + kCompCopyHandlerOff, KeyKind::RootCopyHandler);
+        pushKey(cleanRoot + kCompCopyAltHandlerOff, KeyKind::RootCopyHandler);
+    }
+
+    // 2. Actor ReplicatedMovement 键
+    if (IsValidUserPtr(cleanActor))
+    {
+        pushKey(cleanActor + kRepHandlerAbs, KeyKind::RepMovementHandler);
+        pushKey(cleanActor + kRepLocationAbs, KeyKind::RepMovementLocation);
+        pushKey(cleanActor, KeyKind::ActorDirect);
+    }
+
+    // 3. MeshComponent FEncHandler* 键
+    if (IsValidUserPtr(cleanMesh))
+    {
+        pushKey(cleanMesh + kCompTransformHandlerOff, KeyKind::MeshTransformHandler);
+        pushKey(cleanMesh + kCompEncVectorHandlerOff, KeyKind::MeshEncVectorHandler);
+        pushKey(cleanMesh + kCompCopyHandlerOff, KeyKind::MeshCopyHandler);
+        pushKey(cleanMesh + kCompCopyAltHandlerOff, KeyKind::MeshCopyHandler);
+    }
+
+    // 4. 组件结构基址及相邻兜底偏移
+    if (IsValidUserPtr(cleanRoot))
+    {
+        pushKey(cleanRoot, KeyKind::RootDirect);
+        pushKey(cleanRoot + kCompTransformOff, KeyKind::RootDirect);
+        pushKey(cleanRoot + kCompTranslationOff, KeyKind::RootDirect);
+        pushKey(cleanRoot + kCompEncVectorOff, KeyKind::RootDirect);
+        pushKey(cleanRoot + kCompCopyOff, KeyKind::RootDirect);
+        pushKey(cleanRoot + 0x140ULL, KeyKind::RootDirect);
+        pushKey(cleanRoot + 0x150ULL, KeyKind::RootDirect);
+        pushKey(cleanRoot + 0x158ULL, KeyKind::RootDirect);
+    }
+    if (IsValidUserPtr(cleanMesh))
+    {
+        pushKey(cleanMesh, KeyKind::MeshDirect);
+        pushKey(cleanMesh + kCompTransformOff, KeyKind::MeshDirect);
+        pushKey(cleanMesh + kCompTranslationOff, KeyKind::MeshDirect);
+        pushKey(cleanMesh + kCompEncVectorOff, KeyKind::MeshDirect);
+    }
+    return count;
+}
+
+bool StoreHitRecord(const HitDecoded &decoded, uint64_t timestamp_ms)
+{
+    const uint64_t normKey = ClearPointerTag(decoded.ptr);
+    if (!decoded.valid || !IsValidUserPtr(normKey))
+    {
+        g_dropped.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    const bool bOk = IsValidWorldCoord(decoded.vec3_b);
+    const bool aOk = IsValidWorldCoord(decoded.vec3_a);
+    if (!bOk && !aOk)
+    {
+        g_dropped.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+
+    const uint64_t ts = timestamp_ms != 0 ? timestamp_ms : NowMs();
+    std::lock_guard<std::mutex> lock(g_table_mu);
+    const uint32_t idx = HashSlot(normKey);
+    for (uint32_t probe = 0; probe < 64; ++probe)
+    {
+        Slot &s = g_slots[(idx + probe) & (kHashSlots - 1)];
+        if (!s.used || s.key == normKey)
+        {
+            s.used = true;
+            s.key = normKey;
+            s.tag = decoded.tag;
+            std::memcpy(s.a, decoded.vec3_a, sizeof(s.a));
+            std::memcpy(s.b, decoded.vec3_b, sizeof(s.b));
+            s.seq = ++g_seq;
+            s.ts_ms = ts;
+            g_stored.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+    }
+    g_dropped.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+
+bool QueryCoordinateKey(uint64_t key, uint64_t max_age_ms, CoordTableMatch &out)
+{
+    out = {};
+    const uint64_t clean = ClearPointerTag(key);
+    if (!IsValidUserPtr(clean))
+        return false;
+
+    const uint64_t nowMs = NowMs();
+    std::lock_guard<std::mutex> lock(g_table_mu);
+
+    // 既支持直接传入 handler/table 键，也兼容直接传入 actor/component 指针
+    const KeyCandidate candidates[] = {
+        {clean, KeyKind::Unknown},
+        {clean + kCompTransformHandlerOff, KeyKind::RootTransformHandler},
+        {clean + kCompEncVectorHandlerOff, KeyKind::RootEncVectorHandler},
+        {clean + kCompCopyAltHandlerOff, KeyKind::RootCopyHandler},
+        {clean + kCompCopyHandlerOff, KeyKind::RootCopyHandler},
+        {clean + kRepHandlerAbs, KeyKind::RepMovementHandler},
+        {clean + 0x140ULL, KeyKind::RootDirect},
+        {clean + kCompEncVectorOff, KeyKind::RootDirect},
+        {clean + 0x150ULL, KeyKind::RootDirect},
+        {clean + 0x158ULL, KeyKind::RootDirect},
+        {clean + kCompCopyOff, KeyKind::RootDirect},
+        {clean + 0x168ULL, KeyKind::RootDirect},
+        {clean + kCompTransformOff, KeyKind::RootDirect},
+        {clean + kCompTranslationOff, KeyKind::RootDirect},
+        {clean + kRepLocationAbs, KeyKind::RepMovementLocation},
+    };
+
+    CoordTableMatch bestStale{};
+    for (const KeyCandidate &cand : candidates)
+    {
+        CoordTableMatch m{};
+        if (!LookupSlotLocked(cand.key, nowMs, max_age_ms, cand.kind, m))
+            continue;
+        if (!m.stale)
+        {
+            out = m;
+            g_table_hits.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        if (!bestStale.hit || m.age_ms < bestStale.age_ms)
+            bestStale = m;
+    }
+
+    if (bestStale.hit)
+    {
+        out = bestStale;
+        g_table_hits.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    g_table_misses.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+
+bool QueryCoordinateTable(uint64_t actor,
+                          uint64_t root,
+                          uint64_t mesh,
+                          uint64_t max_age_ms,
+                          CoordTableMatch &out)
+{
+    out = {};
+    KeyCandidate keys[kMaxCoordinateKeys]{};
+    const size_t n = BuildCoordinateKeys(actor, root, mesh, keys, kMaxCoordinateKeys);
+    if (n == 0)
+        return false;
+
+    const uint64_t nowMs = NowMs();
+    std::lock_guard<std::mutex> lock(g_table_mu);
+    CoordTableMatch bestStale{};
+    for (size_t i = 0; i < n; ++i)
+    {
+        CoordTableMatch m{};
+        if (!LookupSlotLocked(keys[i].key, nowMs, max_age_ms, keys[i].kind, m))
+            continue;
+        if (!m.stale)
+        {
+            out = m;
+            g_table_hits.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        if (!bestStale.hit || m.age_ms < bestStale.age_ms)
+            bestStale = m;
+    }
+
+    if (bestStale.hit)
+    {
+        out = bestStale;
+        g_table_hits.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    g_table_misses.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+
+bool SampleCoordinate(const SampleRequest &req, SampleResult &out)
+{
+    out = {};
+    const uint64_t cleanActor = ClearPointerTag(req.actor);
+    const uint64_t cleanRoot = ClearPointerTag(req.root);
+    const uint64_t cleanMesh = ClearPointerTag(req.mesh);
+    const uint64_t entityKey = IsValidUserPtr(cleanActor)
+        ? cleanActor
+        : (IsValidUserPtr(cleanRoot) ? cleanRoot : cleanMesh);
+    if (!IsValidUserPtr(entityKey))
+        return false;
+
+    const uint64_t nowMs = NowMs();
+
+    // 1. 优先查询断点解密坐标表
+    CoordTableMatch bpMatch{};
+    const bool bpAny = QueryCoordinateTable(
+        cleanActor, cleanRoot, cleanMesh, req.max_bp_age_ms, bpMatch);
+
+    bool haveCandidate = false;
+    SampleSource candSource = SampleSource::None;
+    KeyKind candKeyKind = KeyKind::Unknown;
+    uint64_t candKey = 0;
+    float candPos[3] = {0.0f, 0.0f, 0.0f};
+    bool fromBpTable = false;
+    bool fallbackUsed = false;
+
+    if (bpAny && !bpMatch.stale)
+    {
+        haveCandidate = true;
+        candSource = bpMatch.from_stack_fallback
+            ? SampleSource::BreakpointStack
+            : SampleSource::BreakpointQ0;
+        candKeyKind = bpMatch.key_kind;
+        candKey = bpMatch.matched_key;
+        candPos[0] = bpMatch.x;
+        candPos[1] = bpMatch.y;
+        candPos[2] = bpMatch.z;
+        fromBpTable = true;
+    }
+
+    // 2. 非驱动明密文探测与结构化回退（RepMovement -> Root -> Mesh）
+    bool anyEncrypted = false;
+    if (!haveCandidate && req.allow_plain_fallback)
+    {
+        // 2a. AActor::ReplicatedMovement.Location (FEncVector @ actor + 0xB4)
+        if (IsValidUserPtr(cleanActor))
+        {
+            FEncVectorData repVec{};
+            if (ReadFEncVector(cleanActor + kRepLocationAbs, repVec, req.read_mem, req.read_ctx))
+            {
+                out.rep_handler = repVec.handler;
+                if (repVec.handler.IsEncrypted())
+                {
+                    anyEncrypted = true;
+                    g_encrypted_skips.fetch_add(1, std::memory_order_relaxed);
+                }
+                else if (CandidateAcceptedByHandler(repVec.handler) &&
+                         IsValidWorldCoord(repVec.xyz))
+                {
+                    haveCandidate = true;
+                    candSource = SampleSource::PlainRepMovement;
+                    candKeyKind = KeyKind::RepMovementHandler;
+                    candKey = cleanActor + kRepHandlerAbs;
+                    std::memcpy(candPos, repVec.xyz, sizeof(candPos));
+                    fallbackUsed = true;
+                }
+            }
+        }
+
+        // 2b. RootComponent (FEncTransform @ +0x210, FEncVector @ +0x148, Copy @ +0x160)
+        if (!haveCandidate && IsValidUserPtr(cleanRoot))
+        {
+            FEncTransformData rootTf{};
+            if (ReadFEncTransform(cleanRoot + kCompTransformOff, rootTf, req.read_mem, req.read_ctx))
+            {
+                out.root_handler = rootTf.handler;
+                if (rootTf.handler.IsEncrypted())
+                {
+                    anyEncrypted = true;
+                    g_encrypted_skips.fetch_add(1, std::memory_order_relaxed);
+                }
+                else if (CandidateAcceptedByHandler(rootTf.handler) &&
+                         IsValidWorldCoord(rootTf.translation))
+                {
+                    haveCandidate = true;
+                    candSource = SampleSource::PlainRootTransform;
+                    candKeyKind = KeyKind::RootTransformHandler;
+                    candKey = cleanRoot + kCompTransformHandlerOff;
+                    std::memcpy(candPos, rootTf.translation, sizeof(candPos));
+                    fallbackUsed = true;
+                }
+            }
+
+            if (!haveCandidate)
+            {
+                FEncVectorData rootVec{};
+                if (ReadFEncVector(cleanRoot + kCompEncVectorOff, rootVec, req.read_mem, req.read_ctx))
+                {
+                    out.root_vec_handler = rootVec.handler;
+                    if (rootVec.handler.IsEncrypted())
+                    {
+                        anyEncrypted = true;
+                        g_encrypted_skips.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    else if (CandidateAcceptedByHandler(rootVec.handler) &&
+                             IsValidWorldCoord(rootVec.xyz))
+                    {
+                        haveCandidate = true;
+                        candSource = SampleSource::PlainRootEncVector;
+                        candKeyKind = KeyKind::RootEncVectorHandler;
+                        candKey = cleanRoot + kCompEncVectorHandlerOff;
+                        std::memcpy(candPos, rootVec.xyz, sizeof(candPos));
+                        fallbackUsed = true;
+                    }
+                }
+            }
+
+            if (!haveCandidate)
+            {
+                FEncVectorData copyVec{};
+                if (ReadFEncVector(cleanRoot + kCompCopyOff, copyVec, req.read_mem, req.read_ctx))
+                {
+                    if (copyVec.handler.IsEncrypted())
+                    {
+                        anyEncrypted = true;
+                        g_encrypted_skips.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    else if (CandidateAcceptedByHandler(copyVec.handler) &&
+                             IsValidWorldCoord(copyVec.xyz))
+                    {
+                        haveCandidate = true;
+                        candSource = SampleSource::PlainRootCopy;
+                        candKeyKind = KeyKind::RootCopyHandler;
+                        candKey = cleanRoot + kCompCopyHandlerOff;
+                        std::memcpy(candPos, copyVec.xyz, sizeof(candPos));
+                        fallbackUsed = true;
+                    }
+                }
+            }
+        }
+
+        // 2c. MeshComponent (FEncTransform @ +0x210)
+        if (!haveCandidate && IsValidUserPtr(cleanMesh))
+        {
+            FEncTransformData meshTf{};
+            if (ReadFEncTransform(cleanMesh + kCompTransformOff, meshTf, req.read_mem, req.read_ctx))
+            {
+                out.mesh_handler = meshTf.handler;
+                if (meshTf.handler.IsEncrypted())
+                {
+                    anyEncrypted = true;
+                    g_encrypted_skips.fetch_add(1, std::memory_order_relaxed);
+                }
+                else if (CandidateAcceptedByHandler(meshTf.handler) &&
+                         IsValidWorldCoord(meshTf.translation))
+                {
+                    haveCandidate = true;
+                    candSource = SampleSource::PlainMeshTransform;
+                    candKeyKind = KeyKind::MeshTransformHandler;
+                    candKey = cleanMesh + kCompTransformHandlerOff;
+                    std::memcpy(candPos, meshTf.translation, sizeof(candPos));
+                    fallbackUsed = true;
+                }
+            }
+        }
+    }
+
+    // 2d. 若内存源全部加密或不可用，且存在不太陈旧的断点表记录，降级复用之
+    if (!haveCandidate && bpAny && bpMatch.stale &&
+        bpMatch.age_ms <= req.max_bp_age_ms * 4ULL)
+    {
+        haveCandidate = true;
+        candSource = bpMatch.from_stack_fallback
+            ? SampleSource::BreakpointStack
+            : SampleSource::BreakpointQ0;
+        candKeyKind = bpMatch.key_kind;
+        candKey = bpMatch.matched_key;
+        candPos[0] = bpMatch.x;
+        candPos[1] = bpMatch.y;
+        candPos[2] = bpMatch.z;
+        fromBpTable = true;
+        fallbackUsed = true;
+    }
+
+    out.encrypted_detected = anyEncrypted;
+
+    // 3. 100cm 跳变抑制 + Last-Good Hold
+    std::lock_guard<std::mutex> hlock(g_sample_mu);
+    if (req.session_id != 0 && g_sample_session_id != req.session_id)
+    {
+        g_sample_session_id = req.session_id;
+        g_sample_history.clear();
+    }
+    if (g_sample_history.size() > 512)
+    {
+        for (auto it = g_sample_history.begin(); it != g_sample_history.end();)
+        {
+            if (req.frame_index > it->second.last_seen_frame &&
+                req.frame_index - it->second.last_seen_frame > 120)
+                it = g_sample_history.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    EntitySampleHistory &hist = g_sample_history[entityKey];
+    hist.last_seen_frame = req.frame_index;
+
+    const float thresholdCm = std::max(10.0f, req.jump_threshold_cm);
+    const uint32_t maxHold = std::max<uint32_t>(1, req.hold_max_frames);
+    const bool holdWindowOk =
+        hist.has_last_good &&
+        req.frame_index >= hist.last_good_frame &&
+        (req.frame_index - hist.last_good_frame) <= maxHold;
+
+    if (haveCandidate)
+    {
+        out.raw_x = candPos[0];
+        out.raw_y = candPos[1];
+        out.raw_z = candPos[2];
+        const float adj[3] = {candPos[0], candPos[1], candPos[2] + req.compensation_z};
+
+        if (IsValidWorldCoord(adj))
+        {
+            const float prevPos[3] = {hist.x, hist.y, hist.z};
+            const float jumpCm = hist.has_last_good ? DistanceCm(adj, prevPos) : 0.0f;
+            out.raw_jump_cm = jumpCm;
+
+            if (req.allow_jump_suppression && holdWindowOk && jumpCm >= thresholdCm)
+            {
+                out.jump_suppressed = true;
+                g_jump_rejects.fetch_add(1, std::memory_order_relaxed);
+                haveCandidate = false;
+            }
+            else
+            {
+                hist.has_last_good = true;
+                hist.x = adj[0];
+                hist.y = adj[1];
+                hist.z = adj[2];
+                hist.last_good_frame = req.frame_index;
+                hist.last_good_ms = nowMs;
+                hist.last_source = candSource;
+
+                out.valid = true;
+                out.source = candSource;
+                out.matched_key_kind = candKeyKind;
+                out.matched_key = candKey;
+                out.x = adj[0];
+                out.y = adj[1];
+                out.z = adj[2];
+                out.from_breakpoint_table = fromBpTable;
+                out.fallback_used = fallbackUsed;
+                out.output_jump_cm = jumpCm;
+                out.reference_error_cm = jumpCm;
+                out.reference_age_ms = fromBpTable ? bpMatch.age_ms : 0;
+                std::snprintf(out.decision, sizeof(out.decision), "%s",
+                              fallbackUsed ? "fallback" : "accept");
+                if (fallbackUsed)
+                    g_fallback_hits.fetch_add(1, std::memory_order_relaxed);
+                return true;
+            }
+        }
+    }
+
+    if (req.allow_last_good_hold && holdWindowOk)
+    {
+        const float lastPos[3] = {hist.x, hist.y, hist.z};
+        if (IsValidWorldCoord(lastPos))
+        {
+            out.valid = true;
+            out.source = SampleSource::LastGoodHold;
+            out.x = hist.x;
+            out.y = hist.y;
+            out.z = hist.z;
+            out.held_last_good = true;
+            out.hold_frames_used = static_cast<uint32_t>(req.frame_index - hist.last_good_frame);
+            out.reference_age_ms = (hist.last_good_ms > 0 && nowMs >= hist.last_good_ms)
+                ? (nowMs - hist.last_good_ms)
+                : 0;
+            out.reference_error_cm = out.jump_suppressed ? out.raw_jump_cm : 0.0f;
+            std::snprintf(out.decision, sizeof(out.decision), "hold_last_good");
+            g_hold_hits.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+    }
+
+    // hold 窗口过期时清理旧锚点，防止实体在新位置被永久卡死
+    if (hist.has_last_good && req.frame_index >= hist.last_good_frame &&
+        (req.frame_index - hist.last_good_frame) > maxHold)
+    {
+        hist.has_last_good = false;
+    }
+
+    std::snprintf(out.decision, sizeof(out.decision), "reject");
+    return false;
+}
+
+const char *SampleSourceName(SampleSource src) noexcept
+{
+    switch (src)
+    {
+    case SampleSource::None: return "none";
+    case SampleSource::BreakpointQ0: return "bp_q0";
+    case SampleSource::BreakpointStack: return "bp_stack";
+    case SampleSource::PlainRepMovement: return "plain_rep";
+    case SampleSource::PlainRootTransform: return "plain_root_tf";
+    case SampleSource::PlainRootEncVector: return "plain_root_vec";
+    case SampleSource::PlainRootCopy: return "plain_root_copy";
+    case SampleSource::PlainMeshTransform: return "plain_mesh_tf";
+    case SampleSource::LastGoodHold: return "last_good_hold";
+    }
+    return "unknown";
+}
+
+const char *KeyKindName(KeyKind kind) noexcept
+{
+    switch (kind)
+    {
+    case KeyKind::Unknown: return "unknown";
+    case KeyKind::RepMovementHandler: return "rep_handler";
+    case KeyKind::RepMovementLocation: return "rep_loc";
+    case KeyKind::RootTransformHandler: return "root_tf_handler";
+    case KeyKind::RootEncVectorHandler: return "root_vec_handler";
+    case KeyKind::RootCopyHandler: return "root_copy_handler";
+    case KeyKind::RootDirect: return "root_direct";
+    case KeyKind::MeshTransformHandler: return "mesh_tf_handler";
+    case KeyKind::MeshEncVectorHandler: return "mesh_vec_handler";
+    case KeyKind::MeshCopyHandler: return "mesh_copy_handler";
+    case KeyKind::MeshDirect: return "mesh_direct";
+    case KeyKind::ActorDirect: return "actor_direct";
+    }
+    return "unknown";
 }
 
 Status GetStatus()
@@ -664,8 +1379,14 @@ Status GetStatus()
     s.probe_hits = g_probe_hits;
     s.probe_ret_hits = g_probe_ret_hits;
     s.pending = g_pending;
-    s.stored = g_stored;
-    s.dropped = g_dropped;
+    s.stored = g_stored.load(std::memory_order_relaxed);
+    s.dropped = g_dropped.load(std::memory_order_relaxed);
+    s.table_hits = g_table_hits.load(std::memory_order_relaxed);
+    s.table_misses = g_table_misses.load(std::memory_order_relaxed);
+    s.fallback_hits = g_fallback_hits.load(std::memory_order_relaxed);
+    s.hold_hits = g_hold_hits.load(std::memory_order_relaxed);
+    s.encrypted_skips = g_encrypted_skips.load(std::memory_order_relaxed);
+    s.jump_rejects = g_jump_rejects.load(std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(g_pending_mu);
         for (const auto &kv : g_pending_by_tid)
@@ -687,6 +1408,11 @@ void Reset()
         std::lock_guard<std::mutex> lock(g_table_mu);
         std::memset(g_slots, 0, sizeof(g_slots));
         g_seq = 0;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_sample_mu);
+        g_sample_history.clear();
+        g_sample_session_id = 0;
     }
     g_pid = 0;
     g_base = 0;
@@ -711,8 +1437,14 @@ void Reset()
     std::snprintf(g_phase, sizeof(g_phase), "待机");
     g_probe_retired = false;
     g_recheck_fn_done = false;
-    g_stored = 0;
-    g_dropped = 0;
+    g_stored.store(0, std::memory_order_relaxed);
+    g_dropped.store(0, std::memory_order_relaxed);
+    g_table_hits.store(0, std::memory_order_relaxed);
+    g_table_misses.store(0, std::memory_order_relaxed);
+    g_fallback_hits.store(0, std::memory_order_relaxed);
+    g_hold_hits.store(0, std::memory_order_relaxed);
+    g_encrypted_skips.store(0, std::memory_order_relaxed);
+    g_jump_rejects.store(0, std::memory_order_relaxed);
     g_last_init_try_ms = 0;
     g_last_scan_try_ms = 0;
     g_last_stats_log_ms = 0;
@@ -721,7 +1453,6 @@ void Reset()
     g_logged_probe_hits = 0;
     g_logged_lookup_hits = 0;
     g_logged_raw_hits = 0;
-    g_logged_probe_ret_hits = 0;
     SetError("-");
 }
 
@@ -750,7 +1481,6 @@ void Tick(int32_t pid, uint64_t libUE4)
     if (g_start_ms == 0)
         g_start_ms = now;
 
-    // 每 1 秒输出一次实时进度，任何分支 return 前都已打印，用户随时能看到进度到哪。
     if (now - g_last_stats_log_ms >= 1000)
     {
         g_last_stats_log_ms = now;
@@ -761,7 +1491,8 @@ void Tick(int32_t pid, uint64_t libUE4)
                 queued += kv.second.size();
         }
         EMU_LOGI("bpdecrypt: progress phase=%s tid=%d(%s) rot=%zu/%zu elapsed=%llums "
-                 "entry=%llu ret=%llu probe=%llu probe_ret=%llu stored=%llu dropped=%llu queued=%zu err=%s",
+                 "entry=%llu ret=%llu probe=%llu probe_ret=%llu stored=%llu dropped=%llu "
+                 "hits=%llu miss=%llu fb=%llu hold=%llu enc_skip=%llu queued=%zu err=%s",
                  g_phase, g_bp_tid, g_bp_tid_name,
                  g_thread_candidates.empty() ? 0 : g_thread_idx + 1,
                  g_thread_candidates.size(),
@@ -770,8 +1501,14 @@ void Tick(int32_t pid, uint64_t libUE4)
                  static_cast<unsigned long long>(g_ret_hits),
                  static_cast<unsigned long long>(g_probe_hits),
                  static_cast<unsigned long long>(g_probe_ret_hits),
-                 static_cast<unsigned long long>(g_stored),
-                 static_cast<unsigned long long>(g_dropped), queued,
+                 static_cast<unsigned long long>(g_stored.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_dropped.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_table_hits.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_table_misses.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_fallback_hits.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_hold_hits.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(g_encrypted_skips.load(std::memory_order_relaxed)),
+                 queued,
                  g_last_error);
     }
 
@@ -897,7 +1634,6 @@ void Tick(int32_t pid, uint64_t libUE4)
     g_total_hits = total_entry + total_ret;
     g_pending = pending_entry + pending_ret;
 
-    // 自检探针与线程/RET 自适应
     if (g_handle_probe != 0 && ((total_entry > 0 && total_ret > 0) ||
                                 (g_probe_ret_pc != 0 && total_probe > 0 && total_probe_ret > 0)))
     {
@@ -919,8 +1655,6 @@ void Tick(int32_t pid, uint64_t libUE4)
              g_install_ms != 0 && NowMs() > g_install_ms &&
              NowMs() - g_install_ms >= 8000)
     {
-        // 不再自动轮换：卸载 tgid 断点后，GameThread 常因调试寄存器被反作弊占满返回
-        // ENOSPC(28)，结果两边都没有断点。保持当前已装好的 tgid 断点持续等待命中。
         static uint64_t lastWarnMs = 0;
         if (NowMs() - lastWarnMs >= 8000)
         {
@@ -973,65 +1707,29 @@ void Tick(int32_t pid, uint64_t libUE4)
                  static_cast<unsigned long long>(g_target_pc),
                  static_cast<unsigned long long>(g_handle_ret));
     }
-
 }
 
 bool TryReadCoordinate(uint64_t key, float &x, float &y, float &z)
 {
     if (!config.breakpoint_decrypt || key == 0)
         return false;
-    std::lock_guard<std::mutex> lock(g_table_mu);
-    // 入口断点记录的是 x0 = FEncHandler*：
-    //   ComponentToWorld(+0x210): handler +0x238
-    //   FEncVector(+0x148):       handler +0x154
-    //   副本(+0x168):             handler +0x174 / +0x16C
-    //   RepMovement(+0x9C+0x18):  handler +0xC0 (Location +0xB4)
-    //   组件探查(+0x140/+0x150/+0x160 等候选偏移，仅在范围有效时采信)
-    const uint64_t candidates[] = {
-        key,
-        key + 0x238ULL,
-        key + 0x154ULL,
-        key + 0x174ULL,
-        key + 0x16CULL,
-        key + 0xC0ULL,
-        key + 0x140ULL,
-        key + 0x148ULL,
-        key + 0x150ULL,
-        key + 0x158ULL,
-        key + 0x160ULL,
-        key + 0x168ULL,
-        key + 0x210ULL,
-        key + 0x220ULL,
-        key + 0xB4ULL};
-    for (uint64_t cand : candidates)
+    CoordTableMatch match{};
+    if (!QueryCoordinateKey(key, 2500ULL, match))
+        return false;
+    x = match.x;
+    y = match.y;
+    z = match.z;
+    if (g_logged_lookup_hits < 5)
     {
-        const uint32_t idx = HashSlot(cand);
-        for (uint32_t probe = 0; probe < 64; ++probe)
-        {
-            const Slot &s = g_slots[(idx + probe) & (kHashSlots - 1)];
-            if (!s.used)
-                break;
-            if (s.key != cand)
-                continue;
-            const float *v = IsValidWorldCoord(s.b)
-                ? s.b
-                : (IsValidWorldCoord(s.a) ? s.a : nullptr);
-            if (v == nullptr)
-                continue;
-            x = v[0];
-            y = v[1];
-            z = v[2];
-            if (g_logged_lookup_hits < 5)
-            {
-                ++g_logged_lookup_hits;
-                EMU_LOGI("bpdecrypt: lookup hit key=0x%llX cand=0x%llX -> (%.2f,%.2f,%.2f)",
-                         static_cast<unsigned long long>(key),
-                         static_cast<unsigned long long>(cand), x, y, z);
-            }
-            return true;
-        }
+        ++g_logged_lookup_hits;
+        EMU_LOGI("bpdecrypt: lookup hit key=0x%llX cand=0x%llX(%s) age=%llums -> (%.2f,%.2f,%.2f)",
+                 static_cast<unsigned long long>(key),
+                 static_cast<unsigned long long>(match.matched_key),
+                 KeyKindName(match.key_kind),
+                 static_cast<unsigned long long>(match.age_ms),
+                 x, y, z);
     }
-    return false;
+    return true;
 }
 
 } // namespace QingQingliyuanBreakpointDecrypt

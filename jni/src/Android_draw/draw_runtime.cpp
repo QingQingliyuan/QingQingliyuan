@@ -759,17 +759,26 @@ void DrawTabDecrypt()
                           static_cast<unsigned long long>(bs.pending));
             qqly::ui::KpiRow("断点地址", buf);
 
-            std::snprintf(buf, sizeof(buf), "入库 %llu | 丢弃 %llu",
+            std::snprintf(buf, sizeof(buf), "入库 %llu | 丢弃 %llu | 表命中 %llu | 未命中 %llu",
                           static_cast<unsigned long long>(bs.stored),
-                          static_cast<unsigned long long>(bs.dropped));
+                          static_cast<unsigned long long>(bs.dropped),
+                          static_cast<unsigned long long>(bs.table_hits),
+                          static_cast<unsigned long long>(bs.table_misses));
             qqly::ui::KpiRow("坐标表", buf);
+
+            std::snprintf(buf, sizeof(buf), "回退 %llu | Hold %llu | 密文拦截 %llu | 跳变抑制 %llu",
+                          static_cast<unsigned long long>(bs.fallback_hits),
+                          static_cast<unsigned long long>(bs.hold_hits),
+                          static_cast<unsigned long long>(bs.encrypted_skips),
+                          static_cast<unsigned long long>(bs.jump_rejects));
+            qqly::ui::KpiRow("采样回退", buf);
 
             if (bs.last_error[0] != '\0' && std::strcmp(bs.last_error, "-") != 0)
                 qqly::ui::KpiRow("最近错误", bs.last_error, &dangerCol);
 
             ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
             ImGui::TextWrapped("自动：解析 libUE4 +0x200beb60 解密入口与 RET，并附 libUE4+0x90F3410 调用点/返回地址双探针；"
-                               "采集 x0=FEncHandler* 与 Q0 明文坐标，按 tid 自适应轮换，每秒刷新进度。");
+                               "采集 x0=FEncHandler* 与 Q0 明文坐标，未命中时按 FEncHandler 校验回退与 Last-Good Hold。");
             ImGui::PopStyleColor();
         }
         qqly::ui::EndCard();
@@ -778,11 +787,7 @@ void DrawTabDecrypt()
     if (qqly::ui::BeginCard("##card_dec_tune", "微调"))
     {
         qqly::ui::SliderRowInt("坐标补偿", &config.coordinate_compensation, -200, 200, "%d");
-        qqly::ui::SliderRowInt("页偏移", &config.page_offset, -64, 64, "%d");
-        qqly::ui::SliderRowInt("鼠标补偿", &config.mouse_compensation, -50, 50, "%d");
-        qqly::ui::ToggleRow("手动回退", &config.manual_fallback);
         qqly::ui::ToggleRow("脱框时打开##unlock", &config.frame_unlock);
-        qqly::ui::ToggleRow("软件防闪", &config.software_flash_guard);
         ImGui::Dummy(ImVec2(0.0f, 2.0f));
         if (qqly::ui::GhostButton(
                 config.decrypt_debug ? "解密调试：开" : "解密调试：关",
@@ -807,14 +812,9 @@ void DrawTabDecrypt()
             DFMPlayerEsp::GetUnpackCounters(packets, coordinates);
 
             char buf[256]{};
-            if (config.room_id > 0)
-                std::snprintf(buf, sizeof(buf),
-                              "%llu 包 | 坐标 %llu | 房间号：%04d",
-                              packets, coordinates, config.room_id);
-            else
-                std::snprintf(buf, sizeof(buf),
-                              "%llu 包 | 坐标 %llu | 房间号：----",
-                              packets, coordinates);
+            std::snprintf(buf, sizeof(buf),
+                          "%llu 包 | 坐标 %llu",
+                          packets, coordinates);
             qqly::ui::KpiRow("解包", buf);
 
             if (qqly::ui::GhostButton("清空计数##unpack", ImVec2(-FLT_MIN, 0.0f)))
@@ -1086,10 +1086,6 @@ void DrawTabPlayer()
         qqly::ui::ToggleRow("模型射线", &config.model_draw);
         qqly::ui::ToggleRow("Boss / 特殊 AI 高亮", &config.dfm_boss_ai_highlight);
         qqly::ui::ToggleRow("身份标签 (AI兵种/Boss)", &config.identity);
-        qqly::ui::ToggleRow("姿态显示 (待接线)", &config.posture);
-        qqly::ui::ToggleRow("射线网格 (待接线)", &config.ray_grid);
-        qqly::ui::ToggleRow("掩体快速刷新 (待接线)", &config.cover_fast_refresh);
-        qqly::ui::ToggleRow("本地掩体 (待接线)", &config.local_cover);
         qqly::ui::ToggleRow("武器外观入口 v2 (待接线)", &config.dfm_weapon_appearance);
     }
     qqly::ui::EndCard();
@@ -1112,8 +1108,6 @@ void DrawTabAim()
         ImGui::Combo("输出通道##aim_touch_mode", &config.touch_mode, kTouchModes, 3);
         qqly::ui::ToggleRow("自瞄曲线 (平滑)", &config.aim_humanized);
         qqly::ui::ToggleRow("防打空 / 掩体不锁", &config.model_miss_prevention);
-        qqly::ui::ToggleRow("预瞄开关 (待接线)", &config.aim_preaim);
-        qqly::ui::ToggleRow("按住瞄准 (待接线)", &config.aim_hold);
     }
     qqly::ui::EndCard();
 
@@ -1122,7 +1116,6 @@ void DrawTabAim()
         qqly::ui::ToggleRow("坐标辅助瞄准 (待接线)", &config.dfm_coord_assist);
         qqly::ui::ToggleRow("自动扳机 (待接线)", &config.dfm_auto_trigger);
         qqly::ui::ToggleRow("HUD 开火/跳跃按键视图探测 (待接线)", &config.dfm_hud_button_view);
-        qqly::ui::ToggleRow("开始记录调试 (待接线)", &config.aim_debug_record);
     }
     qqly::ui::EndCard();
 
@@ -1159,7 +1152,6 @@ void DrawTabAim()
         qqly::ui::SliderRowFloat("子弹速度", &config.aim_bullet_speed, 1000.0f, 120000.0f, "%.0f");
         qqly::ui::SliderRowFloat("预判", &config.aim_prediction_factor, 0.1f, 5.0f, "%.2f");
         qqly::ui::SliderRowFloat("压枪", &config.aim_recoil_strength, 0.0f, 8.0f, "%.2f");
-        qqly::ui::SliderRowInt("鼠标补偿", &config.mouse_compensation, -50, 50, "%d");
     }
     qqly::ui::EndCard();
 }
@@ -1176,8 +1168,6 @@ void DrawTabLoot()
         qqly::ui::ToggleRow("密码门", &config.password_door);
         qqly::ui::ToggleRow("门卡 / 门卡包", &config.dfm_keycard);
         qqly::ui::ToggleRow("物资券", &config.loot_voucher);
-        qqly::ui::ToggleRow("虚空物品 (待接线)", &config.void_item);
-        qqly::ui::ToggleRow("物资列表 (待接线)", &config.loot_list);
     }
     qqly::ui::EndCard();
 
@@ -1260,7 +1250,7 @@ void DrawTabRadar()
     }
     qqly::ui::EndCard();
 
-    if (qqly::ui::BeginCard("##card_radar_web", "网页雷达 / 房间共享 (待接线)"))
+    if (qqly::ui::BeginCard("##card_radar_web", "网页雷达 (待接线)"))
     {
         qqly::ui::ToggleRow("网页雷达 WebRadar (待接线)", &config.dfm_web_radar);
         qqly::ui::ToggleRow("Pitch / Elevation 头 (待接线)", &config.dfm_radar_telemetry);
@@ -1272,9 +1262,6 @@ void DrawTabRadar()
         if (ImGui::InputText("监听地址 (--radar-host)##radar_host", hostBuf, sizeof(hostBuf)))
             config.dfm_radar_host = hostBuf;
         qqly::ui::SliderRowInt("雷达端口", &config.dfm_radar_port, 1024, 65535, "%d");
-
-        qqly::ui::ToggleRow("开启房间共享 (待接线)", &config.share_enabled);
-        qqly::ui::SliderRowInt("共享节点", &config.share_node, 0, 4, "%d");
     }
     qqly::ui::EndCard();
 }
@@ -1343,8 +1330,6 @@ bool drawBegin()
 
 void Layout_tick_UI()
 {
-    config.coordinate_mode = std::clamp(config.coordinate_mode, 0, 2);
-
     if (g_menu_collapsed)
     {
         static bool s_fab_dragged = false;

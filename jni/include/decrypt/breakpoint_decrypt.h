@@ -1,11 +1,13 @@
 #pragma once
 
-// v40: 断点解密（decrypt_method=4）—— TwT 硬件执行断点 + 0xc220f8 数据流。
-// 依据 NOTES_v40_breakpoint_decrypt.md / antigravity_report4.md / antigravity_report5.md。
-// 本模块提供：
+// v40+: 断点解密（decrypt_method=4）—— 坐标采样/还原/校验/坐标表/回退逻辑 + TwT 硬件断点调度。
+// 依据 BlackSnow 结构分析资料（12_dfm_hok.md / 05_coordinate_mapping.md / 08_coordinate_algorithm_model.md）
+// 与 NOTES_v24.md / NOTES_v40_breakpoint_decrypt.md：
 //   1) 布局常量与 DecodeStackHit()（来自 0xc220f8 的 stack-slice 解析）
-//   2) Tick()/GetStatus()/TryReadCoordinate() 运行时（decrypt_method==4 时由 main 调 Tick）
-//   3) 与 TwT BP_* ABI 的对接（driver->twt_bp_*）
+//   2) FEncHandler / FEncVector / FEncTransform 结构体解析与明密文门禁
+//   3) 角色/组件坐标表键生成（BuildCoordinateKeys）、哈希表查询与年龄/跳跃门控
+//   4) 非驱动采样入口 SampleCoordinate（BP 表命中 -> FEnc 校验回退 -> 100cm 跳变抑制 -> Last-Good Hold）
+//   5) Tick()/GetStatus()/TryReadCoordinate() 运行时与 TwT BP_* ABI 对接（driver->twt_bp_* 保持不变）
 
 #include <cstddef>
 #include <cstdint>
@@ -33,7 +35,102 @@ inline constexpr uint32_t kOffB = 0x30;
 inline constexpr uint32_t kMaxStackRead = 0x40;
 inline constexpr uint32_t kStackBack = 0x500;
 inline constexpr uint64_t kPtrMask = 0x00ffffffffffffffULL;
+inline constexpr uint64_t kMinComponentPtr = 0x10000001ULL;
+inline constexpr uint64_t kMaxComponentPtr = 0xFFFFFFFFFFULL;
 inline constexpr uint32_t kHashSlots = 8192;
+inline constexpr uint16_t kPlainHandlerIndex = 0xFFFFU;
+inline constexpr float kMaxWorldCoordCm = 100000.0f;
+
+// DFM 组件加密偏移常量（与 Offsets.h / NOTES_v24.md 一致）
+inline constexpr uint64_t kRepLocationAbs = 0xB4ULL;
+inline constexpr uint64_t kRepHandlerAbs = 0xC0ULL;
+inline constexpr uint64_t kCompEncVectorOff = 0x148ULL;
+inline constexpr uint64_t kCompEncVectorHandlerOff = 0x154ULL;
+inline constexpr uint64_t kCompCopyOff = 0x160ULL;
+inline constexpr uint64_t kCompCopyHandlerOff = 0x16CULL;
+inline constexpr uint64_t kCompCopyAltHandlerOff = 0x174ULL;
+inline constexpr uint64_t kCompTransformOff = 0x210ULL;
+inline constexpr uint64_t kCompTranslationOff = 0x220ULL;
+inline constexpr uint64_t kCompTransformHandlerOff = 0x238ULL;
+
+// 指针规范化与组件合法性校验
+inline uint64_t ClearPointerTag(uint64_t raw) noexcept
+{
+    return raw & kPtrMask;
+}
+
+inline bool IsValidComponentPtr(uint64_t ptr) noexcept
+{
+    return ptr >= kMinComponentPtr &&
+           ptr <= kMaxComponentPtr &&
+           (ptr & 0x7ULL) == 0ULL;
+}
+
+// 坐标合法性校验（有限值 / 非零 / 反原点哨兵 / 反 100 哨兵 / 世界范围 / 反共线密文）
+bool IsValidWorldCoord(const float v[3]) noexcept;
+
+// FEncHandler（4B）：+0x0 uint16 Index(0xFFFF=明文), +0x2 int8 bEncrypted, +0x3 uint8 flags
+struct FEncHandler
+{
+    bool read_ok = false;
+    uint16_t index = kPlainHandlerIndex;
+    int8_t b_encrypted = 0;
+    uint8_t flags = 0;
+    uint32_t raw_u32 = 0;
+
+    bool IsPlain() const noexcept
+    {
+        return read_ok && index == kPlainHandlerIndex && b_encrypted == 0;
+    }
+    bool IsEncrypted() const noexcept
+    {
+        return read_ok &&
+               (b_encrypted != 0 ||
+                (index != kPlainHandlerIndex && (index != 0 || flags != 0)));
+    }
+    bool IsUnmarkedZero() const noexcept
+    {
+        return read_ok && raw_u32 == 0;
+    }
+    bool IsDynamic() const noexcept { return (flags & 0x01u) != 0; }
+    bool IsShareKey() const noexcept { return (flags & 0x02u) != 0; }
+};
+
+struct FEncVectorData
+{
+    bool read_ok = false;
+    float xyz[3] = {0.0f, 0.0f, 0.0f};
+    FEncHandler handler{};
+};
+
+struct FEncTransformData
+{
+    bool read_ok = false;
+    bool basis_ok = false;
+    float rotation[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+    float translation[3] = {0.0f, 0.0f, 0.0f};
+    float scale[3] = {1.0f, 1.0f, 1.0f};
+    FEncHandler handler{};
+};
+
+using ReadMemFn = bool (*)(uint64_t addr, void *buf, size_t len, void *ctx);
+
+FEncHandler DecodeFEncHandler(uint32_t raw) noexcept;
+bool DecodeFEncVector(const uint8_t buf[16], FEncVectorData &out) noexcept;
+bool DecodeFEncTransform(const uint8_t buf[48], FEncTransformData &out) noexcept;
+
+bool ReadFEncHandler(uint64_t handler_addr,
+                     FEncHandler &out,
+                     ReadMemFn read_fn = nullptr,
+                     void *read_ctx = nullptr) noexcept;
+bool ReadFEncVector(uint64_t vec_addr,
+                    FEncVectorData &out,
+                    ReadMemFn read_fn = nullptr,
+                    void *read_ctx = nullptr) noexcept;
+bool ReadFEncTransform(uint64_t tf_addr,
+                       FEncTransformData &out,
+                       ReadMemFn read_fn = nullptr,
+                       void *read_ctx = nullptr) noexcept;
 
 // 0xc220f8 的栈切片解析结果（vec3_a = 栈 +0x30，vec3_b = Q0 低 12B）。
 struct HitDecoded
@@ -57,6 +154,133 @@ inline uint32_t HashSlot(uint64_t k) noexcept
 bool DecodeStackHit(const uint8_t *stack_buf, size_t stack_len,
                     const uint8_t *q0_16, HitDecoded *out) noexcept;
 
+enum class KeyKind : uint8_t
+{
+    Unknown = 0,
+    RepMovementHandler,
+    RepMovementLocation,
+    RootTransformHandler,
+    RootEncVectorHandler,
+    RootCopyHandler,
+    RootDirect,
+    MeshTransformHandler,
+    MeshEncVectorHandler,
+    MeshCopyHandler,
+    MeshDirect,
+    ActorDirect,
+};
+
+struct KeyCandidate
+{
+    uint64_t key = 0;
+    KeyKind kind = KeyKind::Unknown;
+};
+
+constexpr size_t kMaxCoordinateKeys = 24;
+
+// 按 (actor, root, mesh) 生成去重且带优先级的坐标表键序列（优先 FEncHandler* 键）。
+size_t BuildCoordinateKeys(uint64_t actor,
+                           uint64_t root,
+                           uint64_t mesh,
+                           KeyCandidate *out_keys,
+                           size_t max_keys) noexcept;
+
+struct CoordTableMatch
+{
+    bool hit = false;
+    uint64_t matched_key = 0;
+    KeyKind key_kind = KeyKind::Unknown;
+    uint32_t tag = 0;
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    bool from_stack_fallback = false;
+    bool stale = false;
+    uint64_t seq = 0;
+    uint64_t age_ms = 0;
+};
+
+// 将解码后的命中写入坐标哈希表（供驱动断点回调及离线/非驱动路径复用）。
+bool StoreHitRecord(const HitDecoded &decoded, uint64_t timestamp_ms = 0);
+
+// 坐标表查询：支持单键查询与多键优先级查询（区分新鲜命中与陈旧回退）。
+bool QueryCoordinateKey(uint64_t key, uint64_t max_age_ms, CoordTableMatch &out);
+bool QueryCoordinateTable(uint64_t actor,
+                          uint64_t root,
+                          uint64_t mesh,
+                          uint64_t max_age_ms,
+                          CoordTableMatch &out);
+
+enum class SampleSource : uint8_t
+{
+    None = 0,
+    BreakpointQ0,
+    BreakpointStack,
+    PlainRepMovement,
+    PlainRootTransform,
+    PlainRootEncVector,
+    PlainRootCopy,
+    PlainMeshTransform,
+    LastGoodHold,
+};
+
+struct SampleRequest
+{
+    uint64_t actor = 0;
+    uint64_t root = 0;
+    uint64_t mesh = 0;
+    float observer[3] = {0.0f, 0.0f, 0.0f};
+    uint64_t frame_index = 0;
+    uint64_t session_id = 0;
+    float jump_threshold_cm = 100.0f;
+    uint32_t hold_max_frames = 12;
+    uint64_t max_bp_age_ms = 2500;
+    float compensation_z = 0.0f;
+    bool allow_plain_fallback = true;
+    bool allow_jump_suppression = true;
+    bool allow_last_good_hold = true;
+    ReadMemFn read_mem = nullptr;
+    void *read_ctx = nullptr;
+};
+
+struct SampleResult
+{
+    bool valid = false;
+    SampleSource source = SampleSource::None;
+    KeyKind matched_key_kind = KeyKind::Unknown;
+    uint64_t matched_key = 0;
+    float x = 0.0f;
+    float y = 0.0f;
+    float z = 0.0f;
+    float raw_x = 0.0f;
+    float raw_y = 0.0f;
+    float raw_z = 0.0f;
+    bool from_breakpoint_table = false;
+    bool fallback_used = false;
+    bool held_last_good = false;
+    bool jump_suppressed = false;
+    bool encrypted_detected = false;
+    float raw_jump_cm = 0.0f;
+    float output_jump_cm = 0.0f;
+    float reference_error_cm = 0.0f;
+    uint64_t reference_age_ms = 0;
+    uint32_t hold_frames_used = 0;
+    FEncHandler rep_handler{};
+    FEncHandler root_handler{};
+    FEncHandler root_vec_handler{};
+    FEncHandler mesh_handler{};
+    char decision[32] = "reject";
+};
+
+// 统一的非驱动坐标采样入口：
+//   1) 查断点坐标表（优先新鲜 Q0 -> stack vec3_a）
+//   2) 未命中/过期时按 FEncHandler 校验回退 RepMovement -> Root -> Mesh
+//   3) 100cm 跳变抑制与 Last-Good Hold 断帧保持
+bool SampleCoordinate(const SampleRequest &req, SampleResult &out);
+
+const char *SampleSourceName(SampleSource src) noexcept;
+const char *KeyKindName(KeyKind kind) noexcept;
+
 // 解密页状态快照（UI 卡用）
 struct Status
 {
@@ -71,19 +295,25 @@ struct Status
     int num_brps = -1;
     uint64_t total_hits = 0;   // 驱动总命中次数
     uint64_t entry_hits = 0;
-      uint64_t ret_hits = 0;
-      uint64_t probe_hits = 0;
-      uint64_t probe_ret_hits = 0;
-      uint64_t pending = 0;      // 上次查询时 ring buffer 可读条数
-      uint64_t stored = 0;       // 成功入库的记录数
-      uint64_t dropped = 0;      // 校验失败丢弃数
-      uint64_t queued = 0;       // 等待配对的入口记录数
-      uint64_t elapsed_ms = 0;   // 本轮启动至今毫秒数
-      int thread_idx = 0;        // 当前线程轮换序号
-      int thread_count = 0;      // 候选线程总数
-      char phase[48] = {};       // 实时阶段
-      char bp_tid_name[32] = {};
-      char last_error[160] = {};
+    uint64_t ret_hits = 0;
+    uint64_t probe_hits = 0;
+    uint64_t probe_ret_hits = 0;
+    uint64_t pending = 0;      // 上次查询时 ring buffer 可读条数
+    uint64_t stored = 0;       // 成功入库的记录数
+    uint64_t dropped = 0;      // 校验失败丢弃数
+    uint64_t queued = 0;       // 等待配对的入口记录数
+    uint64_t table_hits = 0;   // 坐标表命中次数
+    uint64_t table_misses = 0; // 坐标表未命中次数
+    uint64_t fallback_hits = 0;// FEnc 校验回退命中次数
+    uint64_t hold_hits = 0;    // Last-Good Hold 次数
+    uint64_t encrypted_skips = 0; // FEncHandler 密文拦截次数
+    uint64_t jump_rejects = 0; // 100cm 跳变抑制次数
+    uint64_t elapsed_ms = 0;   // 本轮启动至今毫秒数
+    int thread_idx = 0;        // 当前线程轮换序号
+    int thread_count = 0;      // 候选线程总数
+    char phase[48] = {};       // 实时阶段
+    char bp_tid_name[32] = {};
+    char last_error[160] = {};
 };
 
 // 由 main loop 每帧调用（内部限速）；只有 config.breakpoint_decrypt 为真时才工作。

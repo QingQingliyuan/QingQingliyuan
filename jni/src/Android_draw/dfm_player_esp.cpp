@@ -9,7 +9,7 @@
 #include "dfm_visibility.h"
 #include "draw.h"
 #include "physx_los.h"
-#include "decrypt/coordinate_selection.h"
+#include "Android_draw/coordinate_diagnostics.h"
 #include "decrypt/breakpoint_decrypt.h"
 #include "decrypt/dfm_coordinate_mapping.h"
 #include "decrypt/udp_coordinate_table.h"
@@ -31,19 +31,12 @@
 
 namespace
 {
-    constexpr uintptr_t kActorKind = 0x94;
-    constexpr uintptr_t kActorDisabled = 0;
     constexpr uintptr_t kEquipmentArray = 0x1D8;
-    constexpr uintptr_t kLiveMeshRotation = 0x1D0;
     constexpr float kDefaultCapsuleHalfHeightCm = 90.0f;
 
     constexpr int kBoneCount = 80;
     constexpr int kBoneStride = 48;
     constexpr int kBoneBytes = kBoneCount * kBoneStride;
-    constexpr uintptr_t kComponentVelocityOffset = 0x190;
-    constexpr float kUdpPredictionMaxSeconds = 0.35f;
-    constexpr float kMemoryVelocityBlend = 0.35f;
-    constexpr float kMemoryOnlyVelocityScale = 0.5f;
 
     constexpr ImU32 kPlayerColor = 0xFF0000FF;
     constexpr ImU32 kBotColor = 0xFFFFFFFF;
@@ -166,16 +159,6 @@ namespace
     QingQingliyuanCoordinates::Diagnostics g_coordinateDiagnostics{};
     std::uint64_t g_coordinateFrame = 0;
 
-    // 坐标解密：记录每个 Actor 上一帧采用的位置，用于「候选矩阵」的
-    // 时间连续性挑选。加密状态下状态位可能不可信，但同一实体的坐标
-    // 不会在一帧内跨越大半张地图，这个约束比 flag 更可靠。
-    struct LastActorPosition
-    {
-        Vector3 position{};
-        std::uint64_t frame = 0;
-    };
-    std::unordered_map<uintptr_t, LastActorPosition> g_lastActorPositions;
-
     // ---- UDP 解密 → 坐标表（大肥鱼粥 4.9 链路） ----
     // g_unpackPackets  ：内存采样次数（与 UDP 包数无关，仅 UI 计数）
     // g_unpackCoordinates：成功拿到坐标的次数
@@ -225,13 +208,6 @@ namespace
         bool udp = false;
         float capsuleHalfHeight = kDefaultCapsuleHalfHeightCm;
     };
-
-    void EnsureRuntimeServices()
-    {
-        // Position data is read from the current game structures.  The existing
-        // Driver remains the source for actor metadata, camera, bones,
-        // equipment and input state.
-    }
 
     bool IsFiniteTransform(const FTransform &transform)
     {
@@ -292,66 +268,6 @@ namespace
         rotation.z *= inverseLength;
         rotation.w *= inverseLength;
         return true;
-    }
-
-    bool ReadLiveMeshRotation(uintptr_t mesh, Quat &rotation)
-    {
-        rotation = {};
-        return driver != nullptr &&
-               IsPointer(mesh) &&
-               driver->read(
-                   mesh + kLiveMeshRotation,
-                   &rotation,
-                   sizeof(rotation)) &&
-               NormalizeQuaternion(rotation);
-    }
-
-    uint64_t SteadyNowNs()
-    {
-        return static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now().time_since_epoch())
-                .count());
-    }
-
-    bool ReadComponentVelocity(
-        uintptr_t root,
-        Vector3 &velocity)
-    {
-        if (!IsPointer(root) ||
-            !driver->read(
-                root + kComponentVelocityOffset,
-                &velocity,
-                sizeof(velocity)) ||
-            !IsFiniteVector(velocity))
-        {
-            return false;
-        }
-        const float speed = std::sqrt(
-            velocity.x * velocity.x +
-            velocity.y * velocity.y +
-            velocity.z * velocity.z);
-        return std::isfinite(speed) && speed < 2500.0f;
-    }
-
-    Quat BoneRotatorToQuaternion(FRotator rotation)
-    {
-        constexpr float kDegreesToRadians =
-            static_cast<float>(M_PI) / 180.0f;
-        const float pitch = rotation.Pitch * kDegreesToRadians * 0.5f;
-        const float yaw = rotation.Yaw * kDegreesToRadians * 0.5f;
-        const float roll = rotation.Roll * kDegreesToRadians * 0.5f;
-        const float sp = std::sin(pitch);
-        const float cp = std::cos(pitch);
-        const float sy = std::sin(yaw);
-        const float cy = std::cos(yaw);
-        const float sr = std::sin(roll);
-        const float cr = std::cos(roll);
-        return Quat{
-            cr * sp * sy - sr * cp * cy,
-            -cr * sp * cy - sr * cp * sy,
-            cr * cp * sy - sr * sp * cy,
-            cr * cp * cy + sr * sp * sy};
     }
 
     std::string HeroTag(int64_t heroId)
@@ -804,14 +720,14 @@ namespace
         ++g_coordinateDiagnostics.sampled;
         CountUnpackSample();
 
-        qingqingliyuan::babao::EntitySnapshot snapshot{};
+        uint64_t rawRoot = 0;
         const bool rootPointerRead = driver->read(
             actor + Offset::Actor::RootComponent,
-            &snapshot.rawComponent, sizeof(snapshot.rawComponent));
+            &rawRoot, sizeof(rawRoot));
         const uintptr_t root = static_cast<uintptr_t>(
-            qingqingliyuan::babao::ClearPointerTag(snapshot.rawComponent));
+            QingQingliyuanBreakpointDecrypt::ClearPointerTag(rawRoot));
         const bool rootPointerValid = rootPointerRead &&
-            qingqingliyuan::babao::IsValidComponent(root);
+            QingQingliyuanBreakpointDecrypt::IsValidComponentPtr(root);
 
         const uintptr_t capsule =
             driver->read<uintptr_t>(
@@ -868,23 +784,44 @@ namespace
             }
         }
 
-        // 断点解密优先：命中后经坐标范围校验并走统一胶囊/锚点渲染；未命中不得阻断 DFM 坐标管线。
+        // 断点解密优先（非驱动采样管线：坐标表命中 -> FEnc 门禁 -> 跳变抑制/Last-Good Hold）。
+        bool bpEncryptedDetected = false;
         if (config.breakpoint_decrypt)
         {
-            float bx = 0.0f, by = 0.0f, bz = 0.0f;
-            bool hit = rootPointerValid &&
-                QingQingliyuanBreakpointDecrypt::TryReadCoordinate(root, bx, by, bz);
-            if (!hit && actor != 0 && actor != root)
-                hit = QingQingliyuanBreakpointDecrypt::TryReadCoordinate(actor, bx, by, bz);
-            if (!hit && IsPointer(mesh) && mesh != root && mesh != actor)
-                hit = QingQingliyuanBreakpointDecrypt::TryReadCoordinate(mesh, bx, by, bz);
-            if (hit)
+            QingQingliyuanBreakpointDecrypt::SampleRequest bpReq{};
+            bpReq.actor = actor;
+            bpReq.root = rootPointerValid ? root : 0;
+            bpReq.mesh = IsPointer(mesh) ? mesh : 0;
+            bpReq.observer[0] = observer.x;
+            bpReq.observer[1] = observer.y;
+            bpReq.observer[2] = observer.z;
+            bpReq.frame_index = g_coordinateFrame;
+            bpReq.session_id = worldSession;
+            bpReq.jump_threshold_cm = static_cast<float>(config.dfm_jump_threshold_cm);
+            bpReq.hold_max_frames = static_cast<std::uint32_t>(config.dfm_hold_max_frames);
+            bpReq.compensation_z = static_cast<float>(config.coordinate_compensation);
+            bpReq.allow_plain_fallback = !config.dfm_coord_mapping;
+            bpReq.allow_jump_suppression = config.dfm_jump_suppress;
+            bpReq.allow_last_good_hold = config.dfm_last_good_hold;
+
+            QingQingliyuanBreakpointDecrypt::SampleResult bpRes{};
+            const bool bpOk = QingQingliyuanBreakpointDecrypt::SampleCoordinate(bpReq, bpRes);
+            bpEncryptedDetected = bpRes.encrypted_detected;
+
+            if (bpOk && (bpRes.from_breakpoint_table ||
+                         bpRes.source == QingQingliyuanBreakpointDecrypt::SampleSource::LastGoodHold ||
+                         !config.dfm_coord_mapping))
             {
-                const float finalZ = bz + static_cast<float>(config.coordinate_compensation);
+                const dfm::coord::CoordinateSource mappedSrc =
+                    bpRes.from_breakpoint_table
+                        ? dfm::coord::CoordinateSource::BreakpointDecrypt
+                        : (bpRes.held_last_good
+                               ? dfm::coord::CoordinateSource::LastGoodHold
+                               : dfm::coord::CoordinateSource::RootComponent);
                 if (dfm::coord::SharedMapping().RecordExternalResult(
                         actor, root, mesh,
-                        dfm::coord::CoordinateSource::BreakpointDecrypt,
-                        {bx, by, finalZ},
+                        mappedSrc,
+                        {bpRes.x, bpRes.y, bpRes.z},
                         g_coordinateFrame,
                         worldSession,
                         config.dfm_region,
@@ -893,18 +830,33 @@ namespace
                     component = {};
                     component.Rotation.w = 1.0f;
                     component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
-                    component.Translation = Vector3{bx, by, finalZ};
+                    component.Translation = Vector3{bpRes.x, bpRes.y, bpRes.z};
                     result.memoryFallback = true;
                     result.udp = true;
                     ++g_espStats.coordOk;
-                    ++g_espStats.coordBp;
+                    if (bpRes.from_breakpoint_table)
+                    {
+                        ++g_espStats.coordBp;
+                        g_coordinateDiagnostics.lastSource =
+                            QingQingliyuanCoordinates::Source::Breakpoint;
+                    }
+                    else if (bpRes.held_last_good)
+                    {
+                        ++g_espStats.coordHold;
+                        g_coordinateDiagnostics.lastSource =
+                            QingQingliyuanCoordinates::Source::LastGoodHold;
+                    }
+                    else
+                    {
+                        ++g_espStats.coordRoot;
+                        g_coordinateDiagnostics.lastSource =
+                            QingQingliyuanCoordinates::Source::Root;
+                    }
                     ++g_coordinateDiagnostics.succeeded;
                     CountUnpackCoordinate();
-                    g_coordinateDiagnostics.lastSource =
-                        QingQingliyuanCoordinates::Source::None;
-                    g_coordinateDiagnostics.lastX = bx;
-                    g_coordinateDiagnostics.lastY = by;
-                    g_coordinateDiagnostics.lastZ = finalZ;
+                    g_coordinateDiagnostics.lastX = bpRes.x;
+                    g_coordinateDiagnostics.lastY = bpRes.y;
+                    g_coordinateDiagnostics.lastZ = bpRes.z;
                     return true;
                 }
             }
@@ -921,15 +873,28 @@ namespace
             qingqingliyuan::udp::SharedPipeline().GetStats().state ==
             qingqingliyuan::udp::PipelineState::Decoding;
 
-        // 读取 Mesh ComponentToWorld
+        // 读取 Mesh ComponentToWorld（并按 FEncHandler 过滤密文）
         ++g_coordinateDiagnostics.mesh.attempted;
         FTransform meshTransform{};
-        const bool meshReadOk =
+        bool meshReadOk =
             IsPointer(mesh) &&
             driver->read(
                 mesh + Offset::Mesh::Transform,
                 &meshTransform,
                 sizeof(meshTransform));
+        bool meshEncrypted = false;
+        if (meshReadOk)
+        {
+            uint32_t rawHandler = 0;
+            std::memcpy(&rawHandler, meshTransform.TailPad, sizeof(rawHandler));
+            const auto meshHandler =
+                QingQingliyuanBreakpointDecrypt::DecodeFEncHandler(rawHandler);
+            if (meshHandler.IsEncrypted())
+            {
+                meshEncrypted = true;
+                meshReadOk = false;
+            }
+        }
         g_coordinateDiagnostics.mesh.readOk += meshReadOk;
         bool meshTransformOk = meshReadOk && IsFiniteTransformBasis(meshTransform);
         if (meshTransformOk)
@@ -965,13 +930,38 @@ namespace
         if (meshTranslationOk)
             ++g_espStats.coordMeshValid;
 
-        // 读取 RootComponent ComponentToWorld
+        // 读取 RootComponent ComponentToWorld（并按 FEncHandler 过滤密文，密文时尝试 FEncVector/Copy）
         FTransform rootTransform{};
         if (rootPointerValid)
             ++g_coordinateDiagnostics.root.attempted;
-        const bool rootReadOk = rootPointerValid &&
+        bool rootReadOk = rootPointerValid &&
             driver->read(root + Offset::Component::Transform,
                          &rootTransform, sizeof(rootTransform));
+        bool rootEncrypted = false;
+        if (rootReadOk)
+        {
+            uint32_t rawHandler = 0;
+            std::memcpy(&rawHandler, rootTransform.TailPad, sizeof(rawHandler));
+            const auto rootHandler =
+                QingQingliyuanBreakpointDecrypt::DecodeFEncHandler(rawHandler);
+            if (rootHandler.IsEncrypted())
+            {
+                rootEncrypted = true;
+                rootReadOk = false;
+                QingQingliyuanBreakpointDecrypt::FEncVectorData encVec{};
+                if (QingQingliyuanBreakpointDecrypt::ReadFEncVector(
+                        root + QingQingliyuanBreakpointDecrypt::kCompEncVectorOff, encVec) &&
+                    !encVec.handler.IsEncrypted() &&
+                    dfm::coord::IsReasonableCoordinate({encVec.xyz[0], encVec.xyz[1], encVec.xyz[2]}))
+                {
+                    rootTransform = {};
+                    rootTransform.Rotation.w = 1.0f;
+                    rootTransform.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
+                    rootTransform.Translation = Vector3{encVec.xyz[0], encVec.xyz[1], encVec.xyz[2]};
+                    rootReadOk = true;
+                }
+            }
+        }
         g_coordinateDiagnostics.root.readOk += rootReadOk;
         const bool rootTransformBasisOk =
             rootReadOk && IsFiniteTransformBasis(rootTransform);
@@ -987,10 +977,22 @@ namespace
         if (rootTranslationOk)
             ++g_espStats.coordRootValid;
 
-        // 读取 AActor::ReplicatedMovement.Location
+        // 读取 AActor::ReplicatedMovement.Location（并按 FEncHandler 过滤密文）
         Vector3 repPos{};
-        const bool repReadOk =
+        bool repReadOk =
             driver->read(actor + Offset::RepMovement::LocationAbs, &repPos, sizeof(repPos));
+        bool repEncrypted = false;
+        if (repReadOk)
+        {
+            QingQingliyuanBreakpointDecrypt::FEncHandler repHandler{};
+            if (QingQingliyuanBreakpointDecrypt::ReadFEncHandler(
+                    actor + Offset::RepMovement::LocationHandlerAbs, repHandler) &&
+                repHandler.IsEncrypted())
+            {
+                repEncrypted = true;
+                repReadOk = false;
+            }
+        }
 
         // 优先走 DFM 坐标管线（不再用 V14 的旧 candidate 覆盖）
         if (config.dfm_coord_mapping)
@@ -1049,7 +1051,8 @@ namespace
             if (!mapped.valid)
             {
                 ++g_espStats.coordFail;
-                if (mapped.rejectReason == dfm::coord::RejectReason::Range ||
+                if (bpEncryptedDetected || meshEncrypted || rootEncrypted || repEncrypted ||
+                    mapped.rejectReason == dfm::coord::RejectReason::Range ||
                     mapped.rejectReason == dfm::coord::RejectReason::Nan ||
                     !rootPointerValid)
                 {
@@ -1080,7 +1083,6 @@ namespace
             result.udp = !meshTransformOk ||
                 mapped.source == dfm::coord::CoordinateSource::DfmUdpInterpreter;
 
-            g_lastActorPositions[actor] = {component.Translation, g_coordinateFrame};
             ++g_espStats.coordOk;
             ++g_coordinateDiagnostics.succeeded;
             CountUnpackCoordinate();
@@ -1097,9 +1099,8 @@ namespace
                 g_coordinateDiagnostics.lastSource = QingQingliyuanCoordinates::Source::Udp;
                 break;
             case dfm::coord::CoordinateSource::CoordinateDfmInterpreter:
-                ++g_espStats.coordB;
-                g_coordinateDiagnostics.lastSource = QingQingliyuanCoordinates::Source::CandidateB;
-                ++g_coordinateDiagnostics.candidateB.selected;
+                ++g_espStats.coordInterp;
+                g_coordinateDiagnostics.lastSource = QingQingliyuanCoordinates::Source::CoordInterp;
                 break;
             case dfm::coord::CoordinateSource::RootComponent:
                 ++g_espStats.coordRoot;
@@ -1112,7 +1113,13 @@ namespace
                 ++g_coordinateDiagnostics.mesh.selected;
                 break;
             case dfm::coord::CoordinateSource::ReplicatedMovement:
+                ++g_espStats.coordRep;
+                g_coordinateDiagnostics.lastSource = QingQingliyuanCoordinates::Source::RepMovement;
+                break;
             case dfm::coord::CoordinateSource::LastGoodHold:
+                ++g_espStats.coordHold;
+                g_coordinateDiagnostics.lastSource = QingQingliyuanCoordinates::Source::LastGoodHold;
+                break;
             default:
                 g_coordinateDiagnostics.lastSource = QingQingliyuanCoordinates::Source::None;
                 break;
@@ -1156,9 +1163,10 @@ namespace
             result.memoryFallback = true;
             result.udp = !meshTransformOk;
             ++g_espStats.coordOk;
+            ++g_espStats.coordRep;
             ++g_coordinateDiagnostics.succeeded;
             CountUnpackCoordinate();
-            g_coordinateDiagnostics.lastSource = QingQingliyuanCoordinates::Source::None;
+            g_coordinateDiagnostics.lastSource = QingQingliyuanCoordinates::Source::RepMovement;
             g_coordinateDiagnostics.lastX = component.Translation.x;
             g_coordinateDiagnostics.lastY = component.Translation.y;
             g_coordinateDiagnostics.lastZ = component.Translation.z;
@@ -2257,11 +2265,26 @@ namespace
 namespace QingQingliyuanCoordinates
 {
     Diagnostics GetDiagnostics() noexcept { return g_coordinateDiagnostics; }
+    const char *SourceName(Source source) noexcept
+    {
+        switch (source)
+        {
+        case Source::None: return "None";
+        case Source::Mesh: return "Mesh transform";
+        case Source::Root: return "Root transform";
+        case Source::Udp: return "UDP decrypt";
+        case Source::Emu: return "外部模拟解密";
+        case Source::Breakpoint: return "断点解密";
+        case Source::CoordInterp: return "CoordInterp";
+        case Source::RepMovement: return "RepMovement";
+        case Source::LastGoodHold: return "LastGoodHold";
+        }
+        return "Unknown";
+    }
     void ResetDiagnostics() noexcept
     {
         g_coordinateDiagnostics = {};
         g_coordinateFrame = 0;
-        g_lastActorPositions.clear();
     }
 }
 
@@ -2275,7 +2298,6 @@ namespace DFMPlayerEsp
         g_espStats = {};
         QingQingliyuanCoordinates::ResetDiagnostics();
         g_udpMatchedIds.clear();
-        g_lastActorPositions.clear();
         g_radarDragging = false;
         g_radarDragOffsetX = 0;
         g_radarDragOffsetY = 0;
@@ -2288,7 +2310,6 @@ namespace DFMPlayerEsp
         dfm::coord::SharedMapping().Reset();
         g_espStats = {};
         QingQingliyuanCoordinates::ResetDiagnostics();
-        g_lastActorPositions.clear();
     }
 
     Stats GetStats()
@@ -2332,8 +2353,6 @@ namespace DFMPlayerEsp
         g_coordinateDiagnostics.frame = ++g_coordinateFrame;
         if (!draw)
             return;
-
-        EnsureRuntimeServices();
 
         // UDP 解密结果 → 坐标表（每帧一次，与相机帧是否建立无关）
         g_udpMatchedIds.clear();
