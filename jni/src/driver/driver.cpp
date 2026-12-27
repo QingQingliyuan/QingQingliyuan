@@ -2073,7 +2073,13 @@ bool paradise_driver::twt_bp_uninst(uint64_t handle)
     if (twt_fd < 0 || handle == 0)
         return false;
     uint64_t h = handle;
-    return twt_ioctl_locked(TWT_BP_UNINST, &h);
+    if (!twt_ioctl_locked(TWT_BP_UNINST, &h))
+    {
+        DRIVER_LOGW("twt_bp_uninst failed: handle=0x%llX errno=%d (%s)",
+                    static_cast<unsigned long long>(handle), errno, strerror(errno));
+        return false;
+    }
+    return true;
 }
 
 bool paradise_driver::twt_bp_get_hit_count(uint64_t handle,

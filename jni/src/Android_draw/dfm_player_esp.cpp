@@ -13,6 +13,7 @@
 #include "decrypt/breakpoint_decrypt.h"
 #include "decrypt/dfm_coordinate_mapping.h"
 #include "decrypt/udp_coordinate_table.h"
+#include "emu/emu_log.h"
 #include "emu/emu_runtime.h"
 
 #include <algorithm>
@@ -1388,8 +1389,39 @@ namespace
             (stateDead & 1u) != 0u;
         if (player.down)
             return false;
-        player.isBot =
-            driver->read<uint32_t>(actor + Offset::Actor::BotValue) != 0;
+        uint32_t botValue = 0;
+        const bool botReadOk = driver->read(
+            actor + Offset::Actor::BotValue, &botValue, sizeof(botValue));
+        constexpr uint32_t kBotMask =
+            static_cast<uint32_t>(Offset::Constants::BOT_IDENTIFIER);
+        player.isBot = botReadOk &&
+            (((botValue & kBotMask) != 0u) || (botValue == kBotMask));
+
+        {
+            static std::unordered_map<uintptr_t, uint64_t> loggedBotActors;
+            static size_t totalBotLogs = 0;
+            if (loggedBotActors.size() > 256)
+                loggedBotActors.clear();
+            const uint64_t packedState =
+                (static_cast<uint64_t>(botReadOk ? 1u : 0u) << 32) | botValue;
+            auto itLog = loggedBotActors.find(actor);
+            if (totalBotLogs < 64 &&
+                (itLog == loggedBotActors.end() || itLog->second != packedState))
+            {
+                loggedBotActors[actor] = packedState;
+                ++totalBotLogs;
+                EMU_LOGI("player-bot-check: actor=0x%llX class=%s ps=0x%llX read_ok=%d "
+                         "botValue=0x%X(%u) mask=0x%X isBot=%d",
+                         static_cast<unsigned long long>(actor),
+                         actorRecord.className.c_str(),
+                         static_cast<unsigned long long>(player.playerState),
+                         botReadOk ? 1 : 0,
+                         botValue,
+                         botValue,
+                         kBotMask,
+                         player.isBot ? 1 : 0);
+            }
+        }
 
         if (config.ignore_bot && player.isBot)
             return false;
