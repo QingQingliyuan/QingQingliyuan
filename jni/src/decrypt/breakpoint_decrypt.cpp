@@ -895,18 +895,20 @@ void Tick(int32_t pid, uint64_t libUE4)
                  static_cast<unsigned long long>(total_probe_ret));
     }
     else if (g_installed && total_entry == 0 && total_probe == 0 &&
-             now - g_install_ms >= 2500 &&
-             g_thread_idx + 1 < g_thread_candidates.size())
+             g_install_ms != 0 && NowMs() > g_install_ms &&
+             NowMs() - g_install_ms >= 8000)
     {
-        const int32_t oldTid = g_bp_tid;
-        const std::string oldName = g_bp_tid_name;
-        ++g_thread_idx;
-        const ThreadCandidate &nextTc = g_thread_candidates[g_thread_idx];
-        EMU_LOGW("bpdecrypt: 0 hits on tid=%d(%s) after 2.5s (BP_INST may be single-task); rotating to tid=%d(%s)",
-                 oldTid, oldName.c_str(), nextTc.tid, nextTc.name.c_str());
-        std::snprintf(g_phase, sizeof(g_phase), "轮换线程");
-        if (!InstallBreakpointsForTid(nextTc.tid, nextTc.name.c_str()))
-            g_install_fail_ms = now;
+        // 不再自动轮换：卸载 tgid 断点后，GameThread 常因调试寄存器被反作弊占满返回
+        // ENOSPC(28)，结果两边都没有断点。保持当前已装好的 tgid 断点持续等待命中。
+        static uint64_t lastWarnMs = 0;
+        if (NowMs() - lastWarnMs >= 8000)
+        {
+            lastWarnMs = NowMs();
+            EMU_LOGW("bpdecrypt: 0 hits on tid=%d(%s) after %llums, keeping this tid (rotation disabled to avoid ENOSPC)",
+                     g_bp_tid, g_bp_tid_name,
+                     static_cast<unsigned long long>(NowMs() - g_install_ms));
+        }
+        std::snprintf(g_phase, sizeof(g_phase), "等待命中");
     }
     else if (g_installed && total_probe > 0 && total_entry == 0 &&
              !g_recheck_fn_done && now - g_install_ms >= 2500)
