@@ -1191,6 +1191,31 @@ namespace
                     return true;
                 }
             }
+            // 备用坐标源：AActor::ReplicatedMovement.Location。远端真人的
+            // 权威位置通常在这里；即使 ComponentToWorld 被加密/改写，它仍可能可用。
+            {
+                Vector3 rep{};
+                if (driver->read(actor + Offset::RepMovement::LocationAbs, &rep, sizeof(rep)) &&
+                    IsFiniteVector(rep) &&
+                    (rep.x != 0.0f || rep.y != 0.0f || rep.z != 0.0f))
+                {
+                    component.Translation = Vector3{
+                        rep.x,
+                        rep.y,
+                        rep.z + static_cast<float>(config.coordinate_compensation)};
+                    result.memoryFallback = true;
+                    result.udp = true;
+                    ++g_espStats.coordOk;
+                    ++g_coordinateDiagnostics.succeeded;
+                    CountUnpackCoordinate();
+                    g_coordinateDiagnostics.lastSource =
+                        QingQingliyuanCoordinates::Source::None;
+                    g_coordinateDiagnostics.lastX = rep.x;
+                    g_coordinateDiagnostics.lastY = rep.y;
+                    g_coordinateDiagnostics.lastZ = rep.z;
+                    return true;
+                }
+            }
             ++g_espStats.coordFail;
             if ((snapshot.candidateARead &&
                  !qingqingliyuan::babao::IsCandidateAStatusValid(snapshot.candidateA)) ||
