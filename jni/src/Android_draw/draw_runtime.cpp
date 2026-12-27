@@ -526,35 +526,68 @@ void DrawTabDecrypt()
             "dfm-coordinate 状态",
             dfm::coord::StatusName(md.lastStatus),
             md.lastStatus == dfm::coord::CoordinateStatus::Ok ? &okCol : &warnCol);
+
+        char udpStateBuf[160]{};
+        std::snprintf(udpStateBuf, sizeof(udpStateBuf),
+                      "%s (%s)",
+                      dfm::coord::InterpreterCategoryName(md.udpInterpreterState),
+                      dfm::coord::InterpreterStateName(md.udpInterpreterState));
         qqly::ui::KpiRow(
             "UDP 解释器",
-            dfm::coord::InterpreterStateName(md.udpInterpreterState),
-            md.udpInterpreterState == dfm::coord::InterpreterState::Ready ? &okCol : &warnCol);
+            udpStateBuf,
+            md.udpInterpreterState == dfm::coord::InterpreterState::Ready
+                ? &okCol
+                : (std::strcmp(dfm::coord::InterpreterCategoryName(md.udpInterpreterState), "error") == 0
+                       ? &errCol
+                       : &warnCol));
+
+        char coordStateBuf[160]{};
+        std::snprintf(coordStateBuf, sizeof(coordStateBuf),
+                      "%s (%s)",
+                      dfm::coord::InterpreterCategoryName(md.coordInterpreterState),
+                      dfm::coord::InterpreterStateName(md.coordInterpreterState));
         qqly::ui::KpiRow(
             "坐标解释器",
-            dfm::coord::InterpreterStateName(md.coordInterpreterState),
+            coordStateBuf,
             md.coordInterpreterState == dfm::coord::InterpreterState::Ready
                 ? &okCol
-                : (md.coordInterpreterState == dfm::coord::InterpreterState::Api30Required ? &errCol : &warnCol));
+                : (std::strcmp(dfm::coord::InterpreterCategoryName(md.coordInterpreterState), "error") == 0
+                       ? &errCol
+                       : &warnCol));
 
-        char buf[224]{};
+        char buf[256]{};
         std::snprintf(buf, sizeof(buf),
-                      "%.1f cm | age %u 帧 | API %d",
+                      "%.1f cm / %u 帧 (API %d | reject=%s)",
                       md.lastReferenceError,
                       static_cast<unsigned int>(md.lastReferenceAge),
-                      md.androidApiLevel);
-        qqly::ui::KpiRow("reference_error / age", buf);
+                      md.androidApiLevel,
+                      dfm::coord::RejectReasonName(md.lastRejectReason));
+        qqly::ui::KpiRow("ref_err / ref_age", buf);
 
         std::snprintf(buf, sizeof(buf),
-                      "UDP %u | 解释 %u | Rep %u | Root %u | Mesh %u | Hold %u | 抑跳 %u",
+                      "有效 %u(累计 %llu) | 非法拒绝 %u(累计 %llu: 范围 %u / NaN %u) | 跳变抑制 %u(累计 %llu) | Hold %u(累计 %llu)",
+                      static_cast<unsigned int>(md.resolvedCount),
+                      static_cast<unsigned long long>(md.totalValidCount),
+                      static_cast<unsigned int>(md.invalidRejectedCount),
+                      static_cast<unsigned long long>(md.totalInvalidRejectedCount),
+                      static_cast<unsigned int>(md.rangeRejectedCount),
+                      static_cast<unsigned int>(md.nanRejectedCount),
+                      static_cast<unsigned int>(md.countJumpSuppressed),
+                      static_cast<unsigned long long>(md.totalJumpSuppressed),
+                      static_cast<unsigned int>(md.countLastGoodHold),
+                      static_cast<unsigned long long>(md.totalLastGoodHold));
+        qqly::ui::KpiRow("坐标质量计数", buf);
+
+        std::snprintf(buf, sizeof(buf),
+                      "Breakpoint %u | UDP %u | 解释 %u | RepMovement %u | Root %u | Mesh %u | Hold %u",
+                      static_cast<unsigned int>(md.countBreakpoint),
                       static_cast<unsigned int>(md.countUdp),
                       static_cast<unsigned int>(md.countCoordInterp),
                       static_cast<unsigned int>(md.countRepMovement),
                       static_cast<unsigned int>(md.countRoot),
                       static_cast<unsigned int>(md.countMesh),
-                      static_cast<unsigned int>(md.countLastGoodHold),
-                      static_cast<unsigned int>(md.countJumpSuppressed));
-        qqly::ui::KpiRow("源命中统计", buf);
+                      static_cast<unsigned int>(md.countLastGoodHold));
+        qqly::ui::KpiRow("源命中分布", buf);
 
         if (md.sessionField[0] != '\0')
         {

@@ -176,114 +176,6 @@ namespace
     };
     std::unordered_map<uintptr_t, LastActorPosition> g_lastActorPositions;
 
-    float CandidateDistance(const Vector3 &a, const Vector3 &b)
-    {
-        const float dx = a.x - b.x;
-        const float dy = a.y - b.y;
-        const float dz = a.z - b.z;
-        return std::sqrt(dx * dx + dy * dy + dz * dz);
-    }
-
-    bool IsPlausibleDecryptedPosition(const Vector3 &position)
-    {
-        return qingqingliyuan::babao::IsValidCoordinate(
-            {position.x, position.y, position.z});
-    }
-
-    // 「坐标解密」= 候选矩阵挑选：
-    //   1) A(+0x168) / B(+0x220) / Mesh / Root 全部作为候选；
-    //   2) 不再强制要求 A 的状态位合法（加密账号的状态位可能被改写）；
-    //   3) 有历史位置时按时间连续性选，没有历史时按离相机最近选；
-    //   4) A/B 优先，Mesh/Root 加惩罚，避免骨骼矩阵把点甩飞。
-    bool PickDecryptedCandidate(
-        uintptr_t actor,
-        const qingqingliyuan::babao::EntitySnapshot &snapshot,
-        bool meshValid,
-        const Vector3 &meshPosition,
-        bool rootValid,
-        const Vector3 &rootPosition,
-        const Vector3 &observer,
-        Vector3 &out,
-        QingQingliyuanCoordinates::Source &source)
-    {
-        struct Candidate
-        {
-            Vector3 position{};
-            QingQingliyuanCoordinates::Source source = QingQingliyuanCoordinates::Source::None;
-            float penalty = 0.0f;
-        };
-        Candidate candidates[4]{};
-        size_t count = 0;
-        const auto addCandidate =
-            [&](const Vector3 &position, QingQingliyuanCoordinates::Source kind, float penalty)
-        {
-            if (count >= 4 || !IsPlausibleDecryptedPosition(position))
-                return;
-            candidates[count++] = {position, kind, penalty};
-        };
-        if (snapshot.candidateARead)
-            addCandidate({snapshot.candidateA.x, snapshot.candidateA.y,
-                          snapshot.candidateA.z},
-                         QingQingliyuanCoordinates::Source::CandidateA, 0.0f);
-        if (snapshot.candidateBRead)
-            addCandidate(Vector3{snapshot.candidateB.x,
-                                 snapshot.candidateB.y,
-                                 snapshot.candidateB.z},
-                         QingQingliyuanCoordinates::Source::CandidateB, 0.0f);
-        if (meshValid)
-            addCandidate(meshPosition, QingQingliyuanCoordinates::Source::Mesh, 5000.0f);
-        if (rootValid)
-            addCandidate(rootPosition, QingQingliyuanCoordinates::Source::Root, 8000.0f);
-        if (count == 0)
-            return false;
-
-        const auto last = g_lastActorPositions.find(actor);
-        const bool hasLast = last != g_lastActorPositions.end() &&
-            g_coordinateFrame >= last->second.frame &&
-            g_coordinateFrame - last->second.frame <= 8;
-
-        float bestScore = std::numeric_limits<float>::max();
-        size_t best = 0;
-        for (size_t index = 0; index < count; ++index)
-        {
-            float score = 0.0f;
-            if (hasLast)
-            {
-                score = CandidateDistance(candidates[index].position,
-                                          last->second.position);
-                // 允许载具/传送等突变，但把大跳变排到最后。
-                if (score > 10000.0f)
-                    score += 100000.0f;
-            }
-            else
-            {
-                score = CandidateDistance(candidates[index].position, observer);
-            }
-            score += candidates[index].penalty;
-            if (score < bestScore)
-            {
-                bestScore = score;
-                best = index;
-            }
-        }
-
-        out = candidates[best].position;
-        source = candidates[best].source;
-        g_lastActorPositions[actor] = {out, g_coordinateFrame};
-        if (g_lastActorPositions.size() > 512)
-        {
-            for (auto it = g_lastActorPositions.begin();
-                 it != g_lastActorPositions.end();)
-            {
-                if (g_coordinateFrame - it->second.frame > 32)
-                    it = g_lastActorPositions.erase(it);
-                else
-                    ++it;
-            }
-        }
-        return true;
-    }
-
     // ---- UDP 解密 → 坐标表（大肥鱼粥 4.9 链路） ----
     // g_unpackPackets  ：内存采样次数（与 UDP 包数无关，仅 UI 计数）
     // g_unpackCoordinates：成功拿到坐标的次数
@@ -921,270 +813,6 @@ namespace
         const bool rootPointerValid = rootPointerRead &&
             qingqingliyuan::babao::IsValidComponent(root);
 
-        // 外部模拟解密（Unicorn）：按 RootComponent 查坐标环。
-        // 这条链路只有位置，没有骨骼旋转，所以按「仅位置」模式绘制。
-        if (config.emu_decrypt && rootPointerValid)
-        {
-            emu::SetComponentHint(root);
-            float ex = 0.0f, ey = 0.0f, ez = 0.0f;
-            if (emu::TryReadCoordinate(root, ex, ey, ez))
-            {
-                const float finalZ = ez + static_cast<float>(config.coordinate_compensation);
-                component = {};
-                component.Rotation.w = 1.0f;
-                component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
-                component.Translation = Vector3{ex, ey, finalZ};
-                result.memoryFallback = true;
-                result.udp = true;
-                ++g_espStats.coordOk;
-                ++g_espStats.coordEmu;
-                ++g_coordinateDiagnostics.succeeded;
-                CountUnpackCoordinate();
-                g_coordinateDiagnostics.lastSource =
-                    QingQingliyuanCoordinates::Source::Emu;
-                g_coordinateDiagnostics.lastX = ex;
-                g_coordinateDiagnostics.lastY = ey;
-                g_coordinateDiagnostics.lastZ = ez;
-                dfm::coord::SharedMapping().RecordExternalResult(
-                    actor, root, mesh,
-                    dfm::coord::CoordinateSource::EmuDecrypt,
-                    {ex, ey, finalZ},
-                    g_coordinateFrame,
-                    static_cast<std::uint64_t>(game_world()),
-                    config.dfm_region,
-                    config.dfm_coord_log);
-                return true;
-            }
-        }
-
-        // v40 断点解密：沿用最新版采样表，命中后把真实坐标交给 V14 的绘制链。
-        if (config.breakpoint_decrypt && rootPointerValid)
-        {
-            float bx = 0.0f, by = 0.0f, bz = 0.0f;
-            bool hit = QingQingliyuanBreakpointDecrypt::TryReadCoordinate(root, bx, by, bz);
-            if (!hit && actor != 0 && actor != root)
-                hit = QingQingliyuanBreakpointDecrypt::TryReadCoordinate(actor, bx, by, bz);
-            if (!hit && mesh != 0 && mesh != root && mesh != actor)
-                hit = QingQingliyuanBreakpointDecrypt::TryReadCoordinate(mesh, bx, by, bz);
-            if (hit)
-            {
-                const float finalZ = bz + static_cast<float>(config.coordinate_compensation);
-                component = {};
-                component.Rotation.w = 1.0f;
-                component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
-                component.Translation = Vector3{bx, by, finalZ};
-                result.memoryFallback = true;
-                result.udp = true;
-                ++g_espStats.coordOk;
-                ++g_espStats.coordBp;
-                ++g_coordinateDiagnostics.succeeded;
-                CountUnpackCoordinate();
-                g_coordinateDiagnostics.lastSource =
-                    QingQingliyuanCoordinates::Source::None;
-                g_coordinateDiagnostics.lastX = bx;
-                g_coordinateDiagnostics.lastY = by;
-                g_coordinateDiagnostics.lastZ = bz;
-                dfm::coord::SharedMapping().RecordExternalResult(
-                    actor, root, mesh,
-                    dfm::coord::CoordinateSource::BreakpointDecrypt,
-                    {bx, by, finalZ},
-                    g_coordinateFrame,
-                    static_cast<std::uint64_t>(game_world()),
-                    config.dfm_region,
-                    config.dfm_coord_log);
-                return true;
-            }
-        }
-
-        // UDP 坐标读取（供 DFM 坐标映射或原有 UDP 优先路径使用）
-        float udpX = 0.0f, udpY = 0.0f, udpZ = 0.0f;
-        std::uint32_t udpMatchedId = 0;
-        const bool udpLookupHit =
-            config.udp_decrypt &&
-            qingqingliyuan::udp::SharedCoordinates().Lookup(
-                actor, udpX, udpY, udpZ, &udpMatchedId);
-
-        // 解密方式 = UDP 且「UDP 优先」（未开启 DFM 映射管线时走原直通路径）
-        if (!config.dfm_coord_mapping && config.udp_decrypt && config.udp_priority && udpLookupHit)
-        {
-            component = {};
-            component.Rotation.w = 1.0f;
-            component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
-            component.Translation = Vector3{
-                udpX,
-                udpY,
-                udpZ + static_cast<float>(config.coordinate_compensation)};
-            result.memoryFallback = true;
-            result.udp = true;
-            ++g_espStats.coordOk;
-            ++g_espStats.coordUdp;
-            ++g_coordinateDiagnostics.succeeded;
-            CountUnpackCoordinate();
-            ++g_udpCoordHits;
-            g_udpMatchedIds.insert(udpMatchedId);
-            g_coordinateDiagnostics.lastSource =
-                QingQingliyuanCoordinates::Source::Udp;
-            g_coordinateDiagnostics.lastX = udpX;
-            g_coordinateDiagnostics.lastY = udpY;
-            g_coordinateDiagnostics.lastZ = udpZ;
-            return true;
-        }
-
-        ++g_coordinateDiagnostics.mesh.attempted;
-        const bool meshReadOk =
-            driver->read(
-                mesh + Offset::Mesh::Transform,
-                &component,
-                sizeof(component));
-        g_coordinateDiagnostics.mesh.readOk += meshReadOk;
-        bool meshTransformOk = meshReadOk && IsFiniteTransformBasis(component);
-        bool meshBasisOk = false;
-        if (meshTransformOk)
-        {
-            Quat normalized = component.Rotation;
-            meshBasisOk =
-                NormalizeQuaternion(normalized) &&
-                IsPlausibleScale(component.Scale3D);
-            if (meshBasisOk)
-                component.Rotation = normalized;
-        }
-        if (!meshBasisOk)
-            meshTransformOk = false;
-        // v14：世界坐标只看平移是否合理。四元数/缩放被改写时 basis 会失败，
-        // 但 Translation 仍然是引擎算好的世界坐标，不该跟着一起丢。
-        const bool meshTranslationOk =
-            meshReadOk && IsWorldVector(component.Translation);
-        const bool meshPositionOk = meshTransformOk && meshTranslationOk;
-        g_coordinateDiagnostics.mesh.valid += meshPositionOk;
-        if (meshTranslationOk)
-            ++g_espStats.coordMeshValid;
-
-        if (!meshTransformOk)
-        {
-            component = {};
-            component.Rotation.w = 1.0f;
-            component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
-        }
-
-        Quat liveMeshRotation{};
-        const bool liveMeshRotationOk =
-            ReadLiveMeshRotation(mesh, liveMeshRotation);
-
-        FTransform rootTransform{};
-        if (rootPointerValid) ++g_coordinateDiagnostics.root.attempted;
-        const bool rootReadOk = rootPointerValid &&
-            driver->read(root + Offset::Component::Transform,
-                &rootTransform, sizeof(rootTransform));
-        g_coordinateDiagnostics.root.readOk += rootReadOk;
-        const bool rootTransformBasisOk =
-            rootReadOk &&
-            IsFiniteTransformBasis(rootTransform);
-
-        const bool rootTranslationOk =
-            rootReadOk && IsWorldVector(rootTransform.Translation);
-        const bool rootTransformPositionOk =
-            rootTransformBasisOk &&
-            rootTranslationOk;
-        g_coordinateDiagnostics.root.valid += rootTransformPositionOk;
-        if (rootTranslationOk)
-            ++g_espStats.coordRootValid;
-
-        const auto mode = static_cast<QingQingliyuanCoordinates::Mode>(
-            std::clamp(config.coordinate_mode, 0, 4));
-        const bool readA = mode == QingQingliyuanCoordinates::Mode::Automatic ||
-            mode == QingQingliyuanCoordinates::Mode::CandidateA;
-        const bool readB = mode == QingQingliyuanCoordinates::Mode::Automatic ||
-            mode == QingQingliyuanCoordinates::Mode::CandidateB;
-        if (rootPointerValid && readA)
-        {
-            ++g_coordinateDiagnostics.candidateA.attempted;
-            snapshot.candidateARead = driver->read(
-                root + Offset::Component::Position,
-                &snapshot.candidateA, sizeof(snapshot.candidateA));
-            g_coordinateDiagnostics.candidateA.readOk += snapshot.candidateARead;
-        }
-        const bool candidateAValid = snapshot.candidateARead &&
-            qingqingliyuan::babao::IsCandidateAStatusValid(snapshot.candidateA) &&
-            qingqingliyuan::babao::IsValidCoordinate(
-                {snapshot.candidateA.x, snapshot.candidateA.y, snapshot.candidateA.z});
-        g_coordinateDiagnostics.candidateA.valid += candidateAValid;
-        // v14：Automatic 也总是读 B。B 是世界坐标，A 只是相对坐标；
-        // 只读 A 会拿到「合法但偏移」的值，方框就会整体偏。
-        if (rootPointerValid && readB)
-        {
-            ++g_coordinateDiagnostics.candidateB.attempted;
-            snapshot.candidateBRead = driver->read(
-                root + Offset::Component::Position2,
-                &snapshot.candidateB, sizeof(snapshot.candidateB));
-            g_coordinateDiagnostics.candidateB.readOk += snapshot.candidateBRead;
-        }
-        const bool candidateBValid = snapshot.candidateBRead &&
-            qingqingliyuan::babao::IsValidCoordinate(snapshot.candidateB);
-        g_coordinateDiagnostics.candidateB.valid += candidateBValid;
-        // A/B 都读到且差值 >1m：说明 A 确实被改写/加密。只统计，不参与选择。
-        if (candidateAValid && candidateBValid)
-        {
-            const float dx = snapshot.candidateA.x - snapshot.candidateB.x;
-            const float dy = snapshot.candidateA.y - snapshot.candidateB.y;
-            const float dz = snapshot.candidateA.z - snapshot.candidateB.z;
-            const float deltaCm = std::sqrt(dx * dx + dy * dy + dz * dz);
-            if (deltaCm > 100.0f)
-            {
-                ++g_espStats.coordAbMismatch;
-                if (deltaCm > g_espStats.coordAbMaxCm)
-                    g_espStats.coordAbMaxCm = deltaCm;
-            }
-        }
-
-        QingQingliyuanCoordinates::SelectionInput input{};
-        input.snapshot = snapshot;
-        input.observer = {observer.x, observer.y, observer.z};
-        input.meshPosition = {component.Translation.x, component.Translation.y, component.Translation.z};
-        input.rootPosition = {rootTransform.Translation.x, rootTransform.Translation.y, rootTransform.Translation.z};
-        input.meshValid = meshTranslationOk;
-        input.rootValid = rootTranslationOk;
-        // Original mode preserves the legacy relative-location fallback.
-        if (mode == QingQingliyuanCoordinates::Mode::Original && !input.rootValid && rootPointerValid)
-        {
-            Vector3 relative{};
-            const bool relativeReadOk = driver->read(root + Offset::Component::Position,
-                &relative, sizeof(relative));
-            input.rootValid = relativeReadOk && IsWorldVector(relative);
-            // Stats count candidate availability per actor, not individual reads.
-            g_coordinateDiagnostics.root.readOk += !rootReadOk && relativeReadOk;
-            g_coordinateDiagnostics.root.valid += input.rootValid;
-            input.rootPosition = {relative.x, relative.y, relative.z};
-        }
-        QingQingliyuanCoordinates::SelectionResult selected{};
-        // 坐标解密（候选矩阵）：加密账号的 A/B 状态位可能被改写，
-        // 这里不再信任 flag，用「坐标本身合理 + 帧间连续」来挑选。
-        // 只要该模式开启，就先走候选矩阵；挑不出再回落到标准选择。
-        bool coordInterpValid = false;
-        Vector3 coordInterpPos{};
-        QingQingliyuanCoordinates::Source coordInterpSource =
-            QingQingliyuanCoordinates::Source::None;
-        if (config.coordinate_decrypt || config.dfm_coord_interpreter)
-        {
-            if (PickDecryptedCandidate(
-                    actor,
-                    snapshot,
-                    meshPositionOk,
-                    component.Translation,
-                    rootTransformPositionOk,
-                    rootTransform.Translation,
-                    observer,
-                    coordInterpPos,
-                    coordInterpSource))
-            {
-                coordInterpValid = true;
-                selected.valid = true;
-                selected.position = {coordInterpPos.x, coordInterpPos.y, coordInterpPos.z};
-                selected.source = coordInterpSource;
-            }
-        }
-        if (!selected.valid)
-            selected = QingQingliyuanCoordinates::Select(input, mode);
-
         const uintptr_t capsule =
             driver->read<uintptr_t>(
                 actor + Offset::Character::CapsuleComponent);
@@ -1201,14 +829,170 @@ namespace
             }
         }
 
-        // 读取 AActor::ReplicatedMovement.Location（供 DFM 坐标映射管线与兜底共用）
-        Vector3 repPos{};
-        const bool repValid =
-            driver->read(actor + Offset::RepMovement::LocationAbs, &repPos, sizeof(repPos)) &&
-            IsFiniteVector(repPos) &&
-            IsWorldVector(repPos) &&
-            qingqingliyuan::babao::IsValidCoordinate({repPos.x, repPos.y, repPos.z});
+        const std::uint64_t worldSession = static_cast<std::uint64_t>(game_world());
 
+        // 外部模拟解密（Unicorn）：按 RootComponent 查坐标环。
+        if (config.emu_decrypt && rootPointerValid)
+        {
+            emu::SetComponentHint(root);
+            float ex = 0.0f, ey = 0.0f, ez = 0.0f;
+            if (emu::TryReadCoordinate(root, ex, ey, ez))
+            {
+                const float finalZ = ez + static_cast<float>(config.coordinate_compensation);
+                if (dfm::coord::SharedMapping().RecordExternalResult(
+                        actor, root, mesh,
+                        dfm::coord::CoordinateSource::EmuDecrypt,
+                        {ex, ey, finalZ},
+                        g_coordinateFrame,
+                        worldSession,
+                        config.dfm_region,
+                        config.dfm_coord_log))
+                {
+                    component = {};
+                    component.Rotation.w = 1.0f;
+                    component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
+                    component.Translation = Vector3{ex, ey, finalZ};
+                    result.memoryFallback = true;
+                    result.udp = true;
+                    ++g_espStats.coordOk;
+                    ++g_espStats.coordEmu;
+                    ++g_coordinateDiagnostics.succeeded;
+                    CountUnpackCoordinate();
+                    g_coordinateDiagnostics.lastSource =
+                        QingQingliyuanCoordinates::Source::Emu;
+                    g_coordinateDiagnostics.lastX = ex;
+                    g_coordinateDiagnostics.lastY = ey;
+                    g_coordinateDiagnostics.lastZ = finalZ;
+                    return true;
+                }
+            }
+        }
+
+        // 断点解密优先：命中后经坐标范围校验并走统一胶囊/锚点渲染；未命中不得阻断 DFM 坐标管线。
+        if (config.breakpoint_decrypt)
+        {
+            float bx = 0.0f, by = 0.0f, bz = 0.0f;
+            bool hit = rootPointerValid &&
+                QingQingliyuanBreakpointDecrypt::TryReadCoordinate(root, bx, by, bz);
+            if (!hit && actor != 0 && actor != root)
+                hit = QingQingliyuanBreakpointDecrypt::TryReadCoordinate(actor, bx, by, bz);
+            if (!hit && IsPointer(mesh) && mesh != root && mesh != actor)
+                hit = QingQingliyuanBreakpointDecrypt::TryReadCoordinate(mesh, bx, by, bz);
+            if (hit)
+            {
+                const float finalZ = bz + static_cast<float>(config.coordinate_compensation);
+                if (dfm::coord::SharedMapping().RecordExternalResult(
+                        actor, root, mesh,
+                        dfm::coord::CoordinateSource::BreakpointDecrypt,
+                        {bx, by, finalZ},
+                        g_coordinateFrame,
+                        worldSession,
+                        config.dfm_region,
+                        config.dfm_coord_log))
+                {
+                    component = {};
+                    component.Rotation.w = 1.0f;
+                    component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
+                    component.Translation = Vector3{bx, by, finalZ};
+                    result.memoryFallback = true;
+                    result.udp = true;
+                    ++g_espStats.coordOk;
+                    ++g_espStats.coordBp;
+                    ++g_coordinateDiagnostics.succeeded;
+                    CountUnpackCoordinate();
+                    g_coordinateDiagnostics.lastSource =
+                        QingQingliyuanCoordinates::Source::None;
+                    g_coordinateDiagnostics.lastX = bx;
+                    g_coordinateDiagnostics.lastY = by;
+                    g_coordinateDiagnostics.lastZ = finalZ;
+                    return true;
+                }
+            }
+        }
+
+        // UDP 坐标表查询
+        float udpX = 0.0f, udpY = 0.0f, udpZ = 0.0f;
+        std::uint32_t udpMatchedId = 0;
+        const bool udpLookupHit =
+            config.udp_decrypt &&
+            qingqingliyuan::udp::SharedCoordinates().Lookup(
+                actor, udpX, udpY, udpZ, &udpMatchedId);
+        const bool udpDecoding =
+            qingqingliyuan::udp::SharedPipeline().GetStats().state ==
+            qingqingliyuan::udp::PipelineState::Decoding;
+
+        // 读取 Mesh ComponentToWorld
+        ++g_coordinateDiagnostics.mesh.attempted;
+        FTransform meshTransform{};
+        const bool meshReadOk =
+            IsPointer(mesh) &&
+            driver->read(
+                mesh + Offset::Mesh::Transform,
+                &meshTransform,
+                sizeof(meshTransform));
+        g_coordinateDiagnostics.mesh.readOk += meshReadOk;
+        bool meshTransformOk = meshReadOk && IsFiniteTransformBasis(meshTransform);
+        if (meshTransformOk)
+        {
+            Quat normalized = meshTransform.Rotation;
+            const bool meshBasisOk =
+                NormalizeQuaternion(normalized) &&
+                IsPlausibleScale(meshTransform.Scale3D);
+            if (meshBasisOk)
+                meshTransform.Rotation = normalized;
+            else
+                meshTransformOk = false;
+        }
+        if (meshTransformOk)
+        {
+            component = meshTransform;
+        }
+        else
+        {
+            component = {};
+            component.Rotation.w = 1.0f;
+            component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
+        }
+
+        const bool meshTranslationOk =
+            meshReadOk &&
+            dfm::coord::IsReasonableCoordinate(
+                {meshTransform.Translation.x,
+                 meshTransform.Translation.y,
+                 meshTransform.Translation.z});
+        const bool meshPositionOk = meshTransformOk && meshTranslationOk;
+        g_coordinateDiagnostics.mesh.valid += meshPositionOk;
+        if (meshTranslationOk)
+            ++g_espStats.coordMeshValid;
+
+        // 读取 RootComponent ComponentToWorld
+        FTransform rootTransform{};
+        if (rootPointerValid)
+            ++g_coordinateDiagnostics.root.attempted;
+        const bool rootReadOk = rootPointerValid &&
+            driver->read(root + Offset::Component::Transform,
+                         &rootTransform, sizeof(rootTransform));
+        g_coordinateDiagnostics.root.readOk += rootReadOk;
+        const bool rootTransformBasisOk =
+            rootReadOk && IsFiniteTransformBasis(rootTransform);
+        const bool rootTranslationOk =
+            rootReadOk &&
+            dfm::coord::IsReasonableCoordinate(
+                {rootTransform.Translation.x,
+                 rootTransform.Translation.y,
+                 rootTransform.Translation.z});
+        const bool rootTransformPositionOk =
+            rootTransformBasisOk && rootTranslationOk;
+        g_coordinateDiagnostics.root.valid += rootTransformPositionOk;
+        if (rootTranslationOk)
+            ++g_espStats.coordRootValid;
+
+        // 读取 AActor::ReplicatedMovement.Location
+        Vector3 repPos{};
+        const bool repReadOk =
+            driver->read(actor + Offset::RepMovement::LocationAbs, &repPos, sizeof(repPos));
+
+        // 优先走 DFM 坐标管线（不再用 V14 的旧 candidate 覆盖）
         if (config.dfm_coord_mapping)
         {
             dfm::coord::MappingInput mapIn{};
@@ -1217,7 +1001,7 @@ namespace
             mapIn.mesh = mesh;
             mapIn.observer = {observer.x, observer.y, observer.z};
             mapIn.frameIndex = g_coordinateFrame;
-            mapIn.sessionId = static_cast<std::uint64_t>(game_world());
+            mapIn.sessionId = worldSession;
             mapIn.regionCode = config.dfm_region;
             mapIn.coordinateCompensation = static_cast<float>(config.coordinate_compensation);
             mapIn.allowJumpSuppression = config.dfm_jump_suppress;
@@ -1227,35 +1011,21 @@ namespace
             mapIn.sourcePriorityMode = config.dfm_coord_priority;
             mapIn.enableCoordLog = config.dfm_coord_log;
             mapIn.udpEnabled = config.udp_decrypt;
-            mapIn.udpRunningOk =
-                qingqingliyuan::udp::SharedPipeline().GetStats().state ==
-                qingqingliyuan::udp::PipelineState::Decoding;
+            mapIn.udpRunningOk = udpDecoding;
             mapIn.coordInterpEnabled =
                 config.coordinate_decrypt || config.dfm_coord_interpreter;
 
-            if (udpLookupHit && (config.udp_priority || config.dfm_coord_priority == 3))
+            if (udpLookupHit && udpDecoding)
             {
                 mapIn.udpInterpreter = {true, {udpX, udpY, udpZ}, false};
             }
-            if (coordInterpValid)
-            {
-                mapIn.coordInterpreter = {
-                    true, {coordInterpPos.x, coordInterpPos.y, coordInterpPos.z}, false};
-            }
-            else if (selected.valid &&
-                     (selected.source == QingQingliyuanCoordinates::Source::CandidateA ||
-                      selected.source == QingQingliyuanCoordinates::Source::CandidateB))
-            {
-                mapIn.coordInterpreter = {
-                    true,
-                    {selected.position.x, selected.position.y, selected.position.z},
-                    false};
-            }
-            if (repValid)
+            // 原生 DFM 坐标解释器若未就绪，不把中间值注入 coordInterpreter
+            mapIn.coordInterpreter = {false, {}, false};
+            if (repReadOk)
             {
                 mapIn.replicatedMovement = {true, {repPos.x, repPos.y, repPos.z}, false};
             }
-            if (rootTranslationOk)
+            if (rootReadOk)
             {
                 mapIn.rootComponent = {
                     true,
@@ -1264,32 +1034,23 @@ namespace
                      rootTransform.Translation.z},
                     rootTransformBasisOk};
             }
-            if (meshTranslationOk)
+            if (meshReadOk)
             {
                 mapIn.meshComponent = {
                     true,
-                    {component.Translation.x,
-                     component.Translation.y,
-                     component.Translation.z},
+                    {meshTransform.Translation.x,
+                     meshTransform.Translation.y,
+                     meshTransform.Translation.z},
                     meshTransformOk};
             }
 
-            dfm::coord::MappingResult mapped =
+            const dfm::coord::MappingResult mapped =
                 dfm::coord::SharedMapping().Resolve(mapIn);
-            // 若优先级模式没选中但未走 UDP 优先的 UDP 坐标有效，按配置兜底一次
-            if (!mapped.valid && udpLookupHit)
-            {
-                mapIn.udpInterpreter = {true, {udpX, udpY, udpZ}, false};
-                mapped = dfm::coord::SharedMapping().Resolve(mapIn);
-            }
-
             if (!mapped.valid)
             {
                 ++g_espStats.coordFail;
-                if ((snapshot.candidateARead &&
-                     !qingqingliyuan::babao::IsCandidateAStatusValid(snapshot.candidateA)) ||
-                    (snapshot.candidateBRead &&
-                     !qingqingliyuan::babao::IsValidCoordinate(snapshot.candidateB)) ||
+                if (mapped.rejectReason == dfm::coord::RejectReason::Range ||
+                    mapped.rejectReason == dfm::coord::RejectReason::Nan ||
                     !rootPointerValid)
                 {
                     ++g_espStats.coordSuspect;
@@ -1313,12 +1074,11 @@ namespace
                     400.0f);
             }
 
-            const bool isMeshOrRoot =
-                mapped.source == dfm::coord::CoordinateSource::MeshComponentToWorld ||
-                mapped.source == dfm::coord::CoordinateSource::RootComponent;
             result.memoryFallback =
                 mapped.source != dfm::coord::CoordinateSource::MeshComponentToWorld;
-            result.udp = !meshTransformOk && !isMeshOrRoot;
+            // 无有效 Mesh 骨骼基（或来自 UDP/Hold）时使用统一胶囊体，避免错误骨骼矩阵画飞
+            result.udp = !meshTransformOk ||
+                mapped.source == dfm::coord::CoordinateSource::DfmUdpInterpreter;
 
             g_lastActorPositions[actor] = {component.Translation, g_coordinateFrame};
             ++g_espStats.coordOk;
@@ -1338,10 +1098,7 @@ namespace
                 break;
             case dfm::coord::CoordinateSource::CoordinateDfmInterpreter:
                 ++g_espStats.coordB;
-                g_coordinateDiagnostics.lastSource =
-                    coordInterpSource != QingQingliyuanCoordinates::Source::None
-                        ? coordInterpSource
-                        : QingQingliyuanCoordinates::Source::CandidateB;
+                g_coordinateDiagnostics.lastSource = QingQingliyuanCoordinates::Source::CandidateB;
                 ++g_coordinateDiagnostics.candidateB.selected;
                 break;
             case dfm::coord::CoordinateSource::RootComponent:
@@ -1366,107 +1123,90 @@ namespace
             return true;
         }
 
-        if (!selected.valid)
+        // 未启用 DFM 坐标映射开关时的兜底路径（仍严格执行范围与有限性校验）
+        const bool repValid =
+            repReadOk &&
+            dfm::coord::IsReasonableCoordinate({repPos.x, repPos.y, repPos.z});
+        if (config.udp_decrypt && config.udp_priority && udpLookupHit &&
+            dfm::coord::IsReasonableCoordinate({udpX, udpY, udpZ}))
         {
-            // UDP 解密兜底：内存候选全废时，用解出来的坐标表按 actor 命中。
-            if (udpLookupHit)
-            {
-                component.Translation = Vector3{
-                    udpX,
-                    udpY,
-                    udpZ + static_cast<float>(config.coordinate_compensation)};
-                result.memoryFallback = true;
-                result.udp = true;
-                ++g_espStats.coordOk;
-                ++g_espStats.coordUdp;
-                ++g_coordinateDiagnostics.succeeded;
-                CountUnpackCoordinate();
-                ++g_udpCoordHits;
-                g_udpMatchedIds.insert(udpMatchedId);
-                g_coordinateDiagnostics.lastSource =
-                    QingQingliyuanCoordinates::Source::Udp;
-                g_coordinateDiagnostics.lastX = udpX;
-                g_coordinateDiagnostics.lastY = udpY;
-                g_coordinateDiagnostics.lastZ = udpZ;
-                return true;
-            }
-            // 备用坐标源：AActor::ReplicatedMovement.Location。远端真人的
-            // 权威位置通常在这里；即使 ComponentToWorld 被加密/改写，它仍可能可用。
-            if (repValid)
-            {
-                component.Translation = Vector3{
-                    repPos.x,
-                    repPos.y,
-                    repPos.z + static_cast<float>(config.coordinate_compensation)};
-                result.memoryFallback = true;
-                result.udp = true;
-                ++g_espStats.coordOk;
-                ++g_coordinateDiagnostics.succeeded;
-                CountUnpackCoordinate();
-                g_coordinateDiagnostics.lastSource =
-                    QingQingliyuanCoordinates::Source::None;
-                g_coordinateDiagnostics.lastX = repPos.x;
-                g_coordinateDiagnostics.lastY = repPos.y;
-                g_coordinateDiagnostics.lastZ = repPos.z;
-                return true;
-            }
-            ++g_espStats.coordFail;
-            if ((snapshot.candidateARead &&
-                 !qingqingliyuan::babao::IsCandidateAStatusValid(snapshot.candidateA)) ||
-                (snapshot.candidateBRead &&
-                 !qingqingliyuan::babao::IsValidCoordinate(snapshot.candidateB)) ||
-                !rootPointerValid)
-            {
-                ++g_espStats.coordSuspect;
-            }
-            ++g_coordinateDiagnostics.failed;
-            return false;
+            component = {};
+            component.Rotation.w = 1.0f;
+            component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
+            component.Translation = Vector3{
+                udpX, udpY, udpZ + static_cast<float>(config.coordinate_compensation)};
+            result.memoryFallback = true;
+            result.udp = true;
+            ++g_espStats.coordOk;
+            ++g_espStats.coordUdp;
+            ++g_coordinateDiagnostics.succeeded;
+            CountUnpackCoordinate();
+            ++g_udpCoordHits;
+            g_udpMatchedIds.insert(udpMatchedId);
+            g_coordinateDiagnostics.lastSource = QingQingliyuanCoordinates::Source::Udp;
+            g_coordinateDiagnostics.lastX = component.Translation.x;
+            g_coordinateDiagnostics.lastY = component.Translation.y;
+            g_coordinateDiagnostics.lastZ = component.Translation.z;
+            return true;
         }
-        // Preserve mesh rotation/scale for bones; replace only the selected origin.
-        component.Translation = Vector3{selected.position.x, selected.position.y, selected.position.z};
-        // 内存坐标可信 → 顺手把 UDP 样本按位置就近绑定到这个 actor。
-        // 这是 id 语义未闭合时的通用解法：绑定一次后 Lookup 直接命中。
-        if (config.udp_decrypt)
+        if (repValid)
         {
-            qingqingliyuan::udp::SharedCoordinates().Associate(
-                actor,
-                component.Translation.x,
-                component.Translation.y,
-                component.Translation.z,
-                400.0f);
+            component.Translation = Vector3{
+                repPos.x, repPos.y, repPos.z + static_cast<float>(config.coordinate_compensation)};
+            result.memoryFallback = true;
+            result.udp = !meshTransformOk;
+            ++g_espStats.coordOk;
+            ++g_coordinateDiagnostics.succeeded;
+            CountUnpackCoordinate();
+            g_coordinateDiagnostics.lastSource = QingQingliyuanCoordinates::Source::None;
+            g_coordinateDiagnostics.lastX = component.Translation.x;
+            g_coordinateDiagnostics.lastY = component.Translation.y;
+            g_coordinateDiagnostics.lastZ = component.Translation.z;
+            return true;
         }
-        result.memoryFallback = selected.source != QingQingliyuanCoordinates::Source::Mesh;
-        // 没有可信 Mesh 旋转时一律只画位置，避免用单位矩阵解骨骼画飞。
-        result.udp = !meshTransformOk &&
-            selected.source != QingQingliyuanCoordinates::Source::Mesh;
-        g_lastActorPositions[actor] = {
-            Vector3{selected.position.x, selected.position.y, selected.position.z},
-            g_coordinateFrame};
-        ++g_espStats.coordOk;
-        switch (selected.source)
+        if (rootTranslationOk)
         {
-        case QingQingliyuanCoordinates::Source::CandidateA: ++g_espStats.coordA; break;
-        case QingQingliyuanCoordinates::Source::CandidateB: ++g_espStats.coordB; break;
-        case QingQingliyuanCoordinates::Source::Mesh: ++g_espStats.coordMesh; break;
-        case QingQingliyuanCoordinates::Source::Root: ++g_espStats.coordRoot; break;
-        default: break;
+            component.Translation = Vector3{
+                rootTransform.Translation.x,
+                rootTransform.Translation.y,
+                rootTransform.Translation.z + static_cast<float>(config.coordinate_compensation)};
+            result.memoryFallback = true;
+            result.udp = !meshTransformOk;
+            ++g_espStats.coordOk;
+            ++g_espStats.coordRoot;
+            ++g_coordinateDiagnostics.succeeded;
+            ++g_coordinateDiagnostics.root.selected;
+            CountUnpackCoordinate();
+            g_coordinateDiagnostics.lastSource = QingQingliyuanCoordinates::Source::Root;
+            g_coordinateDiagnostics.lastX = component.Translation.x;
+            g_coordinateDiagnostics.lastY = component.Translation.y;
+            g_coordinateDiagnostics.lastZ = component.Translation.z;
+            return true;
         }
-        ++g_coordinateDiagnostics.succeeded;
-        CountUnpackCoordinate();
-        g_coordinateDiagnostics.lastSource = selected.source;
-        g_coordinateDiagnostics.lastX = selected.position.x;
-        g_coordinateDiagnostics.lastY = selected.position.y;
-        g_coordinateDiagnostics.lastZ = selected.position.z;
-        switch (selected.source)
+        if (meshTranslationOk)
         {
-        case QingQingliyuanCoordinates::Source::CandidateA: ++g_coordinateDiagnostics.candidateA.selected; break;
-        case QingQingliyuanCoordinates::Source::CandidateB: ++g_coordinateDiagnostics.candidateB.selected; break;
-        case QingQingliyuanCoordinates::Source::Mesh: ++g_coordinateDiagnostics.mesh.selected; break;
-        case QingQingliyuanCoordinates::Source::Root: ++g_coordinateDiagnostics.root.selected; break;
-        default: break;
+            component.Translation = Vector3{
+                meshTransform.Translation.x,
+                meshTransform.Translation.y,
+                meshTransform.Translation.z + static_cast<float>(config.coordinate_compensation)};
+            result.memoryFallback = false;
+            result.udp = !meshTransformOk;
+            ++g_espStats.coordOk;
+            ++g_espStats.coordMesh;
+            ++g_coordinateDiagnostics.succeeded;
+            ++g_coordinateDiagnostics.mesh.selected;
+            CountUnpackCoordinate();
+            g_coordinateDiagnostics.lastSource = QingQingliyuanCoordinates::Source::Mesh;
+            g_coordinateDiagnostics.lastX = component.Translation.x;
+            g_coordinateDiagnostics.lastY = component.Translation.y;
+            g_coordinateDiagnostics.lastZ = component.Translation.z;
+            return true;
         }
 
-        return true;
+        ++g_espStats.coordFail;
+        ++g_espStats.coordSuspect;
+        ++g_coordinateDiagnostics.failed;
+        return false;
     }
 
     bool ReadBones(
@@ -1715,22 +1455,50 @@ namespace
         PlayerData &player,
         const FTransform &component)
     {
-        // UDP 坐标来自服务端记录，只有位置，没有可信的 Mesh 旋转/缩放。
-        // 拿 Mesh 骨骼矩阵去解算会把点甩到天边，所以 UDP 路径直接用解出的
-        // 坐标当锚点，构造一个最小可见点集（头/脚），方框、雷达、屏上点
-        // 和距离都落在人身上。
-        if (player.udpPosition)
+        // 统一按 DFM 实体胶囊/脚底原点锚定：
+        // - 有有效 Mesh 骨骼基时，将 Pelvis 锚定到最终有效坐标 player.actorPosition，
+        //   使骨骼/方框/血条共用同一最终坐标与同一帧相机矩阵；
+        // - 无有效骨骼基或读取失败时，构造以该最终坐标为胶囊中心的统一胶囊点集，仅画框与血条。
+        if (!player.udpPosition &&
+            ReadBones(
+                player.mesh,
+                component,
+                frame.projection,
+                player.bones,
+                player.position,
+                &player.actorPosition))
         {
+            // 骨骼模式下，以骨骼和同一帧矩阵正常投影
+        }
+        else
+        {
+            player.udpPosition = true;
             const Vector3 anchor = component.Translation;
-            player.bones.world[Pelvis] = anchor;
-            player.bones.world[Head] = Vector3{
+            if (!dfm::coord::IsReasonableCoordinate({anchor.x, anchor.y, anchor.z}))
+                return false;
+            const Vector3 headWorld{
                 anchor.x,
                 anchor.y,
-                anchor.z + player.capsuleHalfHeight * 2.0f};
+                anchor.z + player.capsuleHalfHeight * 0.85f};
+            const Vector3 footWorld{
+                anchor.x,
+                anchor.y,
+                anchor.z - player.capsuleHalfHeight};
+            player.bones.world[Pelvis] = anchor;
+            player.bones.world[Head] = headWorld;
+            player.bones.world[Neck] = Vector3{
+                anchor.x,
+                anchor.y,
+                anchor.z + player.capsuleHalfHeight * 0.65f};
+            player.bones.world[LeftFoot] = footWorld;
+            player.bones.world[RightFoot] = footWorld;
             for (size_t slot = 0; slot < BoneSlotCount; ++slot)
             {
-                if (slot == Pelvis || slot == Head)
+                if (slot == Pelvis || slot == Head || slot == Neck ||
+                    slot == LeftFoot || slot == RightFoot)
+                {
                     continue;
+                }
                 player.bones.world[slot] = anchor;
             }
             for (size_t slot = 0; slot < BoneSlotCount; ++slot)
@@ -1741,15 +1509,6 @@ namespace
                 player.bones.depth[slot] = projected.depth;
             }
             player.position = player.bones.world[Head];
-        }
-        else if (!ReadBones(
-                     player.mesh,
-                     component,
-                     frame.projection,
-                     player.bones,
-                     player.position))
-        {
-            return false;
         }
 
         player.bones.blocked.fill(true);
@@ -2133,31 +1892,13 @@ namespace
 
         if (player.udpPosition)
         {
-            // UDP 坐标没有可信骨骼：只画「立杆 + 头点」，避免用错矩阵画出乱线。
+            // 无骨骼时以同一最终坐标的胶囊中心/头点统一画框、中心线与血条
             const ImVec2 &head = player.bones.screen[Head];
-            const ImVec2 &feet = player.bones.screen[Pelvis];
-            if (config.line)
-            {
-                draw->AddLine(
-                    ImVec2(head.x, head.y),
-                    ImVec2(feet.x, feet.y),
-                    player.color,
-                    1.5f);
-            }
-            draw->AddCircleFilled(head, 4.0f, player.color);
-            draw->AddCircleFilled(feet, 3.0f, player.color);
-            if (config.box)
-            {
-                const float span = PlayerSpan(player, 1.4f);
-                const float halfWidth = std::max(span * 0.5f, 6.0f);
-                draw->AddRect(
-                    ImVec2(feet.x - halfWidth, head.y - 4.0f),
-                    ImVec2(feet.x + halfWidth, feet.y + 4.0f),
-                    player.color,
-                    0.0f,
-                    0,
-                    1.0f);
-            }
+            const ImVec2 &feet = player.bones.screen[LeftFoot];
+            draw->AddCircleFilled(head, 3.5f, player.color);
+            draw->AddCircleFilled(feet, 2.5f, player.color);
+            if (config.box && !player.down)
+                DrawBox(draw, player);
         }
         else
         {

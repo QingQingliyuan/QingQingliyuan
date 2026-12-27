@@ -52,6 +52,15 @@ enum class CoordinateSource : int
     EmuDecrypt,
 };
 
+enum class RejectReason : int
+{
+    None = 0,
+    Range,
+    Jump,
+    Nan,
+    Unavailable,
+};
+
 struct CandidatePoint
 {
     bool available = false;
@@ -91,8 +100,10 @@ struct MappingResult
 {
     bool valid = false;
     Vec3 position{};
+    Vec3 candidatePosition{};
     CoordinateSource source = CoordinateSource::None;
     CoordinateStatus status = CoordinateStatus::EntryReturnedUnavailable;
+    RejectReason rejectReason = RejectReason::None;
     bool jumpSuppressed = false;
     bool heldLastGood = false;
     float reference_error = 0.0f;
@@ -107,11 +118,16 @@ struct MappingDiagnostics
 
     CoordinateSource currentSource = CoordinateSource::None;
     CoordinateStatus lastStatus = CoordinateStatus::Ok;
+    RejectReason lastRejectReason = RejectReason::None;
     InterpreterState udpInterpreterState = InterpreterState::Unavailable;
     InterpreterState coordInterpreterState = InterpreterState::Unavailable;
 
+    // 本帧统计
     std::uint32_t resolvedCount = 0;
     std::uint32_t failedCount = 0;
+    std::uint32_t invalidRejectedCount = 0;
+    std::uint32_t rangeRejectedCount = 0;
+    std::uint32_t nanRejectedCount = 0;
     std::uint32_t countUdp = 0;
     std::uint32_t countCoordInterp = 0;
     std::uint32_t countRepMovement = 0;
@@ -122,15 +138,22 @@ struct MappingDiagnostics
     std::uint32_t countEmu = 0;
     std::uint32_t countJumpSuppressed = 0;
 
+    // 累计统计（会话内持续累计，便于真机/UI观察）
+    std::uint64_t totalValidCount = 0;
+    std::uint64_t totalInvalidRejectedCount = 0;
+    std::uint64_t totalJumpSuppressed = 0;
+    std::uint64_t totalLastGoodHold = 0;
+
     float lastReferenceError = 0.0f;
     std::uint32_t lastReferenceAge = 0;
+    Vec3 lastCandidate{};
     Vec3 lastOutput{};
 
     char sessionField[96] = {};
     char entryField[96] = {};
-    char executionField[96] = {};
-    char outputField[96] = {};
-    char contextField[128] = {};
+    char executionField[128] = {};
+    char outputField[128] = {};
+    char contextField[160] = {};
 };
 
 class MappingEngine
@@ -145,8 +168,8 @@ public:
 
     MappingResult Resolve(const MappingInput &input);
 
-    // 保留现有断点解密 / 外部模拟解密直通结果，并同步更新来源与统计。
-    void RecordExternalResult(std::uintptr_t actor,
+    // 断点解密 / 外部模拟解密直通结果：校验范围有效后记录来源与统计。
+    bool RecordExternalResult(std::uintptr_t actor,
                               std::uintptr_t root,
                               std::uintptr_t mesh,
                               CoordinateSource source,
@@ -162,8 +185,12 @@ public:
 
 MappingEngine &SharedMapping();
 
+bool IsReasonableCoordinate(const Vec3 &v, RejectReason *outReason = nullptr) noexcept;
 const char *SourceName(CoordinateSource source) noexcept;
+const char *SourceSlug(CoordinateSource source) noexcept;
 const char *StatusName(CoordinateStatus status) noexcept;
+const char *RejectReasonName(RejectReason reason) noexcept;
 const char *InterpreterStateName(InterpreterState state) noexcept;
+const char *InterpreterCategoryName(InterpreterState state) noexcept;
 
 } // namespace dfm::coord

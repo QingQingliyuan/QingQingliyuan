@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <mutex>
 #include <sys/system_properties.h>
 #include <unordered_map>
@@ -16,26 +17,30 @@ namespace dfm::coord
 namespace
 {
 
-constexpr float kMaxWorldCoordCm = 5000000.0f;
+constexpr float kMaxWorldCoordCm = 100000.0f;
+
+// 参考工作模块与算法标签（纯本地诊断标识，不引入第三方二进制）
+constexpr const char *kWorkerLibraryName = "libWorkerCoordinates.so";
 
 bool IsFiniteVec(const Vec3 &v) noexcept
 {
     return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z);
 }
 
-bool IsPlausibleWorldPos(const Vec3 &v) noexcept
+bool IsZeroOrOriginSentinel(const Vec3 &v) noexcept
 {
-    if (!IsFiniteVec(v))
-        return false;
-    if (std::fabs(v.x) <= 1.0f && std::fabs(v.y) <= 1.0f && std::fabs(v.z) <= 1.0f)
-        return false;
-    if (std::fabs(v.x) > kMaxWorldCoordCm ||
-        std::fabs(v.y) > kMaxWorldCoordCm ||
-        std::fabs(v.z) > kMaxWorldCoordCm)
+    if (std::fabs(v.x) <= 1.0f &&
+        std::fabs(v.y) <= 1.0f &&
+        std::fabs(v.z) <= 1.0f)
     {
-        return false;
+        return true;
     }
-    return true;
+    if (std::fabs(v.x - 100.0f) < 2.0f &&
+        std::fabs(v.y - 100.0f) < 2.0f)
+    {
+        return true;
+    }
+    return false;
 }
 
 float DistanceCm(const Vec3 &a, const Vec3 &b) noexcept
@@ -65,6 +70,22 @@ int QueryAndroidApiLevel() noexcept
     return cached;
 }
 
+bool ProbeWorkerCoordinatesLoaded() noexcept
+{
+    static int cached = -1;
+    if (cached >= 0)
+        return cached != 0;
+    void *handle = ::dlopen(kWorkerLibraryName, RTLD_LAZY | RTLD_NOLOAD);
+    if (handle != nullptr)
+    {
+        ::dlclose(handle);
+        cached = 1;
+        return true;
+    }
+    cached = 0;
+    return false;
+}
+
 const char *RegionSlug(int regionCode) noexcept
 {
     switch (regionCode)
@@ -75,6 +96,17 @@ const char *RegionSlug(int regionCode) noexcept
     case 4: return "dfm-vn";
     default: return "dfm-auto";
     }
+}
+
+const char *DecisionName(const MappingResult &res) noexcept
+{
+    if (res.valid)
+    {
+        if (res.heldLastGood)
+            return "hold_last_good";
+        return "accept";
+    }
+    return "reject";
 }
 
 struct ActorHistory
@@ -94,6 +126,7 @@ struct EngineStorage
     MappingDiagnostics diag{};
     CoordinateSource lastLoggedSource = CoordinateSource::None;
     CoordinateStatus lastLoggedStatus = CoordinateStatus::Ok;
+    RejectReason lastLoggedReject = RejectReason::None;
     std::uint64_t lastLogFrame = 0;
 };
 
@@ -111,6 +144,10 @@ void FormatAndMaybeLog(EngineStorage &st,
                        int regionCode,
                        bool enableCoordLog)
 {
+    const char *srcSlug = SourceSlug(res.source);
+    const char *decision = DecisionName(res);
+    const char *rejectSlug = RejectReasonName(res.rejectReason);
+
     std::snprintf(
         st.diag.sessionField,
         sizeof(st.diag.sessionField),
@@ -121,20 +158,25 @@ void FormatAndMaybeLog(EngineStorage &st,
     std::snprintf(
         st.diag.entryField,
         sizeof(st.diag.entryField),
-        "entry=%s actor=0x%llX",
-        SourceName(res.source),
-        static_cast<unsigned long long>(actor));
+        "actor=0x%llX source=%s decision=%s",
+        static_cast<unsigned long long>(actor),
+        srcSlug,
+        decision);
     std::snprintf(
         st.diag.executionField,
         sizeof(st.diag.executionField),
-        "execution=%s jump_sup=%d hold=%d",
+        "execution=%s reject=%s jump_sup=%d hold=%d",
         StatusName(res.status),
+        rejectSlug,
         res.jumpSuppressed ? 1 : 0,
         res.heldLastGood ? 1 : 0);
     std::snprintf(
         st.diag.outputField,
         sizeof(st.diag.outputField),
-        "output=(%.1f,%.1f,%.1f) ref_err=%.1fcm ref_age=%u",
+        "candidate_xyz=(%.1f,%.1f,%.1f) final_xyz=(%.1f,%.1f,%.1f) ref_err=%.1fcm ref_age=%u",
+        res.candidatePosition.x,
+        res.candidatePosition.y,
+        res.candidatePosition.z,
         res.position.x,
         res.position.y,
         res.position.z,
@@ -155,7 +197,8 @@ void FormatAndMaybeLog(EngineStorage &st,
 
     const bool changed =
         res.source != st.lastLoggedSource ||
-        res.status != st.lastLoggedStatus;
+        res.status != st.lastLoggedStatus ||
+        res.rejectReason != st.lastLoggedReject;
     const bool periodic =
         st.lastLogFrame == 0 ||
         (st.diag.frameIndex > st.lastLogFrame &&
@@ -165,17 +208,80 @@ void FormatAndMaybeLog(EngineStorage &st,
 
     st.lastLoggedSource = res.source;
     st.lastLoggedStatus = res.status;
+    st.lastLoggedReject = res.rejectReason;
     st.lastLogFrame = st.diag.frameIndex;
 
-    EMU_LOGI("dfm-coordinate %s | %s | %s | %s | %s",
+    EMU_LOGI("dfm-coordinate source=%s decision=%s candidate_xyz=(%.1f,%.1f,%.1f) "
+             "final_xyz=(%.1f,%.1f,%.1f) reject=%s | %s | actor=0x%llX | "
+             "execution=%s ref_err=%.1fcm ref_age=%u jump_sup=%d hold=%d | %s",
+             srcSlug,
+             decision,
+             res.candidatePosition.x,
+             res.candidatePosition.y,
+             res.candidatePosition.z,
+             res.position.x,
+             res.position.y,
+             res.position.z,
+             rejectSlug,
              st.diag.sessionField,
-             st.diag.entryField,
-             st.diag.executionField,
-             st.diag.outputField,
+             static_cast<unsigned long long>(actor),
+             StatusName(res.status),
+             res.reference_error,
+             static_cast<unsigned int>(res.reference_age),
+             res.jumpSuppressed ? 1 : 0,
+             res.heldLastGood ? 1 : 0,
              st.diag.contextField);
 }
 
+void RecordRejectCounter(EngineStorage &st, RejectReason reason) noexcept
+{
+    if (reason == RejectReason::Range)
+    {
+        ++st.diag.rangeRejectedCount;
+        ++st.diag.invalidRejectedCount;
+        ++st.diag.totalInvalidRejectedCount;
+    }
+    else if (reason == RejectReason::Nan)
+    {
+        ++st.diag.nanRejectedCount;
+        ++st.diag.invalidRejectedCount;
+        ++st.diag.totalInvalidRejectedCount;
+    }
+    else if (reason == RejectReason::Jump)
+    {
+        ++st.diag.countJumpSuppressed;
+        ++st.diag.totalJumpSuppressed;
+    }
+}
+
 } // namespace
+
+bool IsReasonableCoordinate(const Vec3 &v, RejectReason *outReason) noexcept
+{
+    if (!IsFiniteVec(v))
+    {
+        if (outReason)
+            *outReason = RejectReason::Nan;
+        return false;
+    }
+    if (IsZeroOrOriginSentinel(v))
+    {
+        if (outReason)
+            *outReason = RejectReason::Range;
+        return false;
+    }
+    if (std::fabs(v.x) > kMaxWorldCoordCm ||
+        std::fabs(v.y) > kMaxWorldCoordCm ||
+        std::fabs(v.z) > kMaxWorldCoordCm)
+    {
+        if (outReason)
+            *outReason = RejectReason::Range;
+        return false;
+    }
+    if (outReason)
+        *outReason = RejectReason::None;
+    return true;
+}
 
 void MappingEngine::BeginFrame(std::uint64_t frameIndex,
                                std::uint64_t sessionId,
@@ -213,11 +319,16 @@ void MappingEngine::BeginFrame(std::uint64_t frameIndex,
         st.diag.coordInterpreterState = InterpreterState::Unavailable;
     else if (apiLevel > 0 && apiLevel < 30)
         st.diag.coordInterpreterState = InterpreterState::Api30Required;
-    else
+    else if (ProbeWorkerCoordinatesLoaded())
         st.diag.coordInterpreterState = InterpreterState::Ready;
+    else
+        st.diag.coordInterpreterState = InterpreterState::Unavailable;
 
     st.diag.resolvedCount = 0;
     st.diag.failedCount = 0;
+    st.diag.invalidRejectedCount = 0;
+    st.diag.rangeRejectedCount = 0;
+    st.diag.nanRejectedCount = 0;
     st.diag.countUdp = 0;
     st.diag.countCoordInterp = 0;
     st.diag.countRepMovement = 0;
@@ -272,8 +383,13 @@ MappingResult MappingEngine::Resolve(const MappingInput &input)
     if (input.actor == 0 || !IsFiniteVec(input.observer))
     {
         result.status = CoordinateStatus::ContextMismatch;
+        result.rejectReason = !IsFiniteVec(input.observer)
+            ? RejectReason::Nan
+            : RejectReason::Unavailable;
+        RecordRejectCounter(st, result.rejectReason);
         ++st.diag.failedCount;
         st.diag.lastStatus = result.status;
+        st.diag.lastRejectReason = result.rejectReason;
         FormatAndMaybeLog(st, input.actor, input.root, input.mesh, result,
                           input.regionCode, input.enableCoordLog);
         return result;
@@ -302,7 +418,7 @@ MappingResult MappingEngine::Resolve(const MappingInput &input)
 
     switch (input.sourcePriorityMode)
     {
-    case 1: // 引擎世界坐标优先（Mesh / Root -> ReplicatedMovement -> 解释器）
+    case 1: // 引擎世界优先（Mesh / Root -> ReplicatedMovement -> 解释器）
         pushSlot(CoordinateSource::MeshComponentToWorld, input.meshComponent);
         pushSlot(CoordinateSource::RootComponent, input.rootComponent);
         pushSlot(CoordinateSource::ReplicatedMovement, input.replicatedMovement);
@@ -316,7 +432,7 @@ MappingResult MappingEngine::Resolve(const MappingInput &input)
         pushSlot(CoordinateSource::DfmUdpInterpreter, input.udpInterpreter);
         pushSlot(CoordinateSource::CoordinateDfmInterpreter, input.coordInterpreter);
         break;
-    case 0: // QingQingliyuan DFM 默认优先级：UDP interpreter -> coordinate interpreter -> ReplicatedMovement -> RootComponent -> Mesh ComponentToWorld
+    case 0: // QingQingliyuan DFM 默认优先级：DFM 解释器 / UDP -> ReplicatedMovement -> RootComponent -> Mesh
     default:
         pushSlot(CoordinateSource::DfmUdpInterpreter, input.udpInterpreter);
         pushSlot(CoordinateSource::CoordinateDfmInterpreter, input.coordInterpreter);
@@ -326,46 +442,8 @@ MappingResult MappingEngine::Resolve(const MappingInput &input)
         break;
     }
 
-    CoordinateSource pickedSource = CoordinateSource::None;
-    Vec3 pickedPos{};
-    bool foundFresh = false;
-    for (int i = 0; i < orderCount; ++i)
-    {
-        if (order[i].cand != nullptr &&
-            order[i].cand->available &&
-            IsPlausibleWorldPos(order[i].cand->position))
-        {
-            pickedSource = order[i].source;
-            pickedPos = order[i].cand->position;
-            pickedPos.z += input.coordinateCompensation;
-            foundFresh = true;
-            break;
-        }
-    }
-
     ActorHistory &hist = st.history[input.actor];
     hist.lastSeenFrame = input.frameIndex;
-
-    // 参考坐标：优先 Root / Mesh 世界坐标，其次上一次有效坐标
-    bool hasReference = false;
-    Vec3 referencePos{};
-    if (input.rootComponent.available && IsPlausibleWorldPos(input.rootComponent.position))
-    {
-        referencePos = input.rootComponent.position;
-        referencePos.z += input.coordinateCompensation;
-        hasReference = true;
-    }
-    else if (input.meshComponent.available && IsPlausibleWorldPos(input.meshComponent.position))
-    {
-        referencePos = input.meshComponent.position;
-        referencePos.z += input.coordinateCompensation;
-        hasReference = true;
-    }
-    else if (hist.hasLastGood)
-    {
-        referencePos = hist.lastGoodPos;
-        hasReference = true;
-    }
 
     const float thresholdCm = std::max(10.0f, input.jumpThresholdCm);
     const std::uint32_t maxHold = std::max<std::uint32_t>(1, input.holdMaxFrames);
@@ -374,76 +452,210 @@ MappingResult MappingEngine::Resolve(const MappingInput &input)
         input.frameIndex >= hist.lastGoodFrame &&
         (input.frameIndex - hist.lastGoodFrame) <= maxHold;
 
+    // 参考坐标：只采信有效、有限、合理范围内的候选或 lastGood（绝不用非法中间值当参考）
+    bool hasReference = false;
+    Vec3 referencePos{};
+    const auto acceptReference = [&](const CandidatePoint &c) -> bool {
+        if (!c.available)
+            return false;
+        Vec3 v = c.position;
+        if (!IsReasonableCoordinate(v))
+            return false;
+        v.z += input.coordinateCompensation;
+        if (!IsReasonableCoordinate(v))
+            return false;
+        referencePos = v;
+        return true;
+    };
+    if (acceptReference(input.rootComponent) ||
+        acceptReference(input.meshComponent) ||
+        acceptReference(input.replicatedMovement))
+    {
+        hasReference = true;
+    }
+    else if (hist.hasLastGood && IsReasonableCoordinate(hist.lastGoodPos))
+    {
+        referencePos = hist.lastGoodPos;
+        hasReference = true;
+    }
+
+    CoordinateSource pickedSource = CoordinateSource::None;
+    Vec3 pickedPos{};
+    Vec3 pickedRawPos{};
+    bool foundFresh = false;
+    float pickedJumpCm = 0.0f;
+
+    RejectReason firstRejectReason = RejectReason::None;
+    Vec3 firstRejectedCandidate{};
+    float firstRejectedJumpCm = 0.0f;
+    bool hadJumpRejection = false;
+
+    const bool udpInterpreterAvailable =
+        input.udpEnabled && input.udpRunningOk;
+    const bool coordInterpreterAvailable =
+        input.coordInterpEnabled &&
+        st.diag.coordInterpreterState == InterpreterState::Ready;
+
+    for (int i = 0; i < orderCount; ++i)
+    {
+        const CoordinateSource slotSource = order[i].source;
+        const CandidatePoint *cand = order[i].cand;
+        if (cand == nullptr || !cand->available)
+            continue;
+
+        // 解释器未就绪时必须标记不可用，不得把中间值当解释器坐标
+        if (slotSource == CoordinateSource::DfmUdpInterpreter &&
+            !udpInterpreterAvailable)
+        {
+            continue;
+        }
+        if (slotSource == CoordinateSource::CoordinateDfmInterpreter &&
+            !coordInterpreterAvailable)
+        {
+            continue;
+        }
+
+        const Vec3 rawPos = cand->position;
+        RejectReason slotReject = RejectReason::None;
+        if (!IsReasonableCoordinate(rawPos, &slotReject))
+        {
+            RecordRejectCounter(st, slotReject);
+            if (firstRejectReason == RejectReason::None)
+            {
+                firstRejectReason = slotReject;
+                firstRejectedCandidate = rawPos;
+            }
+            continue;
+        }
+
+        Vec3 adjustedPos = rawPos;
+        adjustedPos.z += input.coordinateCompensation;
+        if (!IsReasonableCoordinate(adjustedPos, &slotReject))
+        {
+            RecordRejectCounter(st, slotReject);
+            if (firstRejectReason == RejectReason::None)
+            {
+                firstRejectReason = slotReject;
+                firstRejectedCandidate = rawPos;
+            }
+            continue;
+        }
+
+        // 100cm 跳变抑制：在 hold 窗口内，跳变超限的候选必须被拒绝，不得输出该候选
+        if (input.allowJumpSuppression && holdWindowOk)
+        {
+            const float jumpCm = DistanceCm(adjustedPos, hist.lastGoodPos);
+            if (jumpCm > thresholdCm)
+            {
+                RecordRejectCounter(st, RejectReason::Jump);
+                hadJumpRejection = true;
+                if (firstRejectReason == RejectReason::None ||
+                    firstRejectReason != RejectReason::Jump)
+                {
+                    firstRejectReason = RejectReason::Jump;
+                    firstRejectedCandidate = rawPos;
+                    firstRejectedJumpCm = jumpCm;
+                }
+                continue;
+            }
+            pickedJumpCm = jumpCm;
+        }
+
+        pickedSource = slotSource;
+        pickedPos = adjustedPos;
+        pickedRawPos = rawPos;
+        foundFresh = true;
+        break;
+    }
+
     if (foundFresh)
     {
-        const float lastJump = hist.hasLastGood ? DistanceCm(pickedPos, hist.lastGoodPos) : 0.0f;
-        const float refErr = hasReference ? DistanceCm(pickedPos, referencePos) : 0.0f;
+        const float refErr = hasReference
+            ? DistanceCm(pickedPos, referencePos)
+            : pickedJumpCm;
 
-        if (input.allowJumpSuppression &&
-            holdWindowOk &&
-            lastJump > thresholdCm &&
-            hist.suppressedStreak < 3)
-        {
-            ++hist.suppressedStreak;
-            result.valid = true;
-            result.position = hist.lastGoodPos;
-            result.source = CoordinateSource::LastGoodHold;
-            result.status = CoordinateStatus::WindowUnchanged;
-            result.jumpSuppressed = true;
-            result.heldLastGood = true;
-            result.reference_error = lastJump;
-            result.reference_age = static_cast<std::uint32_t>(input.frameIndex - hist.lastGoodFrame);
-            ++st.diag.countJumpSuppressed;
-            ++st.diag.countLastGoodHold;
-        }
-        else
-        {
-            hist.hasLastGood = true;
-            hist.lastGoodPos = pickedPos;
-            hist.lastGoodFrame = input.frameIndex;
-            hist.lastSource = pickedSource;
-            hist.suppressedStreak = 0;
+        hist.hasLastGood = true;
+        hist.lastGoodPos = pickedPos;
+        hist.lastGoodFrame = input.frameIndex;
+        hist.lastSource = pickedSource;
+        hist.suppressedStreak = 0;
 
-            result.valid = true;
-            result.position = pickedPos;
-            result.source = pickedSource;
-            result.status = CoordinateStatus::Ok;
-            result.jumpSuppressed = false;
-            result.heldLastGood = false;
-            result.reference_error = refErr;
-            result.reference_age = 0;
-        }
+        result.valid = true;
+        result.position = pickedPos;
+        result.candidatePosition = pickedRawPos;
+        result.source = pickedSource;
+        result.status = CoordinateStatus::Ok;
+        result.rejectReason = RejectReason::None;
+        result.jumpSuppressed = false;
+        result.heldLastGood = false;
+        result.reference_error = refErr;
+        result.reference_age = 0;
     }
-    else if (input.allowLastGoodHold && holdWindowOk)
+    else if (input.allowLastGoodHold &&
+             holdWindowOk &&
+             IsReasonableCoordinate(hist.lastGoodPos))
     {
+        ++hist.suppressedStreak;
         result.valid = true;
         result.position = hist.lastGoodPos;
+        result.candidatePosition = firstRejectedCandidate;
         result.source = CoordinateSource::LastGoodHold;
-        result.status = CoordinateStatus::EntryReturnedUnavailable;
-        result.jumpSuppressed = false;
+        result.status = hadJumpRejection
+            ? CoordinateStatus::WindowUnchanged
+            : CoordinateStatus::EntryReturnedUnavailable;
+        result.rejectReason = (firstRejectReason != RejectReason::None)
+            ? firstRejectReason
+            : RejectReason::Unavailable;
+        result.jumpSuppressed = hadJumpRejection;
         result.heldLastGood = true;
-        result.reference_error = hasReference ? DistanceCm(hist.lastGoodPos, referencePos) : 0.0f;
-        result.reference_age = static_cast<std::uint32_t>(input.frameIndex - hist.lastGoodFrame);
+        result.reference_error = hadJumpRejection
+            ? firstRejectedJumpCm
+            : (hasReference ? DistanceCm(hist.lastGoodPos, referencePos) : 0.0f);
+        result.reference_age = static_cast<std::uint32_t>(
+            input.frameIndex - hist.lastGoodFrame);
         ++st.diag.countLastGoodHold;
+        ++st.diag.totalLastGoodHold;
     }
     else
     {
+        // 若 hold 窗口已过期，清除旧锚点，防止后续新位置被陈旧锚点永久卡死
+        if (hist.hasLastGood && input.frameIndex >= hist.lastGoodFrame &&
+            (input.frameIndex - hist.lastGoodFrame) > maxHold)
+        {
+            hist.hasLastGood = false;
+        }
         result.valid = false;
+        result.position = Vec3{0.0f, 0.0f, 0.0f};
+        result.candidatePosition = firstRejectedCandidate;
         result.source = CoordinateSource::None;
-        if (input.coordInterpEnabled && !input.coordInterpreter.available)
+        result.rejectReason = (firstRejectReason != RejectReason::None)
+            ? firstRejectReason
+            : RejectReason::Unavailable;
+        if (input.coordInterpEnabled &&
+            st.diag.coordInterpreterState != InterpreterState::Ready &&
+            firstRejectReason == RejectReason::None)
+        {
             result.status = CoordinateStatus::OutputReadFailed;
-        else if (input.udpEnabled && !input.udpRunningOk)
-            result.status = CoordinateStatus::EntryReturnedUnavailable;
+        }
         else
-            result.status = CoordinateStatus::ExecutionFailed;
-        result.reference_age = hist.hasLastGood && input.frameIndex >= hist.lastGoodFrame
+        {
+            result.status = CoordinateStatus::EntryReturnedUnavailable;
+        }
+        result.jumpSuppressed = hadJumpRejection;
+        result.heldLastGood = false;
+        result.reference_error = hadJumpRejection ? firstRejectedJumpCm : 0.0f;
+        result.reference_age = (hist.hasLastGood && input.frameIndex >= hist.lastGoodFrame)
             ? static_cast<std::uint32_t>(input.frameIndex - hist.lastGoodFrame)
             : 0;
     }
 
+    st.diag.lastCandidate = result.candidatePosition;
+    st.diag.lastRejectReason = result.rejectReason;
+
     if (result.valid)
     {
         ++st.diag.resolvedCount;
+        ++st.diag.totalValidCount;
         st.diag.currentSource = result.source;
         st.diag.lastStatus = result.status;
         st.diag.lastReferenceError = result.reference_error;
@@ -463,7 +675,11 @@ MappingResult MappingEngine::Resolve(const MappingInput &input)
     else
     {
         ++st.diag.failedCount;
+        st.diag.currentSource = CoordinateSource::None;
         st.diag.lastStatus = result.status;
+        st.diag.lastReferenceError = result.reference_error;
+        st.diag.lastReferenceAge = result.reference_age;
+        st.diag.lastOutput = Vec3{0.0f, 0.0f, 0.0f};
     }
 
     FormatAndMaybeLog(st, input.actor, input.root, input.mesh, result,
@@ -471,7 +687,7 @@ MappingResult MappingEngine::Resolve(const MappingInput &input)
     return result;
 }
 
-void MappingEngine::RecordExternalResult(std::uintptr_t actor,
+bool MappingEngine::RecordExternalResult(std::uintptr_t actor,
                                          std::uintptr_t root,
                                          std::uintptr_t mesh,
                                          CoordinateSource source,
@@ -487,6 +703,27 @@ void MappingEngine::RecordExternalResult(std::uintptr_t actor,
     st.diag.sessionId = sessionId;
     st.diag.frameIndex = frameIndex;
 
+    RejectReason rej = RejectReason::None;
+    if (actor == 0 || !IsReasonableCoordinate(position, &rej))
+    {
+        if (actor == 0 && rej == RejectReason::None)
+            rej = RejectReason::Unavailable;
+        RecordRejectCounter(st, rej);
+        ++st.diag.failedCount;
+        st.diag.lastStatus = CoordinateStatus::EntryReturnedUnavailable;
+        st.diag.lastRejectReason = rej;
+        st.diag.lastCandidate = position;
+
+        MappingResult badRes{};
+        badRes.valid = false;
+        badRes.candidatePosition = position;
+        badRes.source = CoordinateSource::None;
+        badRes.status = CoordinateStatus::EntryReturnedUnavailable;
+        badRes.rejectReason = rej;
+        FormatAndMaybeLog(st, actor, root, mesh, badRes, regionCode, enableCoordLog);
+        return false;
+    }
+
     ActorHistory &hist = st.history[actor];
     const float refErr = hist.hasLastGood ? DistanceCm(position, hist.lastGoodPos) : 0.0f;
     hist.hasLastGood = true;
@@ -499,16 +736,21 @@ void MappingEngine::RecordExternalResult(std::uintptr_t actor,
     MappingResult res{};
     res.valid = true;
     res.position = position;
+    res.candidatePosition = position;
     res.source = source;
     res.status = CoordinateStatus::Ok;
+    res.rejectReason = RejectReason::None;
     res.reference_error = refErr;
     res.reference_age = 0;
 
     ++st.diag.resolvedCount;
+    ++st.diag.totalValidCount;
     st.diag.currentSource = source;
     st.diag.lastStatus = CoordinateStatus::Ok;
+    st.diag.lastRejectReason = RejectReason::None;
     st.diag.lastReferenceError = refErr;
     st.diag.lastReferenceAge = 0;
+    st.diag.lastCandidate = position;
     st.diag.lastOutput = position;
     if (source == CoordinateSource::BreakpointDecrypt)
         ++st.diag.countBreakpoint;
@@ -516,6 +758,7 @@ void MappingEngine::RecordExternalResult(std::uintptr_t actor,
         ++st.diag.countEmu;
 
     FormatAndMaybeLog(st, actor, root, mesh, res, regionCode, enableCoordLog);
+    return true;
 }
 
 void MappingEngine::Reset()
@@ -527,6 +770,7 @@ void MappingEngine::Reset()
     st.diag.androidApiLevel = QueryAndroidApiLevel();
     st.lastLoggedSource = CoordinateSource::None;
     st.lastLoggedStatus = CoordinateStatus::Ok;
+    st.lastLoggedReject = RejectReason::None;
     st.lastLogFrame = 0;
 }
 
@@ -543,21 +787,38 @@ MappingEngine &SharedMapping()
     return instance;
 }
 
+const char *SourceSlug(CoordinateSource source) noexcept
+{
+    switch (source)
+    {
+    case CoordinateSource::None: return "none";
+    case CoordinateSource::DfmUdpInterpreter: return "UDP";
+    case CoordinateSource::CoordinateDfmInterpreter: return "CoordInterp";
+    case CoordinateSource::ReplicatedMovement: return "RepMovement";
+    case CoordinateSource::RootComponent: return "Root";
+    case CoordinateSource::MeshComponentToWorld: return "Mesh";
+    case CoordinateSource::LastGoodHold: return "LastGoodHold";
+    case CoordinateSource::BreakpointDecrypt: return "Breakpoint";
+    case CoordinateSource::EmuDecrypt: return "Emu";
+    }
+    return "none";
+}
+
 const char *SourceName(CoordinateSource source) noexcept
 {
     switch (source)
     {
-    case CoordinateSource::None: return "无";
-    case CoordinateSource::DfmUdpInterpreter: return "DFM UDP interpreter";
-    case CoordinateSource::CoordinateDfmInterpreter: return "coordinate DFM interpreter";
-    case CoordinateSource::ReplicatedMovement: return "ReplicatedMovement.Location";
-    case CoordinateSource::RootComponent: return "RootComponent";
-    case CoordinateSource::MeshComponentToWorld: return "Mesh ComponentToWorld";
-    case CoordinateSource::LastGoodHold: return "last-good hold";
-    case CoordinateSource::BreakpointDecrypt: return "断点解密 (TwT)";
-    case CoordinateSource::EmuDecrypt: return "外部模拟 (Unicorn)";
+    case CoordinateSource::None: return "none";
+    case CoordinateSource::DfmUdpInterpreter: return "UDP (DFM UDP interpreter)";
+    case CoordinateSource::CoordinateDfmInterpreter: return "CoordInterp (coordinate DFM interpreter)";
+    case CoordinateSource::ReplicatedMovement: return "RepMovement (ReplicatedMovement.Location)";
+    case CoordinateSource::RootComponent: return "Root (RootComponent)";
+    case CoordinateSource::MeshComponentToWorld: return "Mesh (Mesh ComponentToWorld)";
+    case CoordinateSource::LastGoodHold: return "LastGoodHold (断帧保持)";
+    case CoordinateSource::BreakpointDecrypt: return "Breakpoint (断点解密 TwT)";
+    case CoordinateSource::EmuDecrypt: return "Emu (外部模拟 Unicorn)";
     }
-    return "未知";
+    return "none";
 }
 
 const char *StatusName(CoordinateStatus status) noexcept
@@ -577,11 +838,24 @@ const char *StatusName(CoordinateStatus status) noexcept
     return "dfm-coordinate-unknown";
 }
 
+const char *RejectReasonName(RejectReason reason) noexcept
+{
+    switch (reason)
+    {
+    case RejectReason::None: return "none";
+    case RejectReason::Range: return "range";
+    case RejectReason::Jump: return "jump";
+    case RejectReason::Nan: return "nan";
+    case RejectReason::Unavailable: return "unavailable";
+    }
+    return "none";
+}
+
 const char *InterpreterStateName(InterpreterState state) noexcept
 {
     switch (state)
     {
-    case InterpreterState::Ready: return "ready";
+    case InterpreterState::Ready: return "available";
     case InterpreterState::Unavailable: return "DFM 解释器暂不可用";
     case InterpreterState::UdpUnavailable: return "DFM UDP interpreter unavailable";
     case InterpreterState::UdpInstructionFailed: return "DFM UDP interpreter instruction failed";
@@ -593,6 +867,27 @@ const char *InterpreterStateName(InterpreterState state) noexcept
     case InterpreterState::Quarantined: return "coordinate DFM interpreter is quarantined";
     }
     return "unknown";
+}
+
+const char *InterpreterCategoryName(InterpreterState state) noexcept
+{
+    switch (state)
+    {
+    case InterpreterState::Ready:
+        return "available";
+    case InterpreterState::Unavailable:
+    case InterpreterState::UdpUnavailable:
+    case InterpreterState::Busy:
+        return "unavailable";
+    case InterpreterState::UdpInstructionFailed:
+    case InterpreterState::AllocFailed:
+    case InterpreterState::InitFailed:
+    case InterpreterState::Api30Required:
+    case InterpreterState::InstructionFailed:
+    case InterpreterState::Quarantined:
+    default:
+        return "error";
+    }
 }
 
 } // namespace dfm::coord
