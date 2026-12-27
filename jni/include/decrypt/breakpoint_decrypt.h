@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 
 namespace QingQingliyuanBreakpointDecrypt
 {
@@ -239,6 +240,7 @@ struct SampleRequest
     bool allow_plain_fallback = true;
     bool allow_jump_suppression = true;
     bool allow_last_good_hold = true;
+    uint64_t now_ms = 0; // 0 = 自动取系统单调时钟；非 0 用于确定性离线测试
     ReadMemFn read_mem = nullptr;
     void *read_ctx = nullptr;
 };
@@ -271,6 +273,52 @@ struct SampleResult
     FEncHandler mesh_handler{};
     char decision[32] = "reject";
 };
+
+struct SampleStats
+{
+    uint64_t stored = 0;
+    uint64_t dropped = 0;
+    uint64_t table_hits = 0;
+    uint64_t table_misses = 0;
+    uint64_t fallback_hits = 0;
+    uint64_t hold_hits = 0;
+    uint64_t encrypted_skips = 0;
+    uint64_t jump_rejects = 0;
+};
+
+// 可隔离的采样上下文（内含 8192 槽哈希表 + 实体 Last-Good 历史 + 统计）。
+// 离线自检使用局部实例，不污染全局运行时坐标表与 UI 计数。
+class SampleContext
+{
+public:
+    SampleContext();
+    ~SampleContext();
+    SampleContext(const SampleContext &) = delete;
+    SampleContext &operator=(const SampleContext &) = delete;
+
+    void Reset();
+    SampleStats GetStats() const;
+
+    struct Impl;
+    Impl *RawImpl() noexcept { return impl_.get(); }
+    const Impl *RawImpl() const noexcept { return impl_.get(); }
+
+private:
+    std::unique_ptr<Impl> impl_;
+};
+
+// 隔离上下文版本（供离线测试 / 多会话复用）
+bool StoreHitRecordIn(SampleContext &ctx, const HitDecoded &decoded, uint64_t timestamp_ms = 0);
+bool QueryCoordinateKeyIn(SampleContext &ctx, uint64_t key, uint64_t max_age_ms,
+                          CoordTableMatch &out, uint64_t now_ms = 0);
+bool QueryCoordinateTableIn(SampleContext &ctx,
+                            uint64_t actor,
+                            uint64_t root,
+                            uint64_t mesh,
+                            uint64_t max_age_ms,
+                            CoordTableMatch &out,
+                            uint64_t now_ms = 0);
+bool SampleCoordinateIn(SampleContext &ctx, const SampleRequest &req, SampleResult &out);
 
 // 统一的非驱动坐标采样入口：
 //   1) 查断点坐标表（优先新鲜 Q0 -> stack vec3_a）

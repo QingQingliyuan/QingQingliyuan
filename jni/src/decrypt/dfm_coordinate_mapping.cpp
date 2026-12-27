@@ -1,16 +1,24 @@
 #include "decrypt/dfm_coordinate_mapping.h"
 
+#ifdef __ANDROID__
 #include "emu/emu_log.h"
+#include <dlfcn.h>
+#include <sys/system_properties.h>
+#endif
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dlfcn.h>
 #include <mutex>
-#include <sys/system_properties.h>
 #include <unordered_map>
+
+#ifndef __ANDROID__
+#ifndef EMU_LOGI
+#define EMU_LOGI(...) ((void)0)
+#endif
+#endif
 
 namespace dfm::coord
 {
@@ -53,6 +61,7 @@ float DistanceCm(const Vec3 &a, const Vec3 &b) noexcept
 
 int QueryAndroidApiLevel() noexcept
 {
+#ifdef __ANDROID__
     static int cached = -1;
     if (cached >= 0)
         return cached;
@@ -68,10 +77,14 @@ int QueryAndroidApiLevel() noexcept
     }
     cached = 0;
     return cached;
+#else
+    return 0;
+#endif
 }
 
 bool ProbeWorkerCoordinatesLoaded() noexcept
 {
+#ifdef __ANDROID__
     static int cached = -1;
     if (cached >= 0)
         return cached != 0;
@@ -84,6 +97,10 @@ bool ProbeWorkerCoordinatesLoaded() noexcept
     }
     cached = 0;
     return false;
+#else
+    (void)kWorkerLibraryName;
+    return false;
+#endif
 }
 
 const char *RegionSlug(int regionCode) noexcept
@@ -129,12 +146,6 @@ struct EngineStorage
     RejectReason lastLoggedReject = RejectReason::None;
     std::uint64_t lastLogFrame = 0;
 };
-
-EngineStorage &Storage()
-{
-    static EngineStorage instance;
-    return instance;
-}
 
 void FormatAndMaybeLog(EngineStorage &st,
                        std::uintptr_t actor,
@@ -254,46 +265,16 @@ void RecordRejectCounter(EngineStorage &st, RejectReason reason) noexcept
     }
 }
 
-} // namespace
-
-bool IsReasonableCoordinate(const Vec3 &v, RejectReason *outReason) noexcept
+void BeginFrameImpl(EngineStorage &st,
+                    std::uint64_t frameIndex,
+                    std::uint64_t sessionId,
+                    int regionCode,
+                    InterpreterState udpState,
+                    InterpreterState coordState,
+                    int apiLevel)
 {
-    if (!IsFiniteVec(v))
-    {
-        if (outReason)
-            *outReason = RejectReason::Nan;
-        return false;
-    }
-    if (IsZeroOrOriginSentinel(v))
-    {
-        if (outReason)
-            *outReason = RejectReason::Range;
-        return false;
-    }
-    if (std::fabs(v.x) > kMaxWorldCoordCm ||
-        std::fabs(v.y) > kMaxWorldCoordCm ||
-        std::fabs(v.z) > kMaxWorldCoordCm)
-    {
-        if (outReason)
-            *outReason = RejectReason::Range;
-        return false;
-    }
-    if (outReason)
-        *outReason = RejectReason::None;
-    return true;
-}
-
-void MappingEngine::BeginFrame(std::uint64_t frameIndex,
-                               std::uint64_t sessionId,
-                               int regionCode,
-                               bool udpEnabled,
-                               bool udpDecoding,
-                               bool coordInterpEnabled)
-{
-    EngineStorage &st = Storage();
     std::lock_guard<std::mutex> lock(st.mutex);
 
-    const int apiLevel = QueryAndroidApiLevel();
     if (st.diag.sessionId != 0 && st.diag.sessionId != sessionId)
     {
         st.diag.lastStatus = CoordinateStatus::SessionReplaced;
@@ -307,22 +288,8 @@ void MappingEngine::BeginFrame(std::uint64_t frameIndex,
     st.diag.sessionId = sessionId;
     st.diag.frameIndex = frameIndex;
     st.diag.androidApiLevel = apiLevel;
-
-    if (!udpEnabled)
-        st.diag.udpInterpreterState = InterpreterState::Unavailable;
-    else if (!udpDecoding)
-        st.diag.udpInterpreterState = InterpreterState::UdpUnavailable;
-    else
-        st.diag.udpInterpreterState = InterpreterState::Ready;
-
-    if (!coordInterpEnabled)
-        st.diag.coordInterpreterState = InterpreterState::Unavailable;
-    else if (apiLevel > 0 && apiLevel < 30)
-        st.diag.coordInterpreterState = InterpreterState::Api30Required;
-    else if (ProbeWorkerCoordinatesLoaded())
-        st.diag.coordInterpreterState = InterpreterState::Ready;
-    else
-        st.diag.coordInterpreterState = InterpreterState::Unavailable;
+    st.diag.udpInterpreterState = udpState;
+    st.diag.coordInterpreterState = coordState;
 
     st.diag.resolvedCount = 0;
     st.diag.failedCount = 0;
@@ -374,9 +341,79 @@ void MappingEngine::BeginFrame(std::uint64_t frameIndex,
     }
 }
 
+} // namespace
+
+struct MappingEngine::Impl
+{
+    EngineStorage storage;
+};
+
+MappingEngine::MappingEngine() : impl_(std::make_unique<Impl>()) {}
+MappingEngine::~MappingEngine() = default;
+
+bool IsReasonableCoordinate(const Vec3 &v, RejectReason *outReason) noexcept
+{
+    if (!IsFiniteVec(v))
+    {
+        if (outReason)
+            *outReason = RejectReason::Nan;
+        return false;
+    }
+    if (IsZeroOrOriginSentinel(v))
+    {
+        if (outReason)
+            *outReason = RejectReason::Range;
+        return false;
+    }
+    if (std::fabs(v.x) > kMaxWorldCoordCm ||
+        std::fabs(v.y) > kMaxWorldCoordCm ||
+        std::fabs(v.z) > kMaxWorldCoordCm)
+    {
+        if (outReason)
+            *outReason = RejectReason::Range;
+        return false;
+    }
+    if (outReason)
+        *outReason = RejectReason::None;
+    return true;
+}
+
+void MappingEngine::BeginFrame(std::uint64_t frameIndex,
+                               std::uint64_t sessionId,
+                               int regionCode,
+                               bool udpEnabled,
+                               bool udpDecoding,
+                               bool coordInterpEnabled)
+{
+    const int apiLevel = QueryAndroidApiLevel();
+    InterpreterState udpState = InterpreterState::Unavailable;
+    if (udpEnabled)
+        udpState = udpDecoding ? InterpreterState::Ready : InterpreterState::UdpUnavailable;
+
+    InterpreterState coordState = InterpreterState::Unavailable;
+    if (coordInterpEnabled)
+    {
+        if (apiLevel > 0 && apiLevel < 30)
+            coordState = InterpreterState::Api30Required;
+        else if (ProbeWorkerCoordinatesLoaded())
+            coordState = InterpreterState::Ready;
+    }
+    BeginFrameImpl(impl_->storage, frameIndex, sessionId, regionCode, udpState, coordState, apiLevel);
+}
+
+void MappingEngine::BeginSimulatedFrame(std::uint64_t frameIndex,
+                                        std::uint64_t sessionId,
+                                        int regionCode,
+                                        InterpreterState udpState,
+                                        InterpreterState coordState,
+                                        int simulatedApiLevel)
+{
+    BeginFrameImpl(impl_->storage, frameIndex, sessionId, regionCode, udpState, coordState, simulatedApiLevel);
+}
+
 MappingResult MappingEngine::Resolve(const MappingInput &input)
 {
-    EngineStorage &st = Storage();
+    EngineStorage &st = impl_->storage;
     std::lock_guard<std::mutex> lock(st.mutex);
 
     MappingResult result{};
@@ -697,7 +734,7 @@ bool MappingEngine::RecordExternalResult(std::uintptr_t actor,
                                          int regionCode,
                                          bool enableCoordLog)
 {
-    EngineStorage &st = Storage();
+    EngineStorage &st = impl_->storage;
     std::lock_guard<std::mutex> lock(st.mutex);
 
     st.diag.sessionId = sessionId;
@@ -763,7 +800,7 @@ bool MappingEngine::RecordExternalResult(std::uintptr_t actor,
 
 void MappingEngine::Reset()
 {
-    EngineStorage &st = Storage();
+    EngineStorage &st = impl_->storage;
     std::lock_guard<std::mutex> lock(st.mutex);
     st.history.clear();
     st.diag = {};
@@ -776,9 +813,136 @@ void MappingEngine::Reset()
 
 MappingDiagnostics MappingEngine::GetDiagnostics() const
 {
-    EngineStorage &st = Storage();
+    EngineStorage &st = impl_->storage;
     std::lock_guard<std::mutex> lock(st.mutex);
     return st.diag;
+}
+
+void SimulationCoordinateRuntime::Configure(const SimulationConfig &cfg) noexcept
+{
+    cfg_ = cfg;
+}
+
+void SimulationCoordinateRuntime::Reset() noexcept
+{
+    coordState_ = InterpreterState::Unavailable;
+    udpState_ = InterpreterState::Unavailable;
+    consecutiveFailures_ = 0;
+}
+
+void SimulationCoordinateRuntime::ClearQuarantine() noexcept
+{
+    consecutiveFailures_ = 0;
+    if (coordState_ == InterpreterState::Quarantined)
+        coordState_ = InterpreterState::Ready;
+}
+
+MappingResult SimulationCoordinateRuntime::Evaluate(MappingEngine &engine,
+                                                    const MappingInput &baseInput,
+                                                    const SimulationSnapshot &snap)
+{
+    // 1. 计算 UDP 解释器状态
+    if (!baseInput.udpEnabled)
+        udpState_ = InterpreterState::Unavailable;
+    else if (!cfg_.simulateUdpAvailable)
+        udpState_ = InterpreterState::UdpUnavailable;
+    else if (snap.faultStatus == CoordinateStatus::ExecutionFailed && !snap.udpPacketFresh)
+        udpState_ = InterpreterState::UdpInstructionFailed;
+    else
+        udpState_ = InterpreterState::Ready;
+
+    // 2. 计算坐标解释器状态（含 API30 门禁、Alloc/Init/Busy、连续故障隔离）
+    const bool alreadyQuarantined = (coordState_ == InterpreterState::Quarantined);
+    if (!baseInput.coordInterpEnabled || !cfg_.interpreterLoaded)
+    {
+        coordState_ = InterpreterState::Unavailable;
+    }
+    else if (cfg_.simulatedApiLevel > 0 && cfg_.simulatedApiLevel < 30)
+    {
+        coordState_ = InterpreterState::Api30Required;
+    }
+    else if (cfg_.simulateAllocFailure || snap.faultStatus == CoordinateStatus::AllocationFailed)
+    {
+        coordState_ = InterpreterState::AllocFailed;
+    }
+    else if (cfg_.simulateInitFailure)
+    {
+        coordState_ = InterpreterState::InitFailed;
+    }
+    else if (alreadyQuarantined)
+    {
+        coordState_ = InterpreterState::Quarantined;
+    }
+    else if (cfg_.simulateBusy)
+    {
+        coordState_ = InterpreterState::Busy;
+    }
+    else if (snap.faultStatus == CoordinateStatus::ExecutionFailed ||
+             snap.faultStatus == CoordinateStatus::OutputReadFailed ||
+             snap.faultStatus == CoordinateStatus::Cancelled)
+    {
+        ++consecutiveFailures_;
+        if (cfg_.quarantineThreshold > 0 &&
+            consecutiveFailures_ >= cfg_.quarantineThreshold)
+        {
+            coordState_ = InterpreterState::Quarantined;
+        }
+        else
+        {
+            coordState_ = InterpreterState::InstructionFailed;
+        }
+    }
+    else
+    {
+        consecutiveFailures_ = 0;
+        coordState_ = InterpreterState::Ready;
+    }
+
+    const std::uint64_t sessionId =
+        snap.sessionId != 0 ? snap.sessionId : baseInput.sessionId;
+    engine.BeginSimulatedFrame(baseInput.frameIndex,
+                               sessionId,
+                               baseInput.regionCode,
+                               udpState_,
+                               coordState_,
+                               cfg_.simulatedApiLevel);
+
+    MappingInput input = baseInput;
+    input.sessionId = sessionId;
+    if (snap.actor != 0)
+        input.actor = snap.actor;
+    input.udpRunningOk = (udpState_ == InterpreterState::Ready);
+
+    if (input.udpRunningOk && snap.udpPacketFresh)
+    {
+        input.udpInterpreter = {true, snap.udpPosition, false};
+    }
+
+    const bool canEmitCoordInterp =
+        (coordState_ == InterpreterState::Ready) &&
+        snap.active &&
+        snap.faultStatus == CoordinateStatus::Ok;
+    if (canEmitCoordInterp)
+    {
+        input.coordInterpreter = {true, snap.position, snap.basisValid};
+    }
+
+    MappingResult res = engine.Resolve(input);
+
+    // 若解释器处于明确故障状态且未产生回退/Hold结果，保留解释器层故障状态语义
+    if (!res.valid && snap.faultStatus != CoordinateStatus::Ok)
+    {
+        res.status = snap.faultStatus;
+    }
+    else if (!res.valid && coordState_ == InterpreterState::AllocFailed)
+    {
+        res.status = CoordinateStatus::AllocationFailed;
+    }
+    else if (!res.valid && coordState_ == InterpreterState::Busy)
+    {
+        res.status = CoordinateStatus::ContextMismatch;
+    }
+    return res;
 }
 
 MappingEngine &SharedMapping()

@@ -6,9 +6,12 @@
 
 #include "decrypt/breakpoint_decrypt.h"
 
+#ifdef __ANDROID__
 #include "config.h"
 #include "driver/driver.h"
 #include "emu/emu_log.h"
+#include <dirent.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -18,7 +21,6 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
-#include <dirent.h>
 #include <errno.h>
 #include <mutex>
 #include <string>
@@ -29,24 +31,6 @@ namespace QingQingliyuanBreakpointDecrypt
 {
 namespace
 {
-constexpr uint64_t kDecryptFnSlot = 0x200beb60ULL;
-constexpr uint64_t kDecryptModeByte = 0x200beb68ULL;
-constexpr uint64_t kHotGetComponentTransform = 0x102D20ACULL; // 11,939 BL callers
-constexpr uint64_t kDecVectorExecThunk = 0x11CECB20ULL;
-constexpr uint32_t kAddX0Imm210Insn = 0x91084000U; // add x0, x0, #0x210
-// libUE4+0x90F3410: blr x8 (decryptFn 调用点)，x0=component+0x154(FEncHandler*)；
-// +0x90F3414 是返回地址，Q0=解密结果。直接在这对地址采样式命中，避免 decryptFn 地址不可挂断点。
-constexpr uint64_t kCallSiteBlr = 0x90F3410ULL;
-constexpr uint32_t kBlrX8Insn = 0xD63F0100U;
-
-struct ThreadCandidate
-{
-    int32_t tid = 0;
-    std::string name;
-    int priority = 100;
-    uint64_t cpu_ticks = 0;
-};
-
 struct Slot
 {
     bool used = false;
@@ -69,30 +53,117 @@ struct EntitySampleHistory
     uint64_t last_seen_frame = 0;
     SampleSource last_source = SampleSource::None;
 };
+} // namespace
 
-std::mutex g_table_mu;
-Slot g_slots[kHashSlots];
-uint64_t g_seq = 0;
+struct SampleContext::Impl
+{
+    std::mutex table_mu;
+    Slot slots[kHashSlots]{};
+    uint64_t seq = 0;
 
-std::mutex g_sample_mu;
-std::unordered_map<uint64_t, EntitySampleHistory> g_sample_history;
-uint64_t g_sample_session_id = 0;
+    std::mutex sample_mu;
+    std::unordered_map<uint64_t, EntitySampleHistory> sample_history;
+    uint64_t sample_session_id = 0;
+
+    std::atomic<uint64_t> stored{0};
+    std::atomic<uint64_t> dropped{0};
+    std::atomic<uint64_t> table_hits{0};
+    std::atomic<uint64_t> table_misses{0};
+    std::atomic<uint64_t> fallback_hits{0};
+    std::atomic<uint64_t> hold_hits{0};
+    std::atomic<uint64_t> encrypted_skips{0};
+    std::atomic<uint64_t> jump_rejects{0};
+
+    void Reset()
+    {
+        {
+            std::lock_guard<std::mutex> lock(table_mu);
+            for (Slot &s : slots)
+                s = Slot{};
+            seq = 0;
+        }
+        {
+            std::lock_guard<std::mutex> lock(sample_mu);
+            sample_history.clear();
+            sample_session_id = 0;
+        }
+        stored.store(0, std::memory_order_relaxed);
+        dropped.store(0, std::memory_order_relaxed);
+        table_hits.store(0, std::memory_order_relaxed);
+        table_misses.store(0, std::memory_order_relaxed);
+        fallback_hits.store(0, std::memory_order_relaxed);
+        hold_hits.store(0, std::memory_order_relaxed);
+        encrypted_skips.store(0, std::memory_order_relaxed);
+        jump_rejects.store(0, std::memory_order_relaxed);
+    }
+};
+
+SampleContext::SampleContext() : impl_(std::make_unique<Impl>()) {}
+SampleContext::~SampleContext() = default;
+
+void SampleContext::Reset()
+{
+    if (impl_)
+        impl_->Reset();
+}
+
+SampleStats SampleContext::GetStats() const
+{
+    SampleStats s{};
+    if (!impl_)
+        return s;
+    s.stored = impl_->stored.load(std::memory_order_relaxed);
+    s.dropped = impl_->dropped.load(std::memory_order_relaxed);
+    s.table_hits = impl_->table_hits.load(std::memory_order_relaxed);
+    s.table_misses = impl_->table_misses.load(std::memory_order_relaxed);
+    s.fallback_hits = impl_->fallback_hits.load(std::memory_order_relaxed);
+    s.hold_hits = impl_->hold_hits.load(std::memory_order_relaxed);
+    s.encrypted_skips = impl_->encrypted_skips.load(std::memory_order_relaxed);
+    s.jump_rejects = impl_->jump_rejects.load(std::memory_order_relaxed);
+    return s;
+}
+
+namespace
+{
+SampleContext &GlobalSampleContext()
+{
+    static SampleContext instance;
+    return instance;
+}
+
+constexpr uint64_t kDecryptFnSlot = 0x200beb60ULL;
+constexpr uint64_t kDecryptModeByte = 0x200beb68ULL;
+constexpr uint64_t kHotGetComponentTransform = 0x102D20ACULL; // 11,939 BL callers
+constexpr uint64_t kDecVectorExecThunk = 0x11CECB20ULL;
+constexpr uint32_t kAddX0Imm210Insn = 0x91084000U; // add x0, x0, #0x210
+// libUE4+0x90F3410: blr x8 (decryptFn 调用点)，x0=component+0x154(FEncHandler*)；
+// +0x90F3414 是返回地址，Q0=解密结果。直接在这对地址采样式命中，避免 decryptFn 地址不可挂断点。
+constexpr uint64_t kCallSiteBlr = 0x90F3410ULL;
+constexpr uint32_t kBlrX8Insn = 0xD63F0100U;
+
+struct ThreadCandidate
+{
+    int32_t tid = 0;
+    std::string name;
+    int priority = 100;
+    uint64_t cpu_ticks = 0;
+};
 
 int32_t g_pid = 0;
 uint64_t g_base = 0;
 int g_active_mode = 0; // 0=关闭, 1=断点解密(call-site), 2=断点解密2(decryptFn+RET+探针)
-bool g_was_wanted = false;
+[[maybe_unused]] bool g_was_wanted = false;
 bool g_inited = false;
 bool g_installed = false;
 bool g_scanned = false;
 int g_num_brps = -1;
-int g_num_wrps = -1;
+[[maybe_unused]] int g_num_wrps = -1;
 
 uint64_t g_handle = 0;
-uint64_t g_handle_entry = 0;
-uint64_t g_handle_ret = 0;
-uint64_t g_handle_probe = 0;
-uint64_t g_handle_probe_ret = 0;
+[[maybe_unused]] uint64_t g_handle_entry = 0;
+[[maybe_unused]] uint64_t g_handle_ret = 0;
+[[maybe_unused]] uint64_t g_handle_probe = 0;
+[[maybe_unused]] uint64_t g_handle_probe_ret = 0;
 
 uint64_t g_entry_pc = 0;
 uint64_t g_target_pc = 0;
@@ -123,18 +194,10 @@ uint64_t g_entry_hits = 0;
 uint64_t g_ret_hits = 0;
 uint64_t g_probe_hits = 0;
 uint64_t g_pending = 0;
-std::atomic<uint64_t> g_stored{0};
-std::atomic<uint64_t> g_dropped{0};
-std::atomic<uint64_t> g_table_hits{0};
-std::atomic<uint64_t> g_table_misses{0};
-std::atomic<uint64_t> g_fallback_hits{0};
-std::atomic<uint64_t> g_hold_hits{0};
-std::atomic<uint64_t> g_encrypted_skips{0};
-std::atomic<uint64_t> g_jump_rejects{0};
 
 uint64_t g_last_init_try_ms = 0;
 uint64_t g_last_scan_try_ms = 0;
-uint64_t g_last_error_log_ms = 0;
+[[maybe_unused]] uint64_t g_last_error_log_ms = 0;
 uint64_t g_last_stats_log_ms = 0;
 int g_logged_entry_hits = 0;
 int g_logged_ret_hits = 0;
@@ -155,14 +218,18 @@ uint64_t NowMs() noexcept
 
 bool IsMode2() noexcept
 {
+#ifdef __ANDROID__
     if (g_active_mode == 2)
         return true;
     if (g_active_mode == 1)
         return false;
     return config.breakpoint_decrypt_v2;
+#else
+    return false;
+#endif
 }
 
-const char *LogTag() noexcept
+[[maybe_unused]] const char *LogTag() noexcept
 {
     return IsMode2() ? "bp2" : "bpdecrypt";
 }
@@ -179,9 +246,16 @@ bool IsValidUserPtr(uint64_t addr) noexcept
 
 bool ReadTarget(uint64_t addr, void *buf, size_t len) noexcept
 {
+#ifdef __ANDROID__
     if (!driver || g_pid <= 0 || addr == 0 || buf == nullptr || len == 0)
         return false;
     return driver->read_process(static_cast<pid_t>(g_pid), static_cast<uintptr_t>(addr), buf, len);
+#else
+    (void)addr;
+    (void)buf;
+    (void)len;
+    return false;
+#endif
 }
 
 bool ReadWithFn(uint64_t addr, void *buf, size_t len, ReadMemFn read_fn, void *read_ctx) noexcept
@@ -209,6 +283,7 @@ float DistanceCm(const float a[3], const float b[3]) noexcept
     return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
+#ifdef __ANDROID__
 uint64_t ReadThreadCpuTicks(int32_t pid, int32_t tid)
 {
     char path[96]{};
@@ -776,7 +851,8 @@ void ProcessHit(const twt_bp_hit_item &it, uint64_t expected_pc)
         auto itq = g_pending_by_tid.find(it.task_id);
         if (itq == g_pending_by_tid.end() || itq->second.empty())
         {
-            g_dropped.fetch_add(1, std::memory_order_relaxed);
+            if (auto *impl = GlobalSampleContext().RawImpl())
+                impl->dropped.fetch_add(1, std::memory_order_relaxed);
             return;
         }
         handler = itq->second.front();
@@ -794,7 +870,8 @@ void ProcessHit(const twt_bp_hit_item &it, uint64_t expected_pc)
     std::memcpy(d.vec3_a, d.vec3_b, sizeof(d.vec3_a));
     if (!IsValidWorldCoord(d.vec3_b))
     {
-        g_dropped.fetch_add(1, std::memory_order_relaxed);
+        if (auto *impl = GlobalSampleContext().RawImpl())
+            impl->dropped.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     d.valid = true;
@@ -811,8 +888,11 @@ void ProcessHit(const twt_bp_hit_item &it, uint64_t expected_pc)
     }
     StoreHitRecord(d, NowMs());
 }
+#else
+void UninstallBreakpoints() {}
+#endif
 
-bool LookupSlotLocked(uint64_t key, uint64_t nowMs, uint64_t maxAgeMs,
+bool LookupSlotLocked(const SampleContext::Impl &ctx, uint64_t key, uint64_t nowMs, uint64_t maxAgeMs,
                       KeyKind kind, CoordTableMatch &out) noexcept
 {
     const uint64_t normKey = ClearPointerTag(key);
@@ -822,7 +902,7 @@ bool LookupSlotLocked(uint64_t key, uint64_t nowMs, uint64_t maxAgeMs,
     const uint32_t idx = HashSlot(normKey);
     for (uint32_t probe = 0; probe < 64; ++probe)
     {
-        const Slot &s = g_slots[(idx + probe) & (kHashSlots - 1)];
+        const Slot &s = ctx.slots[(idx + probe) & (kHashSlots - 1)];
         if (!s.used)
             break;
         if (s.key != normKey)
@@ -1079,28 +1159,31 @@ size_t BuildCoordinateKeys(uint64_t actor,
     return count;
 }
 
-bool StoreHitRecord(const HitDecoded &decoded, uint64_t timestamp_ms)
+bool StoreHitRecordIn(SampleContext &ctx, const HitDecoded &decoded, uint64_t timestamp_ms)
 {
+    SampleContext::Impl *impl = ctx.RawImpl();
+    if (!impl)
+        return false;
     const uint64_t normKey = ClearPointerTag(decoded.ptr);
     if (!decoded.valid || !IsValidUserPtr(normKey))
     {
-        g_dropped.fetch_add(1, std::memory_order_relaxed);
+        impl->dropped.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
     const bool bOk = IsValidWorldCoord(decoded.vec3_b);
     const bool aOk = IsValidWorldCoord(decoded.vec3_a);
     if (!bOk && !aOk)
     {
-        g_dropped.fetch_add(1, std::memory_order_relaxed);
+        impl->dropped.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
 
     const uint64_t ts = timestamp_ms != 0 ? timestamp_ms : NowMs();
-    std::lock_guard<std::mutex> lock(g_table_mu);
+    std::lock_guard<std::mutex> lock(impl->table_mu);
     const uint32_t idx = HashSlot(normKey);
     for (uint32_t probe = 0; probe < 64; ++probe)
     {
-        Slot &s = g_slots[(idx + probe) & (kHashSlots - 1)];
+        Slot &s = impl->slots[(idx + probe) & (kHashSlots - 1)];
         if (!s.used || s.key == normKey)
         {
             s.used = true;
@@ -1108,25 +1191,34 @@ bool StoreHitRecord(const HitDecoded &decoded, uint64_t timestamp_ms)
             s.tag = decoded.tag;
             std::memcpy(s.a, decoded.vec3_a, sizeof(s.a));
             std::memcpy(s.b, decoded.vec3_b, sizeof(s.b));
-            s.seq = ++g_seq;
+            s.seq = ++impl->seq;
             s.ts_ms = ts;
-            g_stored.fetch_add(1, std::memory_order_relaxed);
+            impl->stored.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
     }
-    g_dropped.fetch_add(1, std::memory_order_relaxed);
+    impl->dropped.fetch_add(1, std::memory_order_relaxed);
     return false;
 }
 
-bool QueryCoordinateKey(uint64_t key, uint64_t max_age_ms, CoordTableMatch &out)
+bool StoreHitRecord(const HitDecoded &decoded, uint64_t timestamp_ms)
+{
+    return StoreHitRecordIn(GlobalSampleContext(), decoded, timestamp_ms);
+}
+
+bool QueryCoordinateKeyIn(SampleContext &ctx, uint64_t key, uint64_t max_age_ms,
+                          CoordTableMatch &out, uint64_t now_ms)
 {
     out = {};
+    SampleContext::Impl *impl = ctx.RawImpl();
+    if (!impl)
+        return false;
     const uint64_t clean = ClearPointerTag(key);
     if (!IsValidUserPtr(clean))
         return false;
 
-    const uint64_t nowMs = NowMs();
-    std::lock_guard<std::mutex> lock(g_table_mu);
+    const uint64_t nowMs = now_ms != 0 ? now_ms : NowMs();
+    std::lock_guard<std::mutex> lock(impl->table_mu);
 
     // 既支持直接传入 handler/table 键，也兼容直接传入 actor/component 指针
     const KeyCandidate candidates[] = {
@@ -1151,12 +1243,12 @@ bool QueryCoordinateKey(uint64_t key, uint64_t max_age_ms, CoordTableMatch &out)
     for (const KeyCandidate &cand : candidates)
     {
         CoordTableMatch m{};
-        if (!LookupSlotLocked(cand.key, nowMs, max_age_ms, cand.kind, m))
+        if (!LookupSlotLocked(*impl, cand.key, nowMs, max_age_ms, cand.kind, m))
             continue;
         if (!m.stale)
         {
             out = m;
-            g_table_hits.fetch_add(1, std::memory_order_relaxed);
+            impl->table_hits.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
         if (!bestStale.hit || m.age_ms < bestStale.age_ms)
@@ -1166,10 +1258,60 @@ bool QueryCoordinateKey(uint64_t key, uint64_t max_age_ms, CoordTableMatch &out)
     if (bestStale.hit)
     {
         out = bestStale;
-        g_table_hits.fetch_add(1, std::memory_order_relaxed);
+        impl->table_hits.fetch_add(1, std::memory_order_relaxed);
         return true;
     }
-    g_table_misses.fetch_add(1, std::memory_order_relaxed);
+    impl->table_misses.fetch_add(1, std::memory_order_relaxed);
+    return false;
+}
+
+bool QueryCoordinateKey(uint64_t key, uint64_t max_age_ms, CoordTableMatch &out)
+{
+    return QueryCoordinateKeyIn(GlobalSampleContext(), key, max_age_ms, out, 0);
+}
+
+bool QueryCoordinateTableIn(SampleContext &ctx,
+                            uint64_t actor,
+                            uint64_t root,
+                            uint64_t mesh,
+                            uint64_t max_age_ms,
+                            CoordTableMatch &out,
+                            uint64_t now_ms)
+{
+    out = {};
+    SampleContext::Impl *impl = ctx.RawImpl();
+    if (!impl)
+        return false;
+    KeyCandidate keys[kMaxCoordinateKeys]{};
+    const size_t n = BuildCoordinateKeys(actor, root, mesh, keys, kMaxCoordinateKeys);
+    if (n == 0)
+        return false;
+
+    const uint64_t nowMs = now_ms != 0 ? now_ms : NowMs();
+    std::lock_guard<std::mutex> lock(impl->table_mu);
+    CoordTableMatch bestStale{};
+    for (size_t i = 0; i < n; ++i)
+    {
+        CoordTableMatch m{};
+        if (!LookupSlotLocked(*impl, keys[i].key, nowMs, max_age_ms, keys[i].kind, m))
+            continue;
+        if (!m.stale)
+        {
+            out = m;
+            impl->table_hits.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        if (!bestStale.hit || m.age_ms < bestStale.age_ms)
+            bestStale = m;
+    }
+
+    if (bestStale.hit)
+    {
+        out = bestStale;
+        impl->table_hits.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    impl->table_misses.fetch_add(1, std::memory_order_relaxed);
     return false;
 }
 
@@ -1179,43 +1321,15 @@ bool QueryCoordinateTable(uint64_t actor,
                           uint64_t max_age_ms,
                           CoordTableMatch &out)
 {
-    out = {};
-    KeyCandidate keys[kMaxCoordinateKeys]{};
-    const size_t n = BuildCoordinateKeys(actor, root, mesh, keys, kMaxCoordinateKeys);
-    if (n == 0)
-        return false;
-
-    const uint64_t nowMs = NowMs();
-    std::lock_guard<std::mutex> lock(g_table_mu);
-    CoordTableMatch bestStale{};
-    for (size_t i = 0; i < n; ++i)
-    {
-        CoordTableMatch m{};
-        if (!LookupSlotLocked(keys[i].key, nowMs, max_age_ms, keys[i].kind, m))
-            continue;
-        if (!m.stale)
-        {
-            out = m;
-            g_table_hits.fetch_add(1, std::memory_order_relaxed);
-            return true;
-        }
-        if (!bestStale.hit || m.age_ms < bestStale.age_ms)
-            bestStale = m;
-    }
-
-    if (bestStale.hit)
-    {
-        out = bestStale;
-        g_table_hits.fetch_add(1, std::memory_order_relaxed);
-        return true;
-    }
-    g_table_misses.fetch_add(1, std::memory_order_relaxed);
-    return false;
+    return QueryCoordinateTableIn(GlobalSampleContext(), actor, root, mesh, max_age_ms, out, 0);
 }
 
-bool SampleCoordinate(const SampleRequest &req, SampleResult &out)
+bool SampleCoordinateIn(SampleContext &ctx, const SampleRequest &req, SampleResult &out)
 {
     out = {};
+    SampleContext::Impl *impl = ctx.RawImpl();
+    if (!impl)
+        return false;
     const uint64_t cleanActor = ClearPointerTag(req.actor);
     const uint64_t cleanRoot = ClearPointerTag(req.root);
     const uint64_t cleanMesh = ClearPointerTag(req.mesh);
@@ -1225,12 +1339,12 @@ bool SampleCoordinate(const SampleRequest &req, SampleResult &out)
     if (!IsValidUserPtr(entityKey))
         return false;
 
-    const uint64_t nowMs = NowMs();
+    const uint64_t nowMs = req.now_ms != 0 ? req.now_ms : NowMs();
 
     // 1. 优先查询断点解密坐标表
     CoordTableMatch bpMatch{};
-    const bool bpAny = QueryCoordinateTable(
-        cleanActor, cleanRoot, cleanMesh, req.max_bp_age_ms, bpMatch);
+    const bool bpAny = QueryCoordinateTableIn(
+        ctx, cleanActor, cleanRoot, cleanMesh, req.max_bp_age_ms, bpMatch, nowMs);
 
     bool haveCandidate = false;
     SampleSource candSource = SampleSource::None;
@@ -1268,7 +1382,7 @@ bool SampleCoordinate(const SampleRequest &req, SampleResult &out)
                 if (repVec.handler.IsEncrypted())
                 {
                     anyEncrypted = true;
-                    g_encrypted_skips.fetch_add(1, std::memory_order_relaxed);
+                    impl->encrypted_skips.fetch_add(1, std::memory_order_relaxed);
                 }
                 else if (CandidateAcceptedByHandler(repVec.handler) &&
                          IsValidWorldCoord(repVec.xyz))
@@ -1293,7 +1407,7 @@ bool SampleCoordinate(const SampleRequest &req, SampleResult &out)
                 if (rootTf.handler.IsEncrypted())
                 {
                     anyEncrypted = true;
-                    g_encrypted_skips.fetch_add(1, std::memory_order_relaxed);
+                    impl->encrypted_skips.fetch_add(1, std::memory_order_relaxed);
                 }
                 else if (CandidateAcceptedByHandler(rootTf.handler) &&
                          IsValidWorldCoord(rootTf.translation))
@@ -1316,7 +1430,7 @@ bool SampleCoordinate(const SampleRequest &req, SampleResult &out)
                     if (rootVec.handler.IsEncrypted())
                     {
                         anyEncrypted = true;
-                        g_encrypted_skips.fetch_add(1, std::memory_order_relaxed);
+                        impl->encrypted_skips.fetch_add(1, std::memory_order_relaxed);
                     }
                     else if (CandidateAcceptedByHandler(rootVec.handler) &&
                              IsValidWorldCoord(rootVec.xyz))
@@ -1339,7 +1453,7 @@ bool SampleCoordinate(const SampleRequest &req, SampleResult &out)
                     if (copyVec.handler.IsEncrypted())
                     {
                         anyEncrypted = true;
-                        g_encrypted_skips.fetch_add(1, std::memory_order_relaxed);
+                        impl->encrypted_skips.fetch_add(1, std::memory_order_relaxed);
                     }
                     else if (CandidateAcceptedByHandler(copyVec.handler) &&
                              IsValidWorldCoord(copyVec.xyz))
@@ -1365,7 +1479,7 @@ bool SampleCoordinate(const SampleRequest &req, SampleResult &out)
                 if (meshTf.handler.IsEncrypted())
                 {
                     anyEncrypted = true;
-                    g_encrypted_skips.fetch_add(1, std::memory_order_relaxed);
+                    impl->encrypted_skips.fetch_add(1, std::memory_order_relaxed);
                 }
                 else if (CandidateAcceptedByHandler(meshTf.handler) &&
                          IsValidWorldCoord(meshTf.translation))
@@ -1401,25 +1515,25 @@ bool SampleCoordinate(const SampleRequest &req, SampleResult &out)
     out.encrypted_detected = anyEncrypted;
 
     // 3. 100cm 跳变抑制 + Last-Good Hold
-    std::lock_guard<std::mutex> hlock(g_sample_mu);
-    if (req.session_id != 0 && g_sample_session_id != req.session_id)
+    std::lock_guard<std::mutex> hlock(impl->sample_mu);
+    if (req.session_id != 0 && impl->sample_session_id != req.session_id)
     {
-        g_sample_session_id = req.session_id;
-        g_sample_history.clear();
+        impl->sample_session_id = req.session_id;
+        impl->sample_history.clear();
     }
-    if (g_sample_history.size() > 512)
+    if (impl->sample_history.size() > 512)
     {
-        for (auto it = g_sample_history.begin(); it != g_sample_history.end();)
+        for (auto it = impl->sample_history.begin(); it != impl->sample_history.end();)
         {
             if (req.frame_index > it->second.last_seen_frame &&
                 req.frame_index - it->second.last_seen_frame > 120)
-                it = g_sample_history.erase(it);
+                it = impl->sample_history.erase(it);
             else
                 ++it;
         }
     }
 
-    EntitySampleHistory &hist = g_sample_history[entityKey];
+    EntitySampleHistory &hist = impl->sample_history[entityKey];
     hist.last_seen_frame = req.frame_index;
 
     const float thresholdCm = std::max(10.0f, req.jump_threshold_cm);
@@ -1445,7 +1559,7 @@ bool SampleCoordinate(const SampleRequest &req, SampleResult &out)
             if (req.allow_jump_suppression && holdWindowOk && jumpCm >= thresholdCm)
             {
                 out.jump_suppressed = true;
-                g_jump_rejects.fetch_add(1, std::memory_order_relaxed);
+                impl->jump_rejects.fetch_add(1, std::memory_order_relaxed);
                 haveCandidate = false;
             }
             else
@@ -1473,7 +1587,7 @@ bool SampleCoordinate(const SampleRequest &req, SampleResult &out)
                 std::snprintf(out.decision, sizeof(out.decision), "%s",
                               fallbackUsed ? "fallback" : "accept");
                 if (fallbackUsed)
-                    g_fallback_hits.fetch_add(1, std::memory_order_relaxed);
+                    impl->fallback_hits.fetch_add(1, std::memory_order_relaxed);
                 return true;
             }
         }
@@ -1496,7 +1610,7 @@ bool SampleCoordinate(const SampleRequest &req, SampleResult &out)
                 : 0;
             out.reference_error_cm = out.jump_suppressed ? out.raw_jump_cm : 0.0f;
             std::snprintf(out.decision, sizeof(out.decision), "hold_last_good");
-            g_hold_hits.fetch_add(1, std::memory_order_relaxed);
+            impl->hold_hits.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
     }
@@ -1510,6 +1624,11 @@ bool SampleCoordinate(const SampleRequest &req, SampleResult &out)
 
     std::snprintf(out.decision, sizeof(out.decision), "reject");
     return false;
+}
+
+bool SampleCoordinate(const SampleRequest &req, SampleResult &out)
+{
+    return SampleCoordinateIn(GlobalSampleContext(), req, out);
 }
 
 const char *SampleSourceName(SampleSource src) noexcept
@@ -1552,7 +1671,12 @@ const char *KeyKindName(KeyKind kind) noexcept
 Status GetStatus()
 {
     Status s{};
+#ifdef __ANDROID__
     s.wanted = config.breakpoint_decrypt || config.breakpoint_decrypt_v2;
+#else
+    s.wanted = false;
+#endif
+    const SampleStats gs = GlobalSampleContext().GetStats();
     s.mode = g_active_mode;
     s.inited = g_inited;
     s.installed = g_installed;
@@ -1569,14 +1693,14 @@ Status GetStatus()
     s.probe_hits = g_probe_hits;
     s.probe_ret_hits = g_probe_ret_hits;
     s.pending = g_pending;
-    s.stored = g_stored.load(std::memory_order_relaxed);
-    s.dropped = g_dropped.load(std::memory_order_relaxed);
-    s.table_hits = g_table_hits.load(std::memory_order_relaxed);
-    s.table_misses = g_table_misses.load(std::memory_order_relaxed);
-    s.fallback_hits = g_fallback_hits.load(std::memory_order_relaxed);
-    s.hold_hits = g_hold_hits.load(std::memory_order_relaxed);
-    s.encrypted_skips = g_encrypted_skips.load(std::memory_order_relaxed);
-    s.jump_rejects = g_jump_rejects.load(std::memory_order_relaxed);
+    s.stored = gs.stored;
+    s.dropped = gs.dropped;
+    s.table_hits = gs.table_hits;
+    s.table_misses = gs.table_misses;
+    s.fallback_hits = gs.fallback_hits;
+    s.hold_hits = gs.hold_hits;
+    s.encrypted_skips = gs.encrypted_skips;
+    s.jump_rejects = gs.jump_rejects;
     {
         std::lock_guard<std::mutex> lock(g_pending_mu);
         for (const auto &kv : g_pending_by_tid)
@@ -1594,16 +1718,7 @@ Status GetStatus()
 void Reset()
 {
     UninstallBreakpoints();
-    {
-        std::lock_guard<std::mutex> lock(g_table_mu);
-        std::memset(g_slots, 0, sizeof(g_slots));
-        g_seq = 0;
-    }
-    {
-        std::lock_guard<std::mutex> lock(g_sample_mu);
-        g_sample_history.clear();
-        g_sample_session_id = 0;
-    }
+    GlobalSampleContext().Reset();
     g_pid = 0;
     g_base = 0;
     g_active_mode = 0;
@@ -1633,14 +1748,6 @@ void Reset()
     g_single_slot = false;
     g_last_install_errno = 0;
     g_logged_single_slot_hits = 0;
-    g_stored.store(0, std::memory_order_relaxed);
-    g_dropped.store(0, std::memory_order_relaxed);
-    g_table_hits.store(0, std::memory_order_relaxed);
-    g_table_misses.store(0, std::memory_order_relaxed);
-    g_fallback_hits.store(0, std::memory_order_relaxed);
-    g_hold_hits.store(0, std::memory_order_relaxed);
-    g_encrypted_skips.store(0, std::memory_order_relaxed);
-    g_jump_rejects.store(0, std::memory_order_relaxed);
     g_last_init_try_ms = 0;
     g_last_scan_try_ms = 0;
     g_last_stats_log_ms = 0;
@@ -1654,6 +1761,11 @@ void Reset()
 
 void Tick(int32_t pid, uint64_t libUE4)
 {
+#ifndef __ANDROID__
+    (void)pid;
+    (void)libUE4;
+    return;
+#else
     const int wantMode =
         config.breakpoint_decrypt_v2 ? 2 : (config.breakpoint_decrypt ? 1 : 0);
     if (wantMode == 0)
@@ -1692,6 +1804,7 @@ void Tick(int32_t pid, uint64_t libUE4)
             for (const auto &kv : g_pending_by_tid)
                 queued += kv.second.size();
         }
+        const SampleStats gs = GlobalSampleContext().GetStats();
         EMU_LOGI("%s: progress phase=%s tid=%d(%s) rot=%zu/%zu elapsed=%llums "
                  "entry=%llu ret=%llu probe=%llu probe_ret=%llu stored=%llu dropped=%llu "
                  "hits=%llu miss=%llu fb=%llu hold=%llu enc_skip=%llu queued=%zu err=%s",
@@ -1703,13 +1816,13 @@ void Tick(int32_t pid, uint64_t libUE4)
                  static_cast<unsigned long long>(g_ret_hits),
                  static_cast<unsigned long long>(g_probe_hits),
                  static_cast<unsigned long long>(g_probe_ret_hits),
-                 static_cast<unsigned long long>(g_stored.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(g_dropped.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(g_table_hits.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(g_table_misses.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(g_fallback_hits.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(g_hold_hits.load(std::memory_order_relaxed)),
-                 static_cast<unsigned long long>(g_encrypted_skips.load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(gs.stored),
+                 static_cast<unsigned long long>(gs.dropped),
+                 static_cast<unsigned long long>(gs.table_hits),
+                 static_cast<unsigned long long>(gs.table_misses),
+                 static_cast<unsigned long long>(gs.fallback_hits),
+                 static_cast<unsigned long long>(gs.hold_hits),
+                 static_cast<unsigned long long>(gs.encrypted_skips),
                  queued,
                  g_last_error);
     }
@@ -2005,10 +2118,18 @@ void Tick(int32_t pid, uint64_t libUE4)
                      static_cast<unsigned long long>(g_handle_ret));
         }
     }
+#endif
 }
 
 bool TryReadCoordinate(uint64_t key, float &x, float &y, float &z)
 {
+#ifndef __ANDROID__
+    (void)key;
+    (void)x;
+    (void)y;
+    (void)z;
+    return false;
+#else
     if ((!config.breakpoint_decrypt && !config.breakpoint_decrypt_v2) || key == 0)
         return false;
     CoordTableMatch match{};
@@ -2029,6 +2150,7 @@ bool TryReadCoordinate(uint64_t key, float &x, float &y, float &z)
                  x, y, z);
     }
     return true;
+#endif
 }
 
 } // namespace QingQingliyuanBreakpointDecrypt

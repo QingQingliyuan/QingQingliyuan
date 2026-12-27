@@ -12,6 +12,7 @@
 #include "dfm_web_radar.h"
 #include "physx_los.h"
 #include "Android_draw/coordinate_diagnostics.h"
+#include "decrypt/coordinate_decrypt_lab.h"
 #include "decrypt/dfm_coordinate_mapping.h"
 #include "decrypt/udp_coordinate_table.h"
 #include "decrypt/udp_self_test.h"
@@ -600,6 +601,80 @@ void DrawTabDecrypt()
         ImGui::PopStyleColor();
     }
     qqly::ui::EndCard();
+
+    {
+        using namespace qingqingliyuan::decrypt::lab;
+        const LabReport lab = CoordinateDecryptLab::LastReport();
+        const char *labBadge = !lab.has_run
+                                   ? "未运行"
+                                   : (lab.all_passed ? "PASS" : "FAIL");
+        if (qqly::ui::BeginCard("##card_dec_lab", "测试解密", labBadge))
+        {
+            if (qqly::ui::PrimaryButton("运行测试解密##decrypt_lab_run", ImVec2(-FLT_MIN, 0.0f)))
+                CoordinateDecryptLab::RunSelfTests();
+
+            const LabReport cur = CoordinateDecryptLab::LastReport();
+            const ImVec4 okCol = qqly::ui::Ok();
+            const ImVec4 warnCol = qqly::ui::Warn();
+
+            ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
+            ImGui::TextWrapped("%s", cur.disclaimer.c_str());
+            ImGui::PopStyleColor();
+
+            if (!cur.has_run)
+            {
+                qqly::ui::KpiRow("自检状态", "尚未运行（点击上方按钮执行四路离线自检）", &warnCol);
+            }
+            else
+            {
+                char totalBuf[160]{};
+                std::snprintf(totalBuf, sizeof(totalBuf),
+                              "%s | %d/%d 通过 | 总耗时 %.2f ms (合成向量)",
+                              cur.all_passed ? "ALL PASS" : "HAS FAIL",
+                              cur.passed_cases, cur.total_cases, cur.total_elapsed_ms);
+                qqly::ui::KpiRow("四路总览", totalBuf, cur.all_passed ? &okCol : &dangerCol);
+
+                for (const TrackReport &tr : cur.tracks)
+                {
+                    char rowBuf[256]{};
+                    if (tr.passed)
+                    {
+                        std::snprintf(rowBuf, sizeof(rowBuf),
+                                      "PASS %d/%d (%.2f ms)",
+                                      tr.cases_passed, tr.cases_total, tr.elapsed_ms);
+                    }
+                    else
+                    {
+                        std::snprintf(rowBuf, sizeof(rowBuf),
+                                      "FAIL %d/%d (%.2f ms) | %s",
+                                      tr.cases_passed, tr.cases_total, tr.elapsed_ms,
+                                      tr.failure_reason.c_str());
+                    }
+                    qqly::ui::KpiRow(tr.name.c_str(), rowBuf, tr.passed ? &okCol : &dangerCol);
+                }
+
+                if (ImGui::CollapsingHeader("四路用例明细##decrypt_lab_cases"))
+                {
+                    int rowIdx = 0;
+                    for (const TrackReport &tr : cur.tracks)
+                    {
+                        for (const CaseResult &cr : tr.cases)
+                        {
+                            char lineBuf[256]{};
+                            std::snprintf(lineBuf, sizeof(lineBuf),
+                                          "[%s][%s] %s: %s",
+                                          cr.passed ? "PASS" : "FAIL",
+                                          tr.name.c_str(),
+                                          cr.name.c_str(),
+                                          cr.detail.c_str());
+                            qqly::ui::ZebraRow(rowIdx++, lineBuf);
+                        }
+                    }
+                }
+            }
+        }
+        qqly::ui::EndCard();
+    }
 
     if (qqly::ui::BeginCard("##card_dec_dfm_mapping", "DFM 坐标映射 & 解释器"))
     {

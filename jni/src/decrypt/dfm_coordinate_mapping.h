@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <memory>
 
 namespace dfm::coord
 {
@@ -159,12 +160,25 @@ struct MappingDiagnostics
 class MappingEngine
 {
 public:
+    MappingEngine();
+    ~MappingEngine();
+    MappingEngine(const MappingEngine &) = delete;
+    MappingEngine &operator=(const MappingEngine &) = delete;
+
     void BeginFrame(std::uint64_t frameIndex,
                     std::uint64_t sessionId,
                     int regionCode,
                     bool udpEnabled,
                     bool udpDecoding,
                     bool coordInterpEnabled);
+
+    // 离线模拟/单元测试入口：显式注入解释器状态与模拟 API 等级，不探测宿主 dlopen。
+    void BeginSimulatedFrame(std::uint64_t frameIndex,
+                             std::uint64_t sessionId,
+                             int regionCode,
+                             InterpreterState udpState,
+                             InterpreterState coordState,
+                             int simulatedApiLevel);
 
     MappingResult Resolve(const MappingInput &input);
 
@@ -181,6 +195,60 @@ public:
 
     void Reset();
     MappingDiagnostics GetDiagnostics() const;
+
+    struct Impl;
+
+private:
+    std::unique_ptr<Impl> impl_;
+};
+
+// 外部模拟解释器离线运行时（对齐 12_dfm_hok.md 中的 SimulationCoordinateRuntime）。
+// 仅用于合成向量与离线状态机测试，不伪装 libWorkerCoordinates.so 已加载。
+struct SimulationConfig
+{
+    int simulatedApiLevel = 33;
+    bool interpreterLoaded = true;
+    bool simulateAllocFailure = false;
+    bool simulateInitFailure = false;
+    bool simulateBusy = false;
+    bool simulateUdpAvailable = true;
+    std::uint32_t quarantineThreshold = 3;
+};
+
+struct SimulationSnapshot
+{
+    bool active = false;
+    std::uint64_t sessionId = 0;
+    std::uintptr_t actor = 0;
+    Vec3 position{};
+    bool basisValid = false;
+    bool udpPacketFresh = false;
+    Vec3 udpPosition{};
+    CoordinateStatus faultStatus = CoordinateStatus::Ok;
+};
+
+class SimulationCoordinateRuntime
+{
+public:
+    void Configure(const SimulationConfig &cfg) noexcept;
+    void Reset() noexcept;
+    void ClearQuarantine() noexcept;
+
+    InterpreterState GetCoordInterpreterState() const noexcept { return coordState_; }
+    InterpreterState GetUdpInterpreterState() const noexcept { return udpState_; }
+    std::uint32_t ConsecutiveFailures() const noexcept { return consecutiveFailures_; }
+    bool IsQuarantined() const noexcept { return coordState_ == InterpreterState::Quarantined; }
+
+    // 推进一步外部模拟状态机并通过 MappingEngine::Resolve 完成多路仲裁/防跳变/Hold。
+    MappingResult Evaluate(MappingEngine &engine,
+                           const MappingInput &baseInput,
+                           const SimulationSnapshot &snap);
+
+private:
+    SimulationConfig cfg_{};
+    InterpreterState coordState_ = InterpreterState::Unavailable;
+    InterpreterState udpState_ = InterpreterState::Unavailable;
+    std::uint32_t consecutiveFailures_ = 0;
 };
 
 MappingEngine &SharedMapping();

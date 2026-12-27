@@ -3,7 +3,9 @@
 #include "decrypt/udp_coordinate_table.h"
 #include "decrypt/udp_packet_decoder.h"
 
+#ifdef __ANDROID__
 #include <android/log.h>
+#endif
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
@@ -14,10 +16,15 @@
 #include <vector>
 #include <zlib.h>
 
+#ifdef __ANDROID__
 #define ST_LOGI(...) \
     __android_log_print(ANDROID_LOG_INFO, "QingQingliyuanUdp", __VA_ARGS__)
 #define ST_LOGW(...) \
     __android_log_print(ANDROID_LOG_WARN, "QingQingliyuanUdp", __VA_ARGS__)
+#else
+#define ST_LOGI(...) ((void)0)
+#define ST_LOGW(...) ((void)0)
+#endif
 
 namespace qingqingliyuan::udp
 {
