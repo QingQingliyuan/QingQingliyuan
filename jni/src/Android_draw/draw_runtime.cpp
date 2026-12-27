@@ -11,6 +11,7 @@
 #include "decrypt/udp_coordinate_table.h"
 #include "decrypt/udp_self_test.h"
 #include "decrypt/udp_pipeline.h"
+#include "decrypt/breakpoint_decrypt.h"
 #include "emu/emu_runtime.h"
 
 #include <algorithm>
@@ -221,18 +222,19 @@ void Layout_tick_UI()
         if (ImGui::BeginTabItem("解密"))
         {
             // 0 = 解密关 / 1 = 坐标解密（内存直读+候选校验） / 2 = UDP 解密
-            // 3 = 外部模拟解密（Unicorn 仿真，实验）
+            // 3 = 外部模拟解密（Unicorn 仿真，实验） / 4 = 断点解密（TwT 硬件断点）
             {
                 const char *const kMethods[] = {
-                    "解密关", "坐标解密", "UDP解密", "外部模拟解密"};
+                    "解密关", "坐标解密", "UDP解密", "外部模拟解密", "断点解密"};
                 if (ImGui::Combo("解密方式##method",
                                  &config.decrypt_method,
-                                 kMethods, 4))
+                                 kMethods, 5))
                 {
                     config.coordinate_decrypt =
                         config.decrypt_method == 1;
                     config.udp_decrypt = config.decrypt_method == 2;
                     config.emu_decrypt = config.decrypt_method == 3;
+                    config.breakpoint_decrypt = config.decrypt_method == 4;
                 }
             }
             ImGui::Checkbox("UDP 优先", &config.udp_priority);
@@ -256,7 +258,7 @@ void Layout_tick_UI()
                                       "连续 3 次初始化失败会自动停用，\n"
                                       "切一次解密方式即可重试。");
             }
-            else
+            else if (config.decrypt_method == 3)
             {
                 ImGui::TextDisabled("外部模拟解密：Unicorn 仿真，失败看状态行");
                 ImGui::Checkbox("首次定位后 Dump Shellcode", &config.emu_dump_shellcode);
@@ -287,6 +289,21 @@ void Layout_tick_UI()
                 if (es.lastError[0] != '\0' && std::strcmp(es.lastError, "-") != 0)
                     ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.35f, 1.0f),
                                        "最近错误：%s", es.lastError);
+            }
+            else if (config.decrypt_method == 4)
+            {
+                ImGui::TextDisabled("断点解密：TwT 硬件执行断点 + 调用点/返回地址采样");
+                const QingQingliyuanBreakpointDecrypt::Status bs =
+                    QingQingliyuanBreakpointDecrypt::GetStatus();
+                char bpBuf[192]{};
+                std::snprintf(bpBuf, sizeof(bpBuf),
+                              "tid=%d(%s) entry=%llu ret=%llu stored=%llu err=%s",
+                              bs.bp_tid, bs.bp_tid_name,
+                              static_cast<unsigned long long>(bs.entry_hits),
+                              static_cast<unsigned long long>(bs.ret_hits),
+                              static_cast<unsigned long long>(bs.stored),
+                              bs.last_error);
+                ImGui::TextDisabled("%s", bpBuf);
             }
 
             ImGui::SliderInt("坐标补偿", &config.coordinate_compensation, -200, 200);

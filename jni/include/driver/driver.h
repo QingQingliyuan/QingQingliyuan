@@ -1,4 +1,4 @@
-// ============================================================================
+﻿// ============================================================================
 //  paradise_driver.h —— JoJo 驱动后端 DFM 版头文件（草案）
 //
 //  定位：本文件是 jni/include/driver/driver.h 的**整体替换件**，沿用同一个
@@ -368,6 +368,85 @@ static_assert(offsetof(dfm_execute_pacga_cmd, result) == 0x18, "result 必须在
 //  paradise_driver
 //  public 方法与 paradise_driver 逐条同名同参同返回，调用方零改动
 // ===========================================================================
+#define TWT_BP_INIT_CMD        _IO('T', 19)
+#define TWT_BP_GET_NUM_BRPS    _IO('T', 20)
+#define TWT_BP_GET_NUM_WRPS    _IO('T', 21)
+#define TWT_BP_INST            _IOWR('T', 22, char *)
+#define TWT_BP_UNINST          _IOW('T', 23, char *)
+#define TWT_BP_SUSPEND         _IOW('T', 24, char *)
+#define TWT_BP_RESUME          _IOW('T', 25, char *)
+#define TWT_BP_GET_HIT_COUNT   _IOWR('T', 26, char *)
+#define TWT_BP_MODIFY          _IOW('T', 27, char *)
+#define TWT_BP_GET_HIT_ITEMS   _IOWR('T', 28, char *)
+#define TWT_BP_CHECK_INITED    _IO('T', 30)
+
+#define TWT_HW_BREAKPOINT_LEN_4 4
+#define TWT_HW_BREAKPOINT_X     4
+#define TWT_BP_FLAG_RECORD      0x1
+
+#pragma pack(1)
+struct twt_bp_user_pt_regs
+{
+    uint64_t regs[31];              // x0-x30
+    uint64_t sp;
+    uint64_t pc;
+    uint64_t pstate;
+    uint64_t orig_x0;
+    uint64_t syscallno;
+    unsigned __int128 vregs[32];    // v0-v31 NEON/FP; vregs[0] 低 12B = Q0
+};
+struct twt_bp_hit_item
+{
+    uint64_t task_id;
+    uint64_t hit_addr;
+    uint64_t hit_time;
+    struct twt_bp_user_pt_regs regs_info;
+};
+struct twt_bp_get_hit_count_arg
+{
+    uint64_t handle;
+    uint64_t hit_total_count;
+    uint64_t hit_item_arr_count;
+};
+struct twt_bp_get_hit_items_args
+{
+    uint64_t handle;
+    uint64_t user_buffer_ptr;
+    uint64_t max_bytes;
+    uint64_t items_copied;
+};
+struct twt_bp_inst_args
+{
+    int32_t pid;
+    uint64_t addr;
+    uint32_t bp_len;
+    uint32_t bp_type;
+    uint64_t reg_modify_mask;
+    uint64_t fp_reg_modify_mask;
+    uint64_t regs_to_set_ptr;
+    uint32_t flags;
+};
+struct twt_bp_modify_args
+{
+    uint64_t handle;
+    uint64_t reg_modify_mask;
+    uint64_t fp_reg_modify_mask;
+    uint64_t regs_to_set_ptr;
+};
+#pragma pack()
+static_assert(sizeof(twt_bp_user_pt_regs) == 0x320, "twt_bp_user_pt_regs 必须是 0x320 字节");
+static_assert(offsetof(twt_bp_user_pt_regs, sp) == 0xF8, "twt_bp_user_pt_regs::sp 偏移错误");
+static_assert(offsetof(twt_bp_user_pt_regs, pc) == 0x100, "twt_bp_user_pt_regs::pc 偏移错误");
+static_assert(offsetof(twt_bp_user_pt_regs, vregs) == 0x120, "twt_bp_user_pt_regs::vregs 偏移错误");
+static_assert(sizeof(twt_bp_hit_item) == 0x338, "twt_bp_hit_item 必须是 0x338 字节");
+static_assert(offsetof(twt_bp_hit_item, regs_info) == 0x18, "twt_bp_hit_item::regs_info 偏移错误");
+static_assert(sizeof(twt_bp_get_hit_count_arg) == 0x18, "twt_bp_get_hit_count_arg 必须是 0x18 字节");
+static_assert(sizeof(twt_bp_get_hit_items_args) == 0x20, "twt_bp_get_hit_items_args 必须是 0x20 字节");
+static_assert(sizeof(twt_bp_inst_args) == 0x30, "twt_bp_inst_args 必须是 0x30 字节");
+static_assert(offsetof(twt_bp_inst_args, addr) == 0x04, "twt_bp_inst_args::addr 偏移错误");
+static_assert(offsetof(twt_bp_inst_args, flags) == 0x2C, "twt_bp_inst_args::flags 偏移错误");
+static_assert(sizeof(twt_bp_modify_args) == 0x20, "twt_bp_modify_args 必须是 0x20 字节");
+
 class paradise_driver {
 private:
     pid_t pid;
@@ -488,6 +567,18 @@ public:
     //   req = { int pid; uintptr addr; void* buffer; size_t size; }
     bool twt_read_mem(pid_t target_pid, uintptr_t addr, void *buffer, size_t size);
     bool twt_available();
+    bool twt_bp_init();
+    bool twt_bp_check_inited();
+    int  twt_bp_get_num_brps();
+    int  twt_bp_get_num_wrps();
+    uint64_t twt_bp_inst(int32_t target_pid, uint64_t addr,
+                         uint32_t bp_len, uint32_t bp_type,
+                         uint32_t flags = TWT_BP_FLAG_RECORD);
+    bool twt_bp_uninst(uint64_t handle);
+    bool twt_bp_get_hit_count(uint64_t handle, uint64_t *total_count,
+                              uint64_t *item_arr_count);
+    size_t twt_bp_get_hit_items(uint64_t handle, twt_bp_hit_item *buffer,
+                                size_t max_items);
 
     // 触摸：0x40104407
     bool touch_init(int screen_width, int screen_height);
@@ -574,3 +665,4 @@ public:
 extern paradise_driver *driver;
 
 #endif // PARADISE_API_H
+

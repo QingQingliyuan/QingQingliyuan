@@ -139,6 +139,7 @@ struct Config {
 
     // ---- 外部模拟解密（Unicorn，自动定位 + dump，追加在末尾）----
     bool emu_decrypt = false;        // 总开关：开启后自动扫描桥对象并仿真
+    bool breakpoint_decrypt = false; // 断点解密（decrypt_method == 4）
     bool emu_dump_shellcode = true;  // 首次定位成功后 dump 16MiB 窗口
     int config_revision = 0;         // 配置布局版本：<1 的旧 ini 首次加载强制解密关
 
@@ -271,7 +272,8 @@ private:
         BIND_INT(share_node);
         BIND_INT(decrypt_method);
         BIND_BOOL(udp_priority);
-        BIND_BOOL(emu_decrypt);
+    BIND_BOOL(emu_decrypt);
+    BIND_BOOL(breakpoint_decrypt);
         BIND_BOOL(emu_dump_shellcode);
     BIND_INT(config_revision);
         BIND_BOOL(class_filter_enable);
@@ -494,8 +496,8 @@ public:
             config.share_node = 4;
         if (config.decrypt_method < 0)
             config.decrypt_method = 0;
-        else if (config.decrypt_method > 3)
-            config.decrypt_method = 3;
+        else if (config.decrypt_method > 4)
+            config.decrypt_method = 0;
         // 旧 ini 没有 decrypt_method 时，从两个旧开关反推单选值，避免丢配置
         if (!methodInFile) {
             if (config.udp_decrypt)
@@ -516,6 +518,7 @@ public:
         config.coordinate_decrypt = (config.decrypt_method == 1);
         config.udp_decrypt = (config.decrypt_method == 2);
         config.emu_decrypt = (config.decrypt_method == 3);
+        config.breakpoint_decrypt = (config.decrypt_method == 4);
     }
 
     bool Delete(const std::string& file) {

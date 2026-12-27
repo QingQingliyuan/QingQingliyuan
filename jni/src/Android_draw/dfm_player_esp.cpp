@@ -10,6 +10,7 @@
 #include "draw.h"
 #include "physx_los.h"
 #include "decrypt/coordinate_selection.h"
+#include "decrypt/breakpoint_decrypt.h"
 #include "decrypt/udp_coordinate_table.h"
 #include "emu/emu_runtime.h"
 
@@ -917,6 +918,38 @@ namespace
                 g_coordinateDiagnostics.lastX = ex;
                 g_coordinateDiagnostics.lastY = ey;
                 g_coordinateDiagnostics.lastZ = ez;
+                return true;
+            }
+        }
+
+        // v40 断点解密：TwT 硬件断点采样表命中后，把真实坐标交给 V14 绘制链。
+        if (config.breakpoint_decrypt && rootPointerValid)
+        {
+            float bx = 0.0f, by = 0.0f, bz = 0.0f;
+            bool hit = QingQingliyuanBreakpointDecrypt::TryReadCoordinate(root, bx, by, bz);
+            if (!hit && actor != 0 && actor != root)
+                hit = QingQingliyuanBreakpointDecrypt::TryReadCoordinate(actor, bx, by, bz);
+            if (!hit && mesh != 0 && mesh != root && mesh != actor)
+                hit = QingQingliyuanBreakpointDecrypt::TryReadCoordinate(mesh, bx, by, bz);
+            if (hit)
+            {
+                component = {};
+                component.Rotation.w = 1.0f;
+                component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
+                component.Translation = Vector3{
+                    bx,
+                    by,
+                    bz + static_cast<float>(config.coordinate_compensation)};
+                result.memoryFallback = true;
+                result.udp = true;
+                ++g_espStats.coordOk;
+                ++g_coordinateDiagnostics.succeeded;
+                CountUnpackCoordinate();
+                g_coordinateDiagnostics.lastSource =
+                    JoJoCoordinates::Source::None;
+                g_coordinateDiagnostics.lastX = bx;
+                g_coordinateDiagnostics.lastY = by;
+                g_coordinateDiagnostics.lastZ = bz;
                 return true;
             }
         }

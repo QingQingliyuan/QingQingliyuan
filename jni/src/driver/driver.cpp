@@ -1,4 +1,4 @@
-// ============================================================================
+﻿// ============================================================================
 //  paradise_driver.cpp —— JoJo 驱动后端 DFM 实现草案
 //
 //  对应头文件：paradise_driver.h（替换 jni/include/driver/driver.h）
@@ -887,6 +887,101 @@ bool paradise_driver::twt_read_mem(pid_t target_pid, uintptr_t addr,
     return ioctl(handle, kTwtReadMemCmd, &request) == 0;
 }
 
+bool paradise_driver::twt_bp_init()
+{
+    if (!twt_udp_.Open())
+        return false;
+    const int h = twt_udp_.Handle();
+    if (h < 0)
+        return false;
+    if (ioctl(h, TWT_BP_INIT_CMD, nullptr) == 0)
+        return true;
+    return errno == EALREADY;
+}
+
+bool paradise_driver::twt_bp_check_inited()
+{
+    if (!twt_udp_.Open()) return false;
+    const int h = twt_udp_.Handle();
+    if (h < 0) return false;
+    return ioctl(h, TWT_BP_CHECK_INITED, nullptr) == 0;
+}
+
+int paradise_driver::twt_bp_get_num_brps()
+{
+    if (!twt_udp_.Open()) return -1;
+    const int h = twt_udp_.Handle();
+    if (h < 0) return -1;
+    return ioctl(h, TWT_BP_GET_NUM_BRPS, nullptr);
+}
+
+int paradise_driver::twt_bp_get_num_wrps()
+{
+    if (!twt_udp_.Open()) return -1;
+    const int h = twt_udp_.Handle();
+    if (h < 0) return -1;
+    return ioctl(h, TWT_BP_GET_NUM_WRPS, nullptr);
+}
+
+uint64_t paradise_driver::twt_bp_inst(int32_t target_pid, uint64_t addr,
+                                      uint32_t bp_len, uint32_t bp_type,
+                                      uint32_t flags)
+{
+    if (!twt_udp_.Open() || target_pid <= 0 || addr == 0)
+        return 0;
+    const int h = twt_udp_.Handle();
+    if (h < 0) return 0;
+    twt_bp_inst_args args{};
+    args.pid = target_pid;
+    args.addr = addr & 0x00FFFFFFFFFFFFFFULL;
+    args.bp_len = bp_len;
+    args.bp_type = bp_type;
+    args.flags = flags;
+    if (ioctl(h, TWT_BP_INST, &args) != 0)
+        return 0;
+    return args.addr;
+}
+
+bool paradise_driver::twt_bp_uninst(uint64_t handle)
+{
+    if (!twt_udp_.Open() || handle == 0) return false;
+    const int h = twt_udp_.Handle();
+    if (h < 0) return false;
+    uint64_t v = handle;
+    return ioctl(h, TWT_BP_UNINST, &v) == 0;
+}
+
+bool paradise_driver::twt_bp_get_hit_count(uint64_t handle,
+                                           uint64_t *total_count,
+                                           uint64_t *item_arr_count)
+{
+    if (!twt_udp_.Open() || handle == 0) return false;
+    const int h = twt_udp_.Handle();
+    if (h < 0) return false;
+    twt_bp_get_hit_count_arg args{};
+    args.handle = handle;
+    if (ioctl(h, TWT_BP_GET_HIT_COUNT, &args) != 0) return false;
+    if (total_count) *total_count = args.hit_total_count;
+    if (item_arr_count) *item_arr_count = args.hit_item_arr_count;
+    return true;
+}
+
+size_t paradise_driver::twt_bp_get_hit_items(uint64_t handle,
+                                             twt_bp_hit_item *buffer,
+                                             size_t max_items)
+{
+    if (!twt_udp_.Open() || handle == 0 || buffer == nullptr || max_items == 0)
+        return 0;
+    const int h = twt_udp_.Handle();
+    if (h < 0) return 0;
+    twt_bp_get_hit_items_args args{};
+    args.handle = handle;
+    args.user_buffer_ptr = reinterpret_cast<uint64_t>(buffer);
+    args.max_bytes = static_cast<uint64_t>(max_items) * sizeof(twt_bp_hit_item);
+    args.items_copied = 0;
+    if (ioctl(h, TWT_BP_GET_HIT_ITEMS, &args) != 0) return 0;
+    return static_cast<size_t>(args.items_copied);
+}
 bool paradise_driver::hwbp_add(const HW_BP_INFO * /*info*/)
 {
     // TODO(布局待定: 0x4110440f dfm_hwb_set, 0x110)
@@ -1115,3 +1210,4 @@ bool paradise_driver::touch_destroy()
     // TODO(DFM 无对应命令): 触摸槽位随进程退出由内核回收，无需显式销毁
     return fd >= 0;
 }
+
