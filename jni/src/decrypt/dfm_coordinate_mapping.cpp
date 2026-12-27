@@ -316,7 +316,7 @@ MappingResult MappingEngine::Resolve(const MappingInput &input)
         pushSlot(CoordinateSource::DfmUdpInterpreter, input.udpInterpreter);
         pushSlot(CoordinateSource::CoordinateDfmInterpreter, input.coordInterpreter);
         break;
-    case 0: // BlackSnow DFM 默认优先级：UDP interpreter -> coordinate interpreter -> ReplicatedMovement -> RootComponent -> Mesh ComponentToWorld
+    case 0: // QingQingliyuan DFM 默认优先级：UDP interpreter -> coordinate interpreter -> ReplicatedMovement -> RootComponent -> Mesh ComponentToWorld
     default:
         pushSlot(CoordinateSource::DfmUdpInterpreter, input.udpInterpreter);
         pushSlot(CoordinateSource::CoordinateDfmInterpreter, input.coordInterpreter);

@@ -123,7 +123,7 @@ void DrawTopBar(float fps)
         const float lineH = ImGui::GetTextLineHeight();
         ImDrawList *dl = ImGui::GetWindowDrawList();
 
-        // 左侧品牌色条 + BLACK SNOW / 三角洲行动 标题样式
+        // 左侧品牌色条 + QingQingliyuan / 三角洲行动 标题样式
         const float titleY = innerPos.y + (availH - lineH) * 0.5f;
         dl->AddRectFilled(
             ImVec2(innerPos.x, titleY + 2.0f),
@@ -133,7 +133,7 @@ void DrawTopBar(float fps)
         dl->AddText(
             ImVec2(innerPos.x + 12.0f, titleY),
             ImGui::GetColorU32(qqly::ui::Accent()),
-            "BLACK SNOW  /  三角洲行动");
+            "QingQingliyuan  /  三角洲行动");
 
         // 右侧 区服徽标 + FPS 徽标 + PID 徽标 + 最小化/关闭按钮
         char regionBadge[24]{};
@@ -281,7 +281,7 @@ void DrawTabOverview(float fps)
             qqly::ui::SectionHeader("正版发布频道");
             ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
             ImGui::TextWrapped(
-                "[DFM]参考频道清单：@HeixuePD / @XiaouxePD / @SnowKernelPD；"
+                "[DFM]参考频道清单：@QingQingliyuanPD；"
                 "谨防非官方网盘（百度/夸克）盗版修改包与异常驱动引导。");
             ImGui::PopStyleColor();
         }
@@ -495,7 +495,7 @@ void DrawTabDecrypt()
     {
         qqly::ui::ToggleRow("启用 DFM 坐标映射管线", &config.dfm_coord_mapping);
         static const char *const kCoordPriorities[] = {
-            "BlackSnow 默认 (UDP -> 坐标解释 -> RepMov -> Root -> Mesh)",
+            "QingQingliyuan 默认 (UDP -> 坐标解释 -> RepMov -> Root -> Mesh)",
             "引擎世界优先 (Mesh/Root -> RepMov -> 解释器)",
             "仅 ReplicatedMovement.Location",
             "仅解释器 (DFM UDP / coordinate)"};

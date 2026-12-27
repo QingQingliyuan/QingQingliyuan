@@ -159,7 +159,7 @@ struct Config {
     // 0 = 自动（TwT 优先，失败后 DFM）, 1 = 仅 TwT, 2 = 仅 DFM
     int udp_backend = 0;
 
-    // ---- BlackSnow DFM UI & 坐标映射移植（追加在末尾，保持旧 ini 偏移兼容） ----
+    // ---- QingQingliyuan DFM UI & 坐标映射移植（追加在末尾，保持旧 ini 偏移兼容） ----
     // 运行 / 输入 / 渲染 / 区服 / 提示
     int dfm_run_mode = 0;               // 0 单透线程[安全] / 1 内核触摸[安全] / 2 普通触摸[高危]
     bool dfm_anti_screen_record = false;// 防录屏（SurfaceComposer skipScreenshot，启动生效）
@@ -175,7 +175,7 @@ struct Config {
 
     // DFM 坐标映射管线
     bool dfm_coord_mapping = true;      // 启用 DFM 坐标映射（100cm 跳变抑制 + last-good hold）
-    int dfm_coord_priority = 0;         // 0 BlackSnow默认 / 1 引擎世界优先 / 2 仅RepMovement / 3 仅解释器
+    int dfm_coord_priority = 0;         // 0 QingQingliyuan默认 / 1 引擎世界优先 / 2 仅RepMovement / 3 仅解释器
     bool dfm_coord_interpreter = false; // coordinate DFM interpreter 开关
     bool dfm_jump_suppress = true;      // 100cm 跳变抑制
     int dfm_jump_threshold_cm = 100;    // 跳变抑制阈值 (cm)
@@ -185,7 +185,7 @@ struct Config {
 
     // DFM 人物 / AI / 武器外观扩展
     bool dfm_boss_ai_highlight = true;  // Boss / 特殊兵种 AI 识别高亮
-    bool dfm_weapon_appearance = false; // BlackSnow DFM 武器外观/托管入口 v2（待接线）
+    bool dfm_weapon_appearance = false; // QingQingliyuan DFM 武器外观/托管入口 v2（待接线）
 
     // DFM 自瞄 / 触发 / HUD 扩展
     bool dfm_coord_assist = false;      // 坐标辅助瞄准（待接线）
@@ -333,7 +333,7 @@ private:
         BIND_FLOAT(aim_prediction_factor);
         BIND_FLOAT(aim_recoil_strength);
 
-        // BlackSnow DFM 移植字段
+        // QingQingliyuan DFM 移植字段
         BIND_INT(dfm_run_mode);
         BIND_BOOL(dfm_anti_screen_record);
         BIND_BOOL(dfm_volume_key_toggle);
@@ -606,7 +606,7 @@ public:
         config.emu_decrypt = (config.decrypt_method == 3);
         config.breakpoint_decrypt = (config.decrypt_method == 4);
 
-        // BlackSnow DFM 移植字段 clamp
+        // QingQingliyuan DFM 移植字段 clamp
         if (config.dfm_run_mode < 0 || config.dfm_run_mode > 2)
             config.dfm_run_mode = 0;
         if (config.dfm_render_api < 0 || config.dfm_render_api > 2)

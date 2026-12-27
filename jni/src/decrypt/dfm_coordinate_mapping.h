@@ -80,7 +80,7 @@ struct MappingInput
     bool allowLastGoodHold = true;
     float jumpThresholdCm = 100.0f;
     std::uint32_t holdMaxFrames = 12;
-    int sourcePriorityMode = 0; // 0=BlackSnow默认, 1=Mesh/Root优先, 2=仅RepMovement, 3=仅解释器
+    int sourcePriorityMode = 0; // 0=QingQingliyuan默认, 1=Mesh/Root优先, 2=仅RepMovement, 3=仅解释器
     bool enableCoordLog = true;
     bool udpEnabled = false;
     bool udpRunningOk = false;
