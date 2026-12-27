@@ -1174,11 +1174,6 @@ uint64_t g_repEncryptedSeen = 0;
             }
         }
 
-        // 断点解密模式：没有命中坐标表时绝不回退到明文候选/RepMovement/密文 FEncHandler，
-        // 否则在 breakpoint 采样尚未命中时会把错误位置画到人物以外（视频里看到的偏移）。
-        if (config.breakpoint_decrypt && rootPointerValid)
-            return false;
-
         // 解密方式 = UDP 且「UDP 优先」时，先用解出来的坐标；
         // 没命中（或未开优先）才走内存直读。
         if (config.udp_decrypt && config.udp_priority)
@@ -1325,6 +1320,66 @@ uint64_t g_repEncryptedSeen = 0;
                                 static_cast<unsigned long long>(repHits));
                 }
             }
+        }
+
+        // v40：断点采样尚未命中时，不要让人物完全消失。退而求其次用可读的
+        // RepMovement / Root / Mesh 平移当“近似坐标”画人（允许目标挤在一起），
+        // 但以胶囊中心为原点，避免低头时方框贴在地面。
+        if (config.breakpoint_decrypt && !meshTranslationOk && !rootTranslationOk && !repValid)
+        {
+            Vector3 approx{};
+            bool haveApprox = false;
+            bool centerOrigin = true;
+            if (IsFiniteVector(repPosition) &&
+                (repPosition.x != 0.0f || repPosition.y != 0.0f || repPosition.z != 0.0f))
+            {
+                approx = repPosition;
+                haveApprox = true;
+                centerOrigin = true;
+            }
+            else if (rootReadOk && IsFiniteVector(rootTransform.Translation) &&
+                     (rootTransform.Translation.x != 0.0f ||
+                      rootTransform.Translation.y != 0.0f ||
+                      rootTransform.Translation.z != 0.0f))
+            {
+                approx = rootTransform.Translation;
+                haveApprox = true;
+                centerOrigin = true;
+            }
+            else if (meshReadOk && IsFiniteVector(component.Translation) &&
+                     (component.Translation.x != 0.0f ||
+                      component.Translation.y != 0.0f ||
+                      component.Translation.z != 0.0f))
+            {
+                approx = component.Translation;
+                haveApprox = true;
+                centerOrigin = false;
+            }
+            if (haveApprox)
+            {
+                component = {};
+                component.Rotation.w = 1.0f;
+                component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
+                component.Translation = Vector3{
+                    approx.x,
+                    approx.y,
+                    approx.z + static_cast<float>(config.coordinate_compensation)};
+                result.capsuleHalfHeight = ReadCapsuleHalfHeight(actor);
+                result.memoryFallback = true;
+                result.udp = true;
+                result.hasAnchor = false;
+                result.positionCenterOrigin = centerOrigin;
+                ++g_espStats.coordOk;
+                ++g_coordinateDiagnostics.succeeded;
+                CountUnpackCoordinate();
+                g_coordinateDiagnostics.lastSource =
+                    QingQingliyuanCoordinates::Source::Breakpoint;
+                g_coordinateDiagnostics.lastX = approx.x;
+                g_coordinateDiagnostics.lastY = approx.y;
+                g_coordinateDiagnostics.lastZ = approx.z;
+                return true;
+            }
+            return false;
         }
 
         QingQingliyuanCoordinates::SelectionInput input{};
