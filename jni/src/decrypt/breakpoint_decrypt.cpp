@@ -397,14 +397,21 @@ bool InstallBreakpointsForTid(int32_t targetTid, const char *tidName)
     g_bp_tid = targetTid;
     std::snprintf(g_bp_tid_name, sizeof(g_bp_tid_name), "%s", tidName ? tidName : "-");
 
+    // 只装 2 个硬件槽：优先用调用点对（blr -> 返回地址），可直接拿到 x0=FEncHandler* 与 Q0=FVector。
+    // 旧版每线程装 4 个（decryptFn entry/ret + probe + probe_ret），GameThread 上被占满导致 BP_INST 返回 ENOSPC(28)。
+    const bool useCallSite = (g_probe_pc != 0 && g_probe_ret_pc != 0);
+    const uint64_t entryAddr = useCallSite ? g_probe_pc : g_entry_pc;
+    const uint64_t retAddr = useCallSite ? g_probe_ret_pc : g_target_pc;
+
     const uint64_t he = driver->twt_bp_inst(
-        targetTid, g_entry_pc, TWT_HW_BREAKPOINT_LEN_4, TWT_HW_BREAKPOINT_X,
+        targetTid, entryAddr, TWT_HW_BREAKPOINT_LEN_4, TWT_HW_BREAKPOINT_X,
         TWT_BP_FLAG_RECORD);
     if (he == 0)
     {
         char msg[160]{};
         std::snprintf(msg, sizeof(msg),
-                      "twt_bp_inst(entry) 失败 tid=%d(%s) errno=%d",
+                      "twt_bp_inst(entry=0x%llX) 失败 tid=%d(%s) errno=%d",
+                      static_cast<unsigned long long>(entryAddr),
                       targetTid, g_bp_tid_name, errno);
         SetError(msg);
         std::snprintf(g_phase, sizeof(g_phase), "安装失败(entry)");
@@ -413,14 +420,15 @@ bool InstallBreakpointsForTid(int32_t targetTid, const char *tidName)
     }
 
     const uint64_t hr = driver->twt_bp_inst(
-        targetTid, g_target_pc, TWT_HW_BREAKPOINT_LEN_4, TWT_HW_BREAKPOINT_X,
+        targetTid, retAddr, TWT_HW_BREAKPOINT_LEN_4, TWT_HW_BREAKPOINT_X,
         TWT_BP_FLAG_RECORD);
     if (hr == 0)
     {
         driver->twt_bp_uninst(he);
         char msg[160]{};
         std::snprintf(msg, sizeof(msg),
-                      "twt_bp_inst(ret) 失败 tid=%d(%s) errno=%d",
+                      "twt_bp_inst(ret=0x%llX) 失败 tid=%d(%s) errno=%d",
+                      static_cast<unsigned long long>(retAddr),
                       targetTid, g_bp_tid_name, errno);
         SetError(msg);
         std::snprintf(g_phase, sizeof(g_phase), "安装失败(ret)");
@@ -428,49 +436,31 @@ bool InstallBreakpointsForTid(int32_t targetTid, const char *tidName)
         return false;
     }
 
-    uint64_t hp = 0;
-    uint64_t hpr = 0;
-    if (!g_probe_retired && g_probe_pc != 0 && (g_num_brps < 0 || g_num_brps >= 3))
+    if (useCallSite)
     {
-        hp = driver->twt_bp_inst(
-            targetTid, g_probe_pc, TWT_HW_BREAKPOINT_LEN_4, TWT_HW_BREAKPOINT_X,
-            TWT_BP_FLAG_RECORD);
-        if (hp == 0)
-        {
-            EMU_LOGW("bpdecrypt: hot probe bp install skipped/failed tid=%d addr=0x%llX errno=%d",
-                     targetTid, static_cast<unsigned long long>(g_probe_pc), errno);
-        }
-        if (g_probe_ret_pc != 0 && (g_num_brps < 0 || g_num_brps >= 4))
-        {
-            hpr = driver->twt_bp_inst(
-                targetTid, g_probe_ret_pc, TWT_HW_BREAKPOINT_LEN_4, TWT_HW_BREAKPOINT_X,
-                TWT_BP_FLAG_RECORD);
-            if (hpr == 0)
-                EMU_LOGW("bpdecrypt: call-site probe ret install failed tid=%d addr=0x%llX errno=%d",
-                         targetTid, static_cast<unsigned long long>(g_probe_ret_pc), errno);
-        }
+        g_entry_pc = entryAddr;
+        g_target_pc = retAddr;
+        g_probe_pc = 0;
+        g_probe_ret_pc = 0;
     }
 
     g_handle_entry = he;
     g_handle_ret = hr;
-    g_handle_probe = hp;
-    g_handle_probe_ret = hpr;
+    g_handle_probe = 0;
+    g_handle_probe_ret = 0;
     g_handle = hr;
     g_installed = true;
     g_install_ms = NowMs();
     g_install_fail_ms = 0;
     std::snprintf(g_phase, sizeof(g_phase), "轮询命中");
     SetError("-");
-    EMU_LOGI("bpdecrypt: breakpoints installed tid=%d(%s) brps=%d entry=0x%llX(h=0x%llX) ret=0x%llX(h=0x%llX) probe=0x%llX(h=0x%llX) probe_ret=0x%llX(h=0x%llX)",
+    EMU_LOGI("bpdecrypt: breakpoints installed tid=%d(%s) brps=%d slots=2 source=%s entry=0x%llX(h=0x%llX) ret=0x%llX(h=0x%llX)",
              g_bp_tid, g_bp_tid_name, g_num_brps,
+             useCallSite ? "call-site" : "decryptFn",
              static_cast<unsigned long long>(g_entry_pc),
              static_cast<unsigned long long>(g_handle_entry),
              static_cast<unsigned long long>(g_target_pc),
-             static_cast<unsigned long long>(g_handle_ret),
-             static_cast<unsigned long long>(g_probe_pc),
-             static_cast<unsigned long long>(g_handle_probe),
-             static_cast<unsigned long long>(g_probe_ret_pc),
-             static_cast<unsigned long long>(g_handle_probe_ret));
+             static_cast<unsigned long long>(g_handle_ret));
     return true;
 }
 
