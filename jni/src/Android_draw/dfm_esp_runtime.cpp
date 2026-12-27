@@ -2613,4 +2613,11 @@ namespace DFMEspRuntime
         std::lock_guard<std::mutex> lock(g_hudProbeMutex);
         return g_hudProbeStatus;
     }
+
+    std::string GetActorClassName(uintptr_t actor)
+    {
+        if (!IsPointer(actor))
+            return {};
+        return ObjectClassName(actor);
+    }
 }

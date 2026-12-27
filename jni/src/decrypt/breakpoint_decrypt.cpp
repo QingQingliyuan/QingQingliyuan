@@ -80,6 +80,7 @@ uint64_t g_sample_session_id = 0;
 
 int32_t g_pid = 0;
 uint64_t g_base = 0;
+int g_active_mode = 0; // 0=关闭, 1=断点解密(call-site), 2=断点解密2(decryptFn+RET+探针)
 bool g_was_wanted = false;
 bool g_inited = false;
 bool g_installed = false;
@@ -150,6 +151,20 @@ uint64_t NowMs() noexcept
     using namespace std::chrono;
     return static_cast<uint64_t>(
         duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
+}
+
+bool IsMode2() noexcept
+{
+    if (g_active_mode == 2)
+        return true;
+    if (g_active_mode == 1)
+        return false;
+    return config.breakpoint_decrypt_v2;
+}
+
+const char *LogTag() noexcept
+{
+    return IsMode2() ? "bp2" : "bpdecrypt";
 }
 
 void SetError(const char *msg)
@@ -309,35 +324,43 @@ void BuildThreadCandidates(int32_t pid)
                       g_thread_candidates[i].priority);
         summary += item;
     }
-    EMU_LOGI("bpdecrypt: thread candidates (%zu): %s",
-             g_thread_candidates.size(), summary.c_str());
+    EMU_LOGI("%s: thread candidates (%zu): %s",
+             LogTag(), g_thread_candidates.size(), summary.c_str());
 }
 
 uint64_t ResolveHotProbeAddress()
 {
     g_probe_ret_pc = 0;
     uint32_t insns[4]{};
-    // 首选直接调用 decryptFn 的调用点（blr x8 + 返回地址），可同时取 x0 与 Q0。
-    const uint64_t callAddr = (g_base + kCallSiteBlr) & kPtrMask;
-    if (ReadTarget(callAddr, insns, sizeof(insns)) && insns[0] == kBlrX8Insn)
+    const bool mode2 = IsMode2();
+    // 模式 1（call-site）首选直接调用 decryptFn 的调用点（blr x8 + 返回地址），可同时取 x0 与 Q0。
+    // 模式 2（bp2 全量复刻）不走 call-site，保留 GetComponentTransform 热探针做断点连通性自检。
+    if (!mode2)
     {
-        g_probe_ret_pc = callAddr + 4;
-        EMU_LOGI("bpdecrypt: call-site probe verified blr=0x%llX ret=0x%llX (libUE4+0x%llX)",
-                 static_cast<unsigned long long>(callAddr),
-                 static_cast<unsigned long long>(g_probe_ret_pc),
-                 static_cast<unsigned long long>(kCallSiteBlr));
-        return callAddr;
+        const uint64_t callAddr = (g_base + kCallSiteBlr) & kPtrMask;
+        if (ReadTarget(callAddr, insns, sizeof(insns)) && insns[0] == kBlrX8Insn)
+        {
+            g_probe_ret_pc = callAddr + 4;
+            EMU_LOGI("%s: call-site probe verified blr=0x%llX ret=0x%llX (libUE4+0x%llX)",
+                     LogTag(),
+                     static_cast<unsigned long long>(callAddr),
+                     static_cast<unsigned long long>(g_probe_ret_pc),
+                     static_cast<unsigned long long>(kCallSiteBlr));
+            return callAddr;
+        }
     }
     const uint64_t hotAddr = (g_base + kHotGetComponentTransform) & kPtrMask;
     if (ReadTarget(hotAddr, insns, sizeof(insns)) && insns[0] == kAddX0Imm210Insn)
     {
-        EMU_LOGI("bpdecrypt: hot probe verified GetComponentTransform=0x%llX (libUE4+0x%llX)",
+        EMU_LOGI("%s: hot probe verified GetComponentTransform=0x%llX (libUE4+0x%llX)",
+                 LogTag(),
                  static_cast<unsigned long long>(hotAddr),
                  static_cast<unsigned long long>(kHotGetComponentTransform));
         return hotAddr;
     }
     const uint64_t thunkAddr = (g_base + kDecVectorExecThunk) & kPtrMask;
-    EMU_LOGI("bpdecrypt: hot probe fallback DecVector=0x%llX (libUE4+0x%llX)",
+    EMU_LOGI("%s: hot probe fallback DecVector=0x%llX (libUE4+0x%llX)",
+             LogTag(),
              static_cast<unsigned long long>(thunkAddr),
              static_cast<unsigned long long>(kDecVectorExecThunk));
     return thunkAddr;
@@ -363,18 +386,29 @@ bool ResolveCurrentDecryptFunction(uint64_t &entry, std::vector<uint64_t> &rets)
 
     uint8_t mode = 0;
     const bool modeOk = ReadTarget(g_base + kDecryptModeByte, &mode, sizeof(mode));
-    EMU_LOGI("bpdecrypt: pipeline mode=0x%02X (%s) decryptFn=0x%llX (offset=0x%llX)",
+    EMU_LOGI("%s: pipeline mode=0x%02X (%s) decryptFn=0x%llX (offset=0x%llX)",
+             LogTag(),
              static_cast<unsigned>(mode), modeOk ? "readable" : "unreadable",
              static_cast<unsigned long long>(fn),
              static_cast<unsigned long long>(fn - g_base));
 
     constexpr size_t kMaxCode = 0x1000;
     std::vector<uint8_t> code(kMaxCode);
-    size_t got = kMaxCode;
-    if (!ReadTarget(fn, code.data(), got))
+    size_t got = 0;
+    if (ReadTarget(fn, code.data(), kMaxCode))
     {
-        got = 0x200;
-        if (!ReadTarget(fn, code.data(), got))
+        got = kMaxCode;
+    }
+    else
+    {
+        constexpr size_t kChunk = 0x100;
+        for (size_t off = 0; off < kMaxCode; off += kChunk)
+        {
+            if (!ReadTarget(fn + off, code.data() + off, kChunk))
+                break;
+            got = off + kChunk;
+        }
+        if (got == 0)
         {
             SetError("读取 decryptFn 代码失败（函数地址不可读）");
             return false;
@@ -385,19 +419,31 @@ bool ResolveCurrentDecryptFunction(uint64_t &entry, std::vector<uint64_t> &rets)
     {
         uint32_t w[8]{};
         std::memcpy(w, code.data(), sizeof(w));
-        EMU_LOGI("bpdecrypt: decryptFn head=[%08X %08X %08X %08X %08X %08X %08X %08X]",
-                 w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
+        EMU_LOGI("%s: decryptFn head=[%08X %08X %08X %08X %08X %08X %08X %08X] bytes=0x%zX",
+                 LogTag(), w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], got);
     }
 
+    constexpr size_t kMaxScannedRets = 12;
     for (size_t i = 4; i + 4 <= got; i += 4)
     {
-        if (code[i] == 0xc0 && code[i + 1] == 0x03 &&
-            code[i + 2] == 0x5f && code[i + 3] == 0xd6)
+        uint32_t insn = 0;
+        std::memcpy(&insn, code.data() + i, sizeof(insn));
+        if (insn == 0xD65F03C0U || insn == 0xD65F0BFFU || insn == 0xD65F0FFFU)
         {
             rets.push_back(fn + i);
-            if (rets.size() >= 6)
+            if (rets.size() >= kMaxScannedRets)
                 break;
         }
+    }
+
+    if (rets.empty() && IsMode2())
+    {
+        static constexpr uint64_t kBp2RefRetOffsets[] = {
+            0x78ULL, 0x2E0ULL, 0x324ULL, 0x358ULL, 0x368ULL, 0x494ULL};
+        for (uint64_t off : kBp2RefRetOffsets)
+            rets.push_back(fn + off);
+        EMU_LOGW("%s: no RET opcode scanned in 0x%zX bytes; fallback to reference ret_offsets",
+                 LogTag(), got);
     }
 
     if (rets.empty())
@@ -418,7 +464,8 @@ bool ResolveCurrentDecryptFunction(uint64_t &entry, std::vector<uint64_t> &rets)
                       static_cast<size_t>(rets[i] - fn));
         retList += tmp;
     }
-    EMU_LOGI("bpdecrypt: decryptFn=0x%llX ret=0x%llX (ret_offsets=[%s])",
+    EMU_LOGI("%s: decryptFn=0x%llX ret=0x%llX (ret_offsets=[%s])",
+             LogTag(),
              static_cast<unsigned long long>(entry),
              static_cast<unsigned long long>(rets[0]),
              retList.c_str());
@@ -455,7 +502,8 @@ void UninstallBreakpoints()
             if (!driver->twt_bp_uninst(h))
             {
                 const int err = errno;
-                EMU_LOGW("bpdecrypt: twt_bp_uninst(0x%llX) failed tid=%d(%s) errno=%d(%s)",
+                EMU_LOGW("%s: twt_bp_uninst(0x%llX) failed tid=%d(%s) errno=%d(%s)",
+                         LogTag(),
                          static_cast<unsigned long long>(h),
                          g_bp_tid, g_bp_tid_name, err, std::strerror(err));
             }
@@ -488,8 +536,9 @@ bool InstallBreakpointsForTid(int32_t targetTid, const char *tidName)
     g_last_install_errno = 0;
     std::snprintf(g_bp_tid_name, sizeof(g_bp_tid_name), "%s", tidName ? tidName : "-");
 
-    // 只装 2 个硬件槽：优先用调用点对（blr -> 返回地址），可直接拿到 x0=FEncHandler* 与 Q0=FVector。
-    const bool useCallSiteNow = (g_probe_pc != 0 && g_probe_ret_pc != 0);
+    const bool mode2 = IsMode2();
+    // 模式 1 优先用调用点对（blr -> 返回地址）；模式 2 严格使用 decryptFn 入口 + RET 候选 + GetComponentTransform 热探针。
+    const bool useCallSiteNow = !mode2 && (g_probe_pc != 0 && g_probe_ret_pc != 0);
     if (useCallSiteNow)
     {
         g_entry_pc = g_probe_pc;
@@ -498,6 +547,9 @@ bool InstallBreakpointsForTid(int32_t targetTid, const char *tidName)
         g_probe_ret_pc = 0;
         g_using_call_site = true;
     }
+    if (mode2)
+        g_using_call_site = false;
+
     const uint64_t entryAddr = g_entry_pc;
     const uint64_t retAddr = g_target_pc;
     const char *sourceTag = g_using_call_site ? "call-site" : "decryptFn";
@@ -517,8 +569,8 @@ bool InstallBreakpointsForTid(int32_t targetTid, const char *tidName)
                       targetTid, g_bp_tid_name, heErr, std::strerror(heErr));
         SetError(msg);
         std::snprintf(g_phase, sizeof(g_phase), "安装失败(entry)");
-        EMU_LOGW("bpdecrypt: install failed (entry) tid=%d(%s) source=%s addr=0x%llX errno=%d(%s)",
-                 targetTid, g_bp_tid_name, sourceTag,
+        EMU_LOGW("%s: install failed (entry) tid=%d(%s) source=%s addr=0x%llX errno=%d(%s)",
+                 LogTag(), targetTid, g_bp_tid_name, sourceTag,
                  static_cast<unsigned long long>(entryAddr),
                  heErr, std::strerror(heErr));
         return false;
@@ -550,9 +602,9 @@ bool InstallBreakpointsForTid(int32_t targetTid, const char *tidName)
                           "ret ENOSPC(errno=%d) tid=%d(%s), degraded to single-slot entry",
                           hrErr, targetTid, g_bp_tid_name);
             SetError(msg);
-            EMU_LOGW("bpdecrypt: install failed (ret) tid=%d(%s) addr=0x%llX errno=%d(%s); "
+            EMU_LOGW("%s: install failed (ret) tid=%d(%s) addr=0x%llX errno=%d(%s); "
                      "degraded to slots=1 source=%s entry=0x%llX(h=0x%llX)",
-                     targetTid, g_bp_tid_name,
+                     LogTag(), targetTid, g_bp_tid_name,
                      static_cast<unsigned long long>(retAddr),
                      hrErr, std::strerror(hrErr),
                      sourceTag,
@@ -566,7 +618,8 @@ bool InstallBreakpointsForTid(int32_t targetTid, const char *tidName)
         if (!driver->twt_bp_uninst(he))
         {
             const int uerr = errno;
-            EMU_LOGW("bpdecrypt: rollback twt_bp_uninst(he=0x%llX) failed tid=%d(%s) errno=%d(%s)",
+            EMU_LOGW("%s: rollback twt_bp_uninst(he=0x%llX) failed tid=%d(%s) errno=%d(%s)",
+                     LogTag(),
                      static_cast<unsigned long long>(he),
                      targetTid, g_bp_tid_name, uerr, std::strerror(uerr));
         }
@@ -577,16 +630,33 @@ bool InstallBreakpointsForTid(int32_t targetTid, const char *tidName)
                       targetTid, g_bp_tid_name, hrErr, std::strerror(hrErr));
         SetError(msg);
         std::snprintf(g_phase, sizeof(g_phase), "安装失败(ret)");
-        EMU_LOGW("bpdecrypt: install failed (ret) tid=%d(%s) source=%s addr=0x%llX errno=%d(%s)",
-                 targetTid, g_bp_tid_name, sourceTag,
+        EMU_LOGW("%s: install failed (ret) tid=%d(%s) source=%s addr=0x%llX errno=%d(%s)",
+                 LogTag(), targetTid, g_bp_tid_name, sourceTag,
                  static_cast<unsigned long long>(retAddr),
                  hrErr, std::strerror(hrErr));
         return false;
     }
 
+    uint64_t hp = 0;
+    if (mode2 && !g_probe_retired && g_probe_pc != 0 && (g_num_brps < 0 || g_num_brps >= 3))
+    {
+        errno = 0;
+        hp = driver->twt_bp_inst(
+            targetTid, g_probe_pc, TWT_HW_BREAKPOINT_LEN_4, TWT_HW_BREAKPOINT_X,
+            TWT_BP_FLAG_RECORD);
+        const int hpErr = errno;
+        if (hp == 0)
+        {
+            EMU_LOGW("%s: hot probe install skipped/failed tid=%d(%s) addr=0x%llX errno=%d(%s)",
+                     LogTag(), targetTid, g_bp_tid_name,
+                     static_cast<unsigned long long>(g_probe_pc),
+                     hpErr, std::strerror(hpErr));
+        }
+    }
+
     g_handle_entry = he;
     g_handle_ret = hr;
-    g_handle_probe = 0;
+    g_handle_probe = hp;
     g_handle_probe_ret = 0;
     g_handle = hr;
     g_installed = true;
@@ -596,13 +666,16 @@ bool InstallBreakpointsForTid(int32_t targetTid, const char *tidName)
     g_install_cooldown_ms = 0;
     std::snprintf(g_phase, sizeof(g_phase), "轮询命中");
     SetError("-");
-    EMU_LOGI("bpdecrypt: breakpoints installed tid=%d(%s) brps=%d slots=2 source=%s entry=0x%llX(h=0x%llX) ret=0x%llX(h=0x%llX)",
-             g_bp_tid, g_bp_tid_name, g_num_brps,
+    EMU_LOGI("%s: breakpoints installed tid=%d(%s) brps=%d slots=%d source=%s entry=0x%llX(h=0x%llX) ret=0x%llX(h=0x%llX) probe=0x%llX(h=0x%llX)",
+             LogTag(), g_bp_tid, g_bp_tid_name, g_num_brps,
+             hp != 0 ? 3 : 2,
              sourceTag,
              static_cast<unsigned long long>(g_entry_pc),
              static_cast<unsigned long long>(g_handle_entry),
              static_cast<unsigned long long>(g_target_pc),
-             static_cast<unsigned long long>(g_handle_ret));
+             static_cast<unsigned long long>(g_handle_ret),
+             static_cast<unsigned long long>(g_probe_pc),
+             static_cast<unsigned long long>(g_handle_probe));
     return true;
 }
 
@@ -617,7 +690,8 @@ void ProcessHit(const twt_bp_hit_item &it, uint64_t expected_pc)
         if (g_logged_probe_hits < 4)
         {
             ++g_logged_probe_hits;
-            EMU_LOGI("bpdecrypt: hot probe hit tid=%llu addr=0x%llX pc=0x%llX x0=0x%llX lr=0x%llX",
+            EMU_LOGI("%s: hot probe hit tid=%llu addr=0x%llX pc=0x%llX x0=0x%llX lr=0x%llX",
+                     LogTag(),
                      static_cast<unsigned long long>(it.task_id),
                      static_cast<unsigned long long>(addr),
                      static_cast<unsigned long long>(pc),
@@ -642,7 +716,8 @@ void ProcessHit(const twt_bp_hit_item &it, uint64_t expected_pc)
     if (g_logged_raw_hits < 6)
     {
         ++g_logged_raw_hits;
-        EMU_LOGI("bpdecrypt: raw hit tid=%llu hit_addr=0x%llX pc=0x%llX entry=0x%llX ret=0x%llX x0=0x%llX",
+        EMU_LOGI("%s: raw hit tid=%llu hit_addr=0x%llX pc=0x%llX entry=0x%llX ret=0x%llX x0=0x%llX",
+                 LogTag(),
                  static_cast<unsigned long long>(it.task_id),
                  static_cast<unsigned long long>(addr),
                  static_cast<unsigned long long>(pc),
@@ -659,7 +734,8 @@ void ProcessHit(const twt_bp_hit_item &it, uint64_t expected_pc)
             if (g_logged_single_slot_hits < 5)
             {
                 ++g_logged_single_slot_hits;
-                EMU_LOGI("bpdecrypt: single-slot entry hit tid=%llu addr=0x%llX x0=0x%llX lr=0x%llX (Q0 capture requires slots=2)",
+                EMU_LOGI("%s: single-slot entry hit tid=%llu addr=0x%llX x0=0x%llX lr=0x%llX (Q0 capture requires slots=2)",
+                         LogTag(),
                          static_cast<unsigned long long>(it.task_id),
                          static_cast<unsigned long long>(addr),
                          static_cast<unsigned long long>(handler),
@@ -672,7 +748,8 @@ void ProcessHit(const twt_bp_hit_item &it, uint64_t expected_pc)
         if (g_logged_entry_hits < 5)
         {
             ++g_logged_entry_hits;
-            EMU_LOGI("bpdecrypt: entry hit tid=%llu x0=0x%llX lr=0x%llX",
+            EMU_LOGI("%s: entry hit tid=%llu x0=0x%llX lr=0x%llX",
+                     LogTag(),
                      static_cast<unsigned long long>(it.task_id),
                      static_cast<unsigned long long>(handler),
                      static_cast<unsigned long long>(r.regs[30]));
@@ -724,7 +801,8 @@ void ProcessHit(const twt_bp_hit_item &it, uint64_t expected_pc)
     if (g_logged_ret_hits < 5)
     {
         ++g_logged_ret_hits;
-        EMU_LOGI("bpdecrypt: %s hit tid=%llu handler=0x%llX tag=0x%08X Q0=(%.3f,%.3f,%.3f)",
+        EMU_LOGI("%s: %s hit tid=%llu handler=0x%llX tag=0x%08X Q0=(%.3f,%.3f,%.3f)",
+                 LogTag(),
                  expected_pc == g_probe_ret_pc ? "call-site ret" : "decryptFn ret",
                  static_cast<unsigned long long>(it.task_id),
                  static_cast<unsigned long long>(handler),
@@ -1474,11 +1552,13 @@ const char *KeyKindName(KeyKind kind) noexcept
 Status GetStatus()
 {
     Status s{};
-    s.wanted = config.breakpoint_decrypt;
+    s.wanted = config.breakpoint_decrypt || config.breakpoint_decrypt_v2;
+    s.mode = g_active_mode;
     s.inited = g_inited;
     s.installed = g_installed;
     s.scanned = g_scanned;
     s.handle = g_handle;
+    s.entry_pc = g_entry_pc;
     s.target_pc = g_target_pc;
     s.probe_pc = g_probe_pc;
     s.bp_tid = g_bp_tid;
@@ -1503,7 +1583,7 @@ Status GetStatus()
             s.queued += kv.second.size();
     }
     s.elapsed_ms = g_start_ms ? (NowMs() - g_start_ms) : 0;
-    s.thread_idx = static_cast<int>(g_thread_idx);
+    s.thread_idx = g_thread_candidates.empty() ? 0 : static_cast<int>(g_thread_idx + 1);
     s.thread_count = static_cast<int>(g_thread_candidates.size());
     std::snprintf(s.phase, sizeof(s.phase), "%s", g_phase);
     std::snprintf(s.bp_tid_name, sizeof(s.bp_tid_name), "%s", g_bp_tid_name);
@@ -1526,6 +1606,7 @@ void Reset()
     }
     g_pid = 0;
     g_base = 0;
+    g_active_mode = 0;
     g_inited = false;
     g_scanned = false;
     g_num_brps = -1;
@@ -1573,7 +1654,9 @@ void Reset()
 
 void Tick(int32_t pid, uint64_t libUE4)
 {
-    if (!config.breakpoint_decrypt)
+    const int wantMode =
+        config.breakpoint_decrypt_v2 ? 2 : (config.breakpoint_decrypt ? 1 : 0);
+    if (wantMode == 0)
     {
         if (g_was_wanted)
         {
@@ -1582,6 +1665,9 @@ void Tick(int32_t pid, uint64_t libUE4)
         }
         return;
     }
+    if (g_active_mode != 0 && g_active_mode != wantMode)
+        Reset();
+    g_active_mode = wantMode;
     g_was_wanted = true;
     if (pid <= 0 || libUE4 == 0 || driver == nullptr)
         return;
@@ -1589,6 +1675,7 @@ void Tick(int32_t pid, uint64_t libUE4)
     if (g_pid != pid || g_base != libUE4)
     {
         Reset();
+        g_active_mode = wantMode;
         g_pid = pid;
         g_base = libUE4;
     }
@@ -1605,10 +1692,10 @@ void Tick(int32_t pid, uint64_t libUE4)
             for (const auto &kv : g_pending_by_tid)
                 queued += kv.second.size();
         }
-        EMU_LOGI("bpdecrypt: progress phase=%s tid=%d(%s) rot=%zu/%zu elapsed=%llums "
+        EMU_LOGI("%s: progress phase=%s tid=%d(%s) rot=%zu/%zu elapsed=%llums "
                  "entry=%llu ret=%llu probe=%llu probe_ret=%llu stored=%llu dropped=%llu "
                  "hits=%llu miss=%llu fb=%llu hold=%llu enc_skip=%llu queued=%zu err=%s",
-                 g_phase, g_bp_tid, g_bp_tid_name,
+                 LogTag(), g_phase, g_bp_tid, g_bp_tid_name,
                  g_thread_candidates.empty() ? 0 : g_thread_idx + 1,
                  g_thread_candidates.size(),
                  static_cast<unsigned long long>(now - g_start_ms),
@@ -1643,7 +1730,8 @@ void Tick(int32_t pid, uint64_t libUE4)
             if (now - g_last_error_log_ms >= 5000)
             {
                 g_last_error_log_ms = now;
-                EMU_LOGW("bpdecrypt: twt_bp_init failed, backend=%s, twt=%s（先加载 TwT 驱动 .ko）",
+                EMU_LOGW("%s: twt_bp_init failed, backend=%s, twt=%s（先加载 TwT 驱动 .ko）",
+                         LogTag(),
                          driver ? driver->backend_name() : "null",
                          (driver && driver->is_twt_connected()) ? "connected" : "not-connected");
             }
@@ -1654,8 +1742,8 @@ void Tick(int32_t pid, uint64_t libUE4)
         const bool chk = driver->twt_bp_check_inited();
         g_num_brps = driver->twt_bp_get_num_brps();
         g_num_wrps = driver->twt_bp_get_num_wrps();
-        EMU_LOGI("bpdecrypt: TwT BP subsystem initialized (check=%d brps=%d wrps=%d)",
-                 chk ? 1 : 0, g_num_brps, g_num_wrps);
+        EMU_LOGI("%s: TwT BP subsystem initialized (check=%d brps=%d wrps=%d)",
+                 LogTag(), chk ? 1 : 0, g_num_brps, g_num_wrps);
     }
 
     if (!g_installed)
@@ -1676,7 +1764,8 @@ void Tick(int32_t pid, uint64_t libUE4)
             g_probe_pc = ResolveHotProbeAddress();
             g_scanned = true;
             BuildThreadCandidates(pid);
-            EMU_LOGI("bpdecrypt: current libUE4 decryptFn resolved, entry=0x%llX ret=0x%llX probe=0x%llX threads=%zu",
+            EMU_LOGI("%s: current libUE4 decryptFn resolved, entry=0x%llX ret=0x%llX probe=0x%llX threads=%zu",
+                     LogTag(),
                      static_cast<unsigned long long>(g_entry_pc),
                      static_cast<unsigned long long>(g_target_pc),
                      static_cast<unsigned long long>(g_probe_pc),
@@ -1712,8 +1801,8 @@ void Tick(int32_t pid, uint64_t libUE4)
                 }
                 const ThreadCandidate &nx =
                     g_thread_candidates[g_thread_idx % g_thread_candidates.size()];
-                EMU_LOGW("bpdecrypt: install failed on tid=%d(%s) errno=%d(%s), rotating to tid=%d(%s)",
-                         tc.tid, tc.name.c_str(),
+                EMU_LOGW("%s: install failed on tid=%d(%s) errno=%d(%s), rotating to tid=%d(%s)",
+                         LogTag(), tc.tid, tc.name.c_str(),
                          g_last_install_errno, std::strerror(g_last_install_errno),
                          nx.tid, nx.name.c_str());
             }
@@ -1773,6 +1862,10 @@ void Tick(int32_t pid, uint64_t libUE4)
     g_pending = pending_entry + pending_ret;
 
     const uint64_t curNow = NowMs();
+    const bool rotateNoHits = IsMode2()
+        ? (total_entry == 0 && total_ret == 0 && (total_probe == 0 || g_recheck_fn_done))
+        : (total_entry == 0 && total_ret == 0 && total_probe == 0);
+
     if (g_handle_probe != 0 && ((total_entry > 0 && total_ret > 0) ||
                                 (g_probe_ret_pc != 0 && total_probe > 0 && total_probe_ret > 0)))
     {
@@ -1784,13 +1877,14 @@ void Tick(int32_t pid, uint64_t libUE4)
             g_handle_probe_ret = 0;
         }
         g_probe_retired = true;
-        EMU_LOGI("bpdecrypt: entry/ret hits confirmed (%llu/%llu), call-site (%llu/%llu); retired hot probe",
+        EMU_LOGI("%s: entry/ret hits confirmed (%llu/%llu), call-site (%llu/%llu); retired hot probe",
+                 LogTag(),
                  static_cast<unsigned long long>(total_entry),
                  static_cast<unsigned long long>(total_ret),
                  static_cast<unsigned long long>(total_probe),
                  static_cast<unsigned long long>(total_probe_ret));
     }
-    else if (g_installed && total_entry == 0 && total_ret == 0 && total_probe == 0 &&
+    else if (g_installed && rotateNoHits &&
              g_install_ms != 0 && curNow > g_install_ms &&
              curNow - g_install_ms >= 8000)
     {
@@ -1808,9 +1902,11 @@ void Tick(int32_t pid, uint64_t libUE4)
             g_thread_idx = nextIdx % g_thread_candidates.size();
             const ThreadCandidate nextTc = g_thread_candidates[g_thread_idx];
 
-            EMU_LOGW("bpdecrypt: 0 hits on tid=%d(%s) after %llums, rotating to tid=%d(%s)",
+            EMU_LOGW("%s: 0 entry/ret hits on tid=%d(%s) after %llums (probe=%llu), rotating to tid=%d(%s)",
+                     LogTag(),
                      oldTid, oldName.c_str(),
                      static_cast<unsigned long long>(waitMs),
+                     static_cast<unsigned long long>(total_probe),
                      nextTc.tid, nextTc.name.c_str());
             std::snprintf(g_phase, sizeof(g_phase), "轮换线程");
             UninstallBreakpoints();
@@ -1822,8 +1918,8 @@ void Tick(int32_t pid, uint64_t libUE4)
                 g_thread_idx = fallbackIdx;
                 g_install_cooldown_ms = (fallbackIdx == 0) ? 3000 : 250;
                 const ThreadCandidate &nx = g_thread_candidates[g_thread_idx];
-                EMU_LOGW("bpdecrypt: install failed after rotate on tid=%d(%s) errno=%d(%s), rotating to tid=%d(%s)",
-                         nextTc.tid, nextTc.name.c_str(),
+                EMU_LOGW("%s: install failed after rotate on tid=%d(%s) errno=%d(%s), rotating to tid=%d(%s)",
+                         LogTag(), nextTc.tid, nextTc.name.c_str(),
                          g_last_install_errno, std::strerror(g_last_install_errno),
                          nx.tid, nx.name.c_str());
             }
@@ -1834,8 +1930,8 @@ void Tick(int32_t pid, uint64_t libUE4)
         if (curNow - lastWarnMs >= 8000)
         {
             lastWarnMs = curNow;
-            EMU_LOGW("bpdecrypt: 0 hits on tid=%d(%s) after %llums, no extra thread candidates",
-                     g_bp_tid, g_bp_tid_name,
+            EMU_LOGW("%s: 0 hits on tid=%d(%s) after %llums, no extra thread candidates",
+                     LogTag(), g_bp_tid, g_bp_tid_name,
                      static_cast<unsigned long long>(curNow - g_install_ms));
         }
         std::snprintf(g_phase, sizeof(g_phase), "等待命中");
@@ -1848,7 +1944,8 @@ void Tick(int32_t pid, uint64_t libUE4)
         std::vector<uint64_t> rets;
         if (ResolveCurrentDecryptFunction(entry, rets) && entry != g_entry_pc)
         {
-            EMU_LOGW("bpdecrypt: hot probe hit=%llu while decryptFn slot updated 0x%llX -> 0x%llX; reinstalling",
+            EMU_LOGW("%s: hot probe hit=%llu while decryptFn slot updated 0x%llX -> 0x%llX; reinstalling",
+                     LogTag(),
                      static_cast<unsigned long long>(total_probe),
                      static_cast<unsigned long long>(g_entry_pc),
                      static_cast<unsigned long long>(entry));
@@ -1859,7 +1956,8 @@ void Tick(int32_t pid, uint64_t libUE4)
             InstallBreakpointsForTid(g_bp_tid, g_bp_tid_name);
             return;
         }
-        EMU_LOGW("bpdecrypt: hot probe hit=%llu on 0x%llX while entry_hits=0 on decryptFn=0x%llX",
+        EMU_LOGW("%s: hot probe hit=%llu on 0x%llX while entry_hits=0 on decryptFn=0x%llX",
+                 LogTag(),
                  static_cast<unsigned long long>(total_probe),
                  static_cast<unsigned long long>(g_probe_pc),
                  static_cast<unsigned long long>(g_entry_pc));
@@ -1875,7 +1973,8 @@ void Tick(int32_t pid, uint64_t libUE4)
         if (!driver->twt_bp_uninst(g_handle_ret))
         {
             const int uerr = errno;
-            EMU_LOGW("bpdecrypt: twt_bp_uninst(ret=0x%llX) failed errno=%d(%s)",
+            EMU_LOGW("%s: twt_bp_uninst(ret=0x%llX) failed errno=%d(%s)",
+                     LogTag(),
                      static_cast<unsigned long long>(g_handle_ret),
                      uerr, std::strerror(uerr));
         }
@@ -1888,7 +1987,8 @@ void Tick(int32_t pid, uint64_t libUE4)
         {
             g_single_slot = true;
             g_handle = g_handle_entry;
-            EMU_LOGW("bpdecrypt: switching RET candidate #%zu -> 0x%llX failed errno=%d(%s), keeping single-slot entry",
+            EMU_LOGW("%s: switching RET candidate #%zu -> 0x%llX failed errno=%d(%s), keeping single-slot entry",
+                     LogTag(),
                      g_ret_candidate_idx,
                      static_cast<unsigned long long>(g_target_pc),
                      rerr, std::strerror(rerr));
@@ -1897,7 +1997,8 @@ void Tick(int32_t pid, uint64_t libUE4)
         {
             g_handle = g_handle_ret;
             g_install_ms = NowMs();
-            EMU_LOGW("bpdecrypt: entry_hits=%llu ret_hits=0; switching RET candidate #%zu -> 0x%llX(h=0x%llX)",
+            EMU_LOGW("%s: entry_hits=%llu ret_hits=0; switching RET candidate #%zu -> 0x%llX(h=0x%llX)",
+                     LogTag(),
                      static_cast<unsigned long long>(total_entry),
                      g_ret_candidate_idx,
                      static_cast<unsigned long long>(g_target_pc),
@@ -1908,7 +2009,7 @@ void Tick(int32_t pid, uint64_t libUE4)
 
 bool TryReadCoordinate(uint64_t key, float &x, float &y, float &z)
 {
-    if (!config.breakpoint_decrypt || key == 0)
+    if ((!config.breakpoint_decrypt && !config.breakpoint_decrypt_v2) || key == 0)
         return false;
     CoordTableMatch match{};
     if (!QueryCoordinateKey(key, 2500ULL, match))
@@ -1919,7 +2020,8 @@ bool TryReadCoordinate(uint64_t key, float &x, float &y, float &z)
     if (g_logged_lookup_hits < 5)
     {
         ++g_logged_lookup_hits;
-        EMU_LOGI("bpdecrypt: lookup hit key=0x%llX cand=0x%llX(%s) age=%llums -> (%.2f,%.2f,%.2f)",
+        EMU_LOGI("%s: lookup hit key=0x%llX cand=0x%llX(%s) age=%llums -> (%.2f,%.2f,%.2f)",
+                 LogTag(),
                  static_cast<unsigned long long>(key),
                  static_cast<unsigned long long>(match.matched_key),
                  KeyKindName(match.key_kind),

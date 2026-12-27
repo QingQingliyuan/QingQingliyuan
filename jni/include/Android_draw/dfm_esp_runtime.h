@@ -82,6 +82,7 @@ namespace DFMEspRuntime
     void AppendUtf8(std::string &text, uint32_t codePoint);
     std::string ReadUtf16(uintptr_t address, int count);
     std::string ReadFString(uintptr_t address);
+    std::string GetActorClassName(uintptr_t actor);
 
     bool GetFrame(FrameContext &frame);
     // 最近一次 Frame 构建状态（供 HUD / 日志用）

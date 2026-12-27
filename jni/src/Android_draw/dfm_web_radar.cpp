@@ -267,6 +267,11 @@ void SendHttpResponse(int clientFd,
 
 void HandleClient(int clientFd)
 {
+    timeval rcvTimeout{};
+    rcvTimeout.tv_sec = 0;
+    rcvTimeout.tv_usec = 500000;
+    ::setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &rcvTimeout, sizeof(rcvTimeout));
+
     char reqBuf[2048]{};
     const ssize_t n = ::recv(clientFd, reqBuf, sizeof(reqBuf) - 1, 0);
     if (n <= 0)
@@ -282,6 +287,8 @@ void HandleClient(int clientFd)
         ::close(clientFd);
         return;
     }
+    if (char *q = std::strchr(path, '?'))
+        *q = '\0';
 
     FrameSnapshot snapCopy;
     bool telemetry = true;
@@ -306,15 +313,16 @@ void HandleClient(int clientFd)
     else if (std::strcmp(path, "/dfm/api/rooms/") == 0 ||
              std::strcmp(path, "/dfm/api/rooms") == 0)
     {
-        char roomJson[256]{};
+        std::string roomJson = "{\"rooms\":[{\"id\":\"local\",\"region\":";
+        AppendJsonEscaped(roomJson, snapCopy.region);
+        char tail[128]{};
         std::snprintf(
-            roomJson, sizeof(roomJson),
-            "{\"rooms\":[{\"id\":\"local\",\"region\":\"%s\",\"ready\":%s,"
-            "\"players\":%zu,\"loot\":%zu}]}",
-            snapCopy.region.c_str(),
+            tail, sizeof(tail),
+            ",\"ready\":%s,\"players\":%zu,\"loot\":%zu}]}",
             snapCopy.ready ? "true" : "false",
             snapCopy.players.size(),
             snapCopy.loot.size());
+        roomJson += tail;
         SendHttpResponse(clientFd,
                          "200 OK",
                          "application/json; charset=utf-8",
@@ -325,12 +333,15 @@ void HandleClient(int clientFd)
     }
     else if (std::strcmp(path, "/api/dfm/peers") == 0)
     {
-        char peersJson[160]{};
+        std::string peersJson;
+        char head[96]{};
         std::snprintf(
-            peersJson, sizeof(peersJson),
-            "{\"requests\":%llu,\"active\":true,\"region\":\"%s\"}",
-            static_cast<unsigned long long>(reqs),
-            snapCopy.region.c_str());
+            head, sizeof(head),
+            "{\"requests\":%llu,\"active\":true,\"region\":",
+            static_cast<unsigned long long>(reqs));
+        peersJson += head;
+        AppendJsonEscaped(peersJson, snapCopy.region);
+        peersJson += "}";
         SendHttpResponse(clientFd,
                          "200 OK",
                          "application/json; charset=utf-8",
@@ -468,6 +479,8 @@ void Tick(bool enabled, const std::string &host, int port, bool telemetryEnabled
         std::lock_guard<std::mutex> lock(g_mutex);
         g_telemetry = telemetryEnabled;
         g_status.enabled = enabled;
+        g_status.host = safeHost;
+        g_status.port = safePort;
         if (!enabled)
         {
             if (g_threadRunning.load(std::memory_order_acquire))
@@ -477,19 +490,15 @@ void Tick(bool enabled, const std::string &host, int port, bool telemetryEnabled
         {
             g_host = safeHost;
             g_port = safePort;
-            g_status.host = safeHost;
-            g_status.port = safePort;
             needRestart = g_threadRunning.load(std::memory_order_acquire);
-        }
-        else
-        {
-            g_status.host = safeHost;
-            g_status.port = safePort;
         }
     }
 
     if (needRestart)
         StopInternal();
+    else if (!enabled && g_serverThread.joinable() &&
+             !g_threadRunning.load(std::memory_order_acquire))
+        g_serverThread.join();
 
     if (enabled && !g_threadRunning.load(std::memory_order_acquire))
     {
@@ -503,6 +512,8 @@ void Tick(bool enabled, const std::string &host, int port, bool telemetryEnabled
         }
         s_lastStart = now;
 
+        if (g_serverThread.joinable())
+            g_serverThread.join();
         g_stopRequested.store(false, std::memory_order_release);
         g_threadRunning.store(true, std::memory_order_release);
         g_serverThread = std::thread(ServerMain, safeHost, safePort);

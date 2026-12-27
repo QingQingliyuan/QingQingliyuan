@@ -284,11 +284,13 @@ const char *KeyKindName(KeyKind kind) noexcept;
 // 解密页状态快照（UI 卡用）
 struct Status
 {
-    bool wanted = false;       // config.breakpoint_decrypt（解密方式=断点解密）
+    bool wanted = false;       // config.breakpoint_decrypt || config.breakpoint_decrypt_v2
+    int mode = 0;              // 0=关闭, 1=断点解密(call-site), 2=断点解密2(decryptFn+RET+探针)
     bool inited = false;       // twt_bp_init() 成功
     bool installed = false;    // 硬件断点已安装
     bool scanned = false;      // 已完成 libUE4 签名扫描
     uint64_t handle = 0;
+    uint64_t entry_pc = 0;
     uint64_t target_pc = 0;
     uint64_t probe_pc = 0;
     int32_t bp_tid = 0;
@@ -316,7 +318,7 @@ struct Status
     char last_error[160] = {};
 };
 
-// 由 main loop 每帧调用（内部限速）；只有 config.breakpoint_decrypt 为真时才工作。
+// 由 main loop 每帧调用（内部限速）；在 config.breakpoint_decrypt 或 config.breakpoint_decrypt_v2 为真时工作。
 void Tick(int32_t pid, uint64_t libUE4);
 void Reset();
 Status GetStatus();

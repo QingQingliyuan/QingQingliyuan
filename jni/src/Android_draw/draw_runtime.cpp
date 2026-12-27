@@ -150,7 +150,8 @@ void DrawTopBar(float fps)
         case 1: decTag = "COORD"; break;
         case 2: decTag = "UDP";   break;
         case 3: decTag = "EMU";   break;
-        case 4: decTag = "BP";    break;
+        case 4: decTag = "BP";  break;
+        case 5: decTag = "BP2"; break;
         default: break;
         }
         char stateBadge[48]{};
@@ -563,17 +564,19 @@ void DrawTabDecrypt()
 
     // 0 = 解密关 / 1 = 坐标解密（内存直读+候选校验） / 2 = UDP 解密
     // 3 = 外部模拟解密（Unicorn 仿真，实验） / 4 = 断点解密（TwT 硬件断点）
+    // 5 = 断点解密2（全量复刻：libUE4+0x200beb60 decryptFn 入口/RET + 热探针）
     if (qqly::ui::BeginCard("##card_dec_method", "解密方式"))
     {
         static const char *const kMethods[] = {
-            "解密关", "坐标解密", "UDP解密", "外部模拟解密", "断点解密"};
+            "解密关", "坐标解密", "UDP解密", "外部模拟解密", "断点解密", "断点解密2（全量复刻）"};
         ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x * 0.62f, 160.0f));
-        if (ImGui::Combo("解密方式##method", &config.decrypt_method, kMethods, 5))
+        if (ImGui::Combo("解密方式##method", &config.decrypt_method, kMethods, 6))
         {
             config.coordinate_decrypt = (config.decrypt_method == 1);
             config.udp_decrypt = (config.decrypt_method == 2);
             config.emu_decrypt = (config.decrypt_method == 3);
             config.breakpoint_decrypt = (config.decrypt_method == 4);
+            config.breakpoint_decrypt_v2 = (config.decrypt_method == 5);
         }
 
         qqly::ui::ToggleRow("UDP 优先", &config.udp_priority);
@@ -590,8 +593,10 @@ void DrawTabDecrypt()
             ImGui::TextWrapped("UDP解密：TwT 抓包 + RC4 + 33 进制校验");
         else if (config.decrypt_method == 3)
             ImGui::TextWrapped("外部模拟解密：Unicorn 仿真，失败看状态行");
+        else if (config.decrypt_method == 4)
+            ImGui::TextWrapped("断点解密：TwT 硬件执行断点（call-site 优先）+ 0xc220f8 数据流");
         else
-            ImGui::TextWrapped("断点解密：TwT 硬件执行断点 + 0xc220f8 数据流，自动扫描特征并安装");
+            ImGui::TextWrapped("断点解密2（全量复刻）：解析 libUE4 +0x200beb60 decryptFn 入口/RET + GetComponentTransform 热探针");
         ImGui::PopStyleColor();
     }
     qqly::ui::EndCard();
@@ -787,7 +792,7 @@ void DrawTabDecrypt()
             ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x * 0.68f, 160.0f));
             if (ImGui::InputText("组件地址##emuhint", emuHint, sizeof(emuHint)))
                 emuHintInvalid = false;
-            if (qqly::ui::GhostButton("应用组件##emuhint"))
+            if (qqly::ui::GhostButton("应用组件##emuhint_apply"))
             {
                 const char *p = emuHint;
                 while (*p != '\0' && std::isspace(static_cast<unsigned char>(*p)))
@@ -829,13 +834,30 @@ void DrawTabDecrypt()
         }
         qqly::ui::EndCard();
     }
-    else if (config.decrypt_method == 4)
+    else if (config.decrypt_method == 4 || config.decrypt_method == 5)
     {
-        if (qqly::ui::BeginCard("##card_dec_bp", "断点解密（TwT 硬件断点）"))
+        const bool isBp2 = (config.decrypt_method == 5);
+        if (qqly::ui::BeginCard("##card_dec_bp",
+                                isBp2 ? "断点解密2（全量复刻 · bp2）" : "断点解密（TwT 硬件断点）"))
         {
             const QingQingliyuanBreakpointDecrypt::Status bs =
                 QingQingliyuanBreakpointDecrypt::GetStatus();
-            char buf[224]{};
+            char buf[256]{};
+            if (isBp2)
+            {
+                std::snprintf(buf, sizeof(buf),
+                              "phase=%s tid=%d(%s) rot=%d/%d entry=%llu ret=%llu probe=%llu stored=%llu",
+                              bs.phase[0] ? bs.phase : "-",
+                              bs.bp_tid,
+                              bs.bp_tid_name[0] ? bs.bp_tid_name : "-",
+                              bs.thread_idx, bs.thread_count,
+                              static_cast<unsigned long long>(bs.entry_hits),
+                              static_cast<unsigned long long>(bs.ret_hits),
+                              static_cast<unsigned long long>(bs.probe_hits),
+                              static_cast<unsigned long long>(bs.stored));
+                qqly::ui::KpiRow("bp2 统计", buf);
+            }
+
             std::snprintf(buf, sizeof(buf), "%s | %s | 断点 %s | BRP %d | %llus",
                           bs.wanted ? "开" : "关",
                           bs.phase[0] ? bs.phase : "-",
@@ -858,7 +880,8 @@ void DrawTabDecrypt()
                           static_cast<unsigned long long>(bs.queued));
             qqly::ui::KpiRow("探针/队列", buf);
 
-            std::snprintf(buf, sizeof(buf), "0x%llX | 命中 %llu | 待读 %llu",
+            std::snprintf(buf, sizeof(buf), "entry=0x%llX ret=0x%llX | 命中 %llu | 待读 %llu",
+                          static_cast<unsigned long long>(bs.entry_pc),
                           static_cast<unsigned long long>(bs.target_pc),
                           static_cast<unsigned long long>(bs.total_hits),
                           static_cast<unsigned long long>(bs.pending));
@@ -885,8 +908,17 @@ void DrawTabDecrypt()
                 QingQingliyuanBreakpointDecrypt::Reset();
 
             ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
-            ImGui::TextWrapped("自动：解析 libUE4 +0x200beb60 解密入口与 RET，并附 libUE4+0x90F3410 调用点/返回地址双探针；"
-                               "采集 x0=FEncHandler* 与 Q0 明文坐标，未命中时按 FEncHandler 校验回退与 Last-Good Hold。");
+            if (isBp2)
+            {
+                ImGui::TextWrapped("bp2 全量复刻：解析 libUE4 +0x200beb60 decryptFn 入口与 RET 候选，"
+                                   "附 GetComponentTransform (+0x102D20AC) 热探针自检；命中入口取 x0=FEncHandler*、"
+                                   "命中 RET 取 Q0 明文写入 8192 槽哈希表供 SampleCoordinate 查询，8s 无命中自动轮换线程。");
+            }
+            else
+            {
+                ImGui::TextWrapped("自动：解析 libUE4 +0x200beb60 解密入口与 RET，并附 libUE4+0x90F3410 调用点/返回地址双探针；"
+                                   "采集 x0=FEncHandler* 与 Q0 明文坐标，未命中时按 FEncHandler 校验回退与 Last-Good Hold。");
+            }
             ImGui::PopStyleColor();
         }
         qqly::ui::EndCard();
@@ -898,7 +930,7 @@ void DrawTabDecrypt()
         qqly::ui::ToggleRow("脱框时打开##unlock", &config.frame_unlock);
         ImGui::Dummy(ImVec2(0.0f, 2.0f));
         if (qqly::ui::GhostButton(
-                config.decrypt_debug ? "解密调试：开" : "解密调试：关",
+                config.decrypt_debug ? "解密调试：开###dec_debug" : "解密调试：关###dec_debug",
                 ImVec2(-FLT_MIN, 0.0f)))
         {
             config.decrypt_debug = !config.decrypt_debug;
@@ -1027,7 +1059,7 @@ void DrawTabDecrypt()
                 ImGui::Dummy(ImVec2(0.0f, 4.0f));
                 ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x * 0.68f, 160.0f));
                 ImGui::InputText("手动密钥##udpkey", keyHex, sizeof(keyHex));
-                if (qqly::ui::PrimaryButton("应用密钥##udpkey", ImVec2(-FLT_MIN, 0.0f)))
+                if (qqly::ui::PrimaryButton("应用密钥##udpkey_apply", ImVec2(-FLT_MIN, 0.0f)))
                 {
                     if (qingqingliyuan::udp::SharedPipeline().SetKeyHex(keyHex))
                         std::snprintf(keyHex, sizeof(keyHex), "%s", "");

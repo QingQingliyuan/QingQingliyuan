@@ -325,8 +325,14 @@ namespace
             }
             if (!Ensure() || abs_ScreenX <= 0 || abs_ScreenY <= 0)
                 return;
-            const int fx = customX > 0 ? customX : static_cast<int>(abs_ScreenX * 0.85f);
-            const int fy = customY > 0 ? customY : static_cast<int>(abs_ScreenY * 0.72f);
+            const int fx = Clamp(
+                customX > 0 ? customX : static_cast<int>(abs_ScreenX * 0.85f),
+                0,
+                abs_ScreenX - 1);
+            const int fy = Clamp(
+                customY > 0 ? customY : static_cast<int>(abs_ScreenY * 0.72f),
+                0,
+                abs_ScreenY - 1);
             if (!triggerDown_)
                 triggerDown_ = driver->touch_down(8, fx, fy);
         }
@@ -1268,7 +1274,7 @@ namespace
                 continue;
             }
 
-            if (snapshot.config.runMode == 2 && snapshot.config.touchMode != 2)
+            if (snapshot.config.runMode == 2)
             {
                 g_lockedActor.store(0, std::memory_order_release);
                 state.Reset();

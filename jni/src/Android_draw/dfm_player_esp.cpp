@@ -319,6 +319,13 @@ namespace
         }
     }
 
+    bool IsAiClassName(const std::string &className)
+    {
+        return className.find("_AI_") != std::string::npos ||
+               className.find("AI_") != std::string::npos ||
+               className.find("AICharacter") != std::string::npos;
+    }
+
     std::string SpecialAiTag(const std::string &className, bool &isBoss)
     {
         isBoss = false;
@@ -851,7 +858,7 @@ namespace
 
         // 断点解密优先（非驱动采样管线：坐标表命中 -> FEnc 门禁 -> 跳变抑制/Last-Good Hold）。
         bool bpEncryptedDetected = false;
-        if (config.breakpoint_decrypt)
+        if (config.breakpoint_decrypt || config.breakpoint_decrypt_v2)
         {
             QingQingliyuanBreakpointDecrypt::SampleRequest bpReq{};
             bpReq.actor = actor;
@@ -1082,7 +1089,7 @@ namespace
             mapIn.coordInterpEnabled =
                 config.coordinate_decrypt || config.dfm_coord_interpreter;
 
-            if (udpLookupHit && udpDecoding)
+            if (config.udp_priority && udpLookupHit && udpDecoding)
             {
                 mapIn.udpInterpreter = {true, {udpX, udpY, udpZ}, false};
             }
@@ -1453,13 +1460,19 @@ namespace
             (stateDead & 1u) != 0u;
         if (player.down)
             return false;
+        const std::string actorClassName =
+            !actorRecord.className.empty()
+                ? actorRecord.className
+                : DFMEspRuntime::GetActorClassName(actor);
+        const bool classIsAi = IsAiClassName(actorClassName);
         uint32_t botValue = 0;
         const bool botReadOk = driver->read(
             actor + Offset::Actor::BotValue, &botValue, sizeof(botValue));
         constexpr uint32_t kBotMask =
             static_cast<uint32_t>(Offset::Constants::BOT_IDENTIFIER);
-        player.isBot = botReadOk &&
+        const bool bitIsBot = botReadOk &&
             (((botValue & kBotMask) != 0u) || (botValue == kBotMask));
+        player.isBot = classIsAi || bitIsBot;
 
         {
             static std::unordered_map<uintptr_t, uint64_t> loggedBotActors;
@@ -1467,22 +1480,26 @@ namespace
             if (loggedBotActors.size() > 256)
                 loggedBotActors.clear();
             const uint64_t packedState =
-                (static_cast<uint64_t>(botReadOk ? 1u : 0u) << 32) | botValue;
+                (static_cast<uint64_t>(classIsAi ? 1u : 0u) << 33) |
+                (static_cast<uint64_t>(botReadOk ? 1u : 0u) << 32) |
+                botValue;
             auto itLog = loggedBotActors.find(actor);
             if (totalBotLogs < 64 &&
                 (itLog == loggedBotActors.end() || itLog->second != packedState))
             {
                 loggedBotActors[actor] = packedState;
                 ++totalBotLogs;
-                EMU_LOGI("player-bot-check: actor=0x%llX class=%s ps=0x%llX read_ok=%d "
-                         "botValue=0x%X(%u) mask=0x%X isBot=%d",
+                EMU_LOGI("player-bot-check: actor=0x%llX class=%s classIsAi=%d "
+                         "ps=0x%llX read_ok=%d botValue=0x%X(%u) mask=0x%X bitIsBot=%d isBot=%d",
                          static_cast<unsigned long long>(actor),
-                         actorRecord.className.c_str(),
+                         actorClassName.c_str(),
+                         classIsAi ? 1 : 0,
                          static_cast<unsigned long long>(player.playerState),
                          botReadOk ? 1 : 0,
                          botValue,
                          botValue,
                          kBotMask,
+                         bitIsBot ? 1 : 0,
                          player.isBot ? 1 : 0);
             }
         }
@@ -1490,7 +1507,7 @@ namespace
         if (config.ignore_bot && player.isBot)
             return false;
         bool isBossAi = false;
-        const std::string aiTag = SpecialAiTag(actorRecord.className, isBossAi);
+        const std::string aiTag = SpecialAiTag(actorClassName, isBossAi);
         if (config.dfm_boss_ai_highlight && isBossAi)
             player.color = 0xFF00A5FF; // 橙金高亮 Boss AI
         else
@@ -2485,12 +2502,20 @@ namespace DFMPlayerEsp
         // 模型构建不依赖相机帧是否已经建立，避免相机偏移异常时模型永远不启动。
         const bool modelRequested =
             config.model_draw || config.visualize ||
-            (config.aimbot && config.model_miss_prevention);
+            ((config.aimbot || config.dfm_coord_assist) && config.model_miss_prevention);
         dfm::visibility::BeginFrame(modelRequested);
 
         FrameContext frame;
         if (!DFMEspRuntime::GetFrame(frame))
         {
+            if (config.dfm_web_radar)
+            {
+                DFMWebRadar::FrameSnapshot emptySnap{};
+                emptySnap.ready = false;
+                emptySnap.frameIndex = g_coordinateFrame;
+                emptySnap.region = active_region_slug();
+                DFMWebRadar::PublishFrame(emptySnap);
+            }
             DFMAimbot::Update(
                 nullptr,
                 nullptr,

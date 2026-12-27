@@ -97,8 +97,8 @@ struct Config {
     // 总览页
     bool frame_unlock = false;          // 脱框时打开
 
-    // ---- 解密方式（0=关闭 1=内存直读 2=UDP 3=外部模拟 4=断点解密） ----
-    int decrypt_method = 0;             // 0 关闭 / 1 内存直读+候选校验 / 2 UDP / 3 外部模拟 / 4 断点解密
+    // ---- 解密方式（0=关闭 1=内存直读 2=UDP 3=外部模拟 4=断点解密 5=断点解密2） ----
+    int decrypt_method = 0;             // 0 关闭 / 1 内存直读+候选校验 / 2 UDP / 3 外部模拟 / 4 断点解密 / 5 断点解密2（全量复刻）
     // UDP 优先：开启时先用 UDP 坐标，命中不到再回落内存直读；
     // 关闭时反过来，只用内存坐标并顺便把 UDP 样本与 actor 就近绑定。
     bool udp_priority = true;
@@ -109,6 +109,8 @@ struct Config {
     int config_revision = 0;         // 配置布局版本：<1 的旧 ini 首次加载强制解密关
     // v40: 断点解密（decrypt_method == 4）—— TwT 硬件执行断点 + 0xc220f8 数据流
     bool breakpoint_decrypt = false;
+    // v41: 断点解密2（decrypt_method == 5）—— 全量复刻 libUE4+0x200beb60 decryptFn 入口/RET + 热探针
+    bool breakpoint_decrypt_v2 = false;
 
     // ---- v11 类名过滤 / 类名日志（追加在末尾，保证旧 ini 偏移不变）----
     bool class_filter_enable = false;   // 自定义类名过滤开关（默认关 = 全画）
@@ -264,6 +266,7 @@ private:
         BIND_BOOL(emu_decrypt);
         BIND_BOOL(emu_dump_shellcode);
         BIND_BOOL(breakpoint_decrypt);
+        BIND_BOOL(breakpoint_decrypt_v2);
         BIND_INT(config_revision);
         BIND_BOOL(class_filter_enable);
         BIND_STRING(class_filter);
@@ -503,7 +506,7 @@ public:
             config.touch_mode = 2;
         if (config.decrypt_method < 0)
             config.decrypt_method = 0;
-        else if (config.decrypt_method > 4)
+        else if (config.decrypt_method > 5)
             config.decrypt_method = 0;
         // 旧 ini 没有 decrypt_method 时，从两个旧开关反推单选值，避免丢配置
         if (!methodInFile) {
@@ -521,11 +524,12 @@ public:
             config.decrypt_method = 0;
             config.config_revision = 1;
         }
-        // 单选组 → 开关，保持旧字段语义一致（0 关 / 1 坐标 / 2 UDP / 3 外部模拟）
+        // 单选组 → 开关，保持旧字段语义一致（0 关 / 1 坐标 / 2 UDP / 3 外部模拟 / 4 断点 / 5 断点2）
         config.coordinate_decrypt = (config.decrypt_method == 1);
         config.udp_decrypt = (config.decrypt_method == 2);
         config.emu_decrypt = (config.decrypt_method == 3);
         config.breakpoint_decrypt = (config.decrypt_method == 4);
+        config.breakpoint_decrypt_v2 = (config.decrypt_method == 5);
 
         // QingQingliyuan DFM 移植字段 clamp
         if (config.dfm_run_mode < 0 || config.dfm_run_mode > 2)
