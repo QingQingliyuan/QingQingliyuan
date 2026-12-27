@@ -9,6 +9,7 @@
 #include "dfm_esp_runtime.h"
 #include "physx_los.h"
 #include "Android_draw/coordinate_diagnostics.h"
+#include "decrypt/dfm_coordinate_mapping.h"
 #include "decrypt/udp_coordinate_table.h"
 #include "decrypt/udp_self_test.h"
 #include "decrypt/udp_pipeline.h"
@@ -122,7 +123,7 @@ void DrawTopBar(float fps)
         const float lineH = ImGui::GetTextLineHeight();
         ImDrawList *dl = ImGui::GetWindowDrawList();
 
-        // 左侧品牌色条 + 项目名
+        // 左侧品牌色条 + QingQingliyuan / 三角洲行动 标题样式
         const float titleY = innerPos.y + (availH - lineH) * 0.5f;
         dl->AddRectFilled(
             ImVec2(innerPos.x, titleY + 2.0f),
@@ -132,9 +133,12 @@ void DrawTopBar(float fps)
         dl->AddText(
             ImVec2(innerPos.x + 12.0f, titleY),
             ImGui::GetColorU32(qqly::ui::Accent()),
-            "QingQingliyuan");
+            "QingQingliyuan  /  三角洲行动");
 
-        // 右侧 FPS 徽标 + PID 徽标 + 关闭按钮
+        // 右侧 区服徽标 + FPS 徽标 + PID 徽标 + 最小化/关闭按钮
+        char regionBadge[24]{};
+        std::snprintf(regionBadge, sizeof(regionBadge), "%s", active_region_slug());
+
         char fpsBadge[32]{};
         std::snprintf(fpsBadge, sizeof(fpsBadge), "%.0f FPS", fps);
         const ImVec4 fpsColor = fps > 50.0f
@@ -148,8 +152,10 @@ void DrawTopBar(float fps)
 
         ImFont *font = ImGui::GetFont();
         const float badgeFontSize = ImGui::GetFontSize() * 0.88f;
+        const ImVec2 regTextSize = font->CalcTextSizeA(badgeFontSize, FLT_MAX, 0.0f, regionBadge);
         const ImVec2 fpsTextSize = font->CalcTextSizeA(badgeFontSize, FLT_MAX, 0.0f, fpsBadge);
         const ImVec2 pidTextSize = font->CalcTextSizeA(badgeFontSize, FLT_MAX, 0.0f, pidBadge);
+        const float regBadgeW = regTextSize.x + 16.0f;
         const float fpsBadgeW = fpsTextSize.x + 18.0f;
         const float pidBadgeW = pidTextSize.x + 18.0f;
         const float badgeH = fpsTextSize.y + 8.0f;
@@ -157,22 +163,25 @@ void DrawTopBar(float fps)
         const float closeH = 36.0f;
         const float gap = 8.0f;
 
-        const float rightTotalW = fpsBadgeW + gap + pidBadgeW + gap + closeW + gap + closeW;
-        const float rightStartX = std::max(innerPos.x + 160.0f, innerPos.x + availW - rightTotalW);
+        const float rightTotalW = regBadgeW + gap + fpsBadgeW + gap + pidBadgeW + gap + closeW + gap + closeW;
+        const float rightStartX = std::max(innerPos.x + 260.0f, innerPos.x + availW - rightTotalW);
         const float badgeY = innerPos.y + (availH - badgeH) * 0.5f;
         const float closeY = innerPos.y + (availH - closeH) * 0.5f;
 
         ImGui::SetCursorScreenPos(ImVec2(rightStartX, badgeY));
+        qqly::ui::Badge(regionBadge, game_pid > 0 ? qqly::ui::Ok() : qqly::ui::TextDim());
+
+        ImGui::SetCursorScreenPos(ImVec2(rightStartX + regBadgeW + gap, badgeY));
         qqly::ui::Badge(fpsBadge, fpsColor);
 
-        ImGui::SetCursorScreenPos(ImVec2(rightStartX + fpsBadgeW + gap, badgeY));
+        ImGui::SetCursorScreenPos(ImVec2(rightStartX + regBadgeW + gap + fpsBadgeW + gap, badgeY));
         qqly::ui::Badge(pidBadge, pidColor);
 
-        ImGui::SetCursorScreenPos(ImVec2(rightStartX + fpsBadgeW + gap + pidBadgeW + gap, closeY));
+        ImGui::SetCursorScreenPos(ImVec2(rightStartX + regBadgeW + gap + fpsBadgeW + gap + pidBadgeW + gap, closeY));
         if (qqly::ui::GhostButton("—##topbar_min", ImVec2(closeW, closeH)))
             g_menu_collapsed = true;
 
-        ImGui::SetCursorScreenPos(ImVec2(rightStartX + fpsBadgeW + gap + pidBadgeW + gap + closeW + gap, closeY));
+        ImGui::SetCursorScreenPos(ImVec2(rightStartX + regBadgeW + gap + fpsBadgeW + gap + pidBadgeW + gap + closeW + gap, closeY));
         if (qqly::ui::GhostButton("x##topbar_close", ImVec2(closeW, closeH)))
             running_flag = false;
     }
@@ -221,12 +230,70 @@ void DrawTabOverview(float fps)
 
         ImGui::Dummy(ImVec2(0.0f, 4.0f));
         qqly::ui::KpiRow("状态", game_runtime_status());
+        qqly::ui::KpiRow("DFM 区服", active_region_label());
+
+        const dfm::coord::MappingDiagnostics mapDiag =
+            dfm::coord::SharedMapping().GetDiagnostics();
+        const ImVec4 okCol = qqly::ui::Ok();
+        const ImVec4 warnCol = qqly::ui::Warn();
+        qqly::ui::KpiRow(
+            "当前坐标来源",
+            dfm::coord::SourceName(mapDiag.currentSource),
+            mapDiag.currentSource != dfm::coord::CoordinateSource::None ? &okCol : &warnCol);
+
+        const char *modeStr = config.dfm_run_mode == 0
+            ? "单透线程[安全]"
+            : (config.dfm_run_mode == 1 ? "内核触摸[安全]" : "普通触摸[高危]");
+        char summaryBuf[256]{};
+        std::snprintf(summaryBuf, sizeof(summaryBuf),
+                      "读取:%s | 渲染:%s | 防录屏:%s | 功能:%s | 音量键:%s",
+                      driver ? driver->backend_name() : "none",
+                      active_render_name(),
+                      config.dfm_anti_screen_record ? "开" : "关",
+                      modeStr,
+                      config.dfm_volume_key_toggle ? "开" : "关");
+        qqly::ui::KpiRow("[DFM]运行汇总", summaryBuf);
     }
     qqly::ui::EndCard();
 
-    if (qqly::ui::BeginCard("##card_overview_perf", "性能设置"))
+    if (qqly::ui::BeginCard("##card_overview_perf", "性能与悬浮层"))
     {
         qqly::ui::SliderRowInt("目标帧率", &config.renderTargetFps, 15, 200, "%d");
+        qqly::ui::ToggleRow("DFMOverlay 悬浮状态水印", &config.dfm_overlay_hud);
+    }
+    qqly::ui::EndCard();
+
+    if (qqly::ui::BeginCard("##card_overview_notice", "公告、频道与更新提示"))
+    {
+        qqly::ui::ToggleRow("显示公告面板", &config.dfm_show_announcement);
+        qqly::ui::ToggleRow("显示正版发布频道", &config.dfm_show_channels);
+        qqly::ui::ToggleRow("显示配置与更新提示", &config.dfm_update_prompt);
+
+        if (config.dfm_show_announcement)
+        {
+            qqly::ui::SectionHeader("DFM 公告");
+            ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
+            ImGui::TextWrapped("[DFM]本地化版本运行中；当前未接入远程公告拉取服务（未找到远端公告信息，使用本地内置提示）。");
+            ImGui::PopStyleColor();
+        }
+        if (config.dfm_show_channels)
+        {
+            qqly::ui::SectionHeader("正版发布频道");
+            ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
+            ImGui::TextWrapped(
+                "[DFM]参考频道清单：@QingQingliyuanPD；"
+                "谨防非官方网盘（百度/夸克）盗版修改包与异常驱动引导。");
+            ImGui::PopStyleColor();
+        }
+        if (config.dfm_update_prompt)
+        {
+            qqly::ui::SectionHeader("启动配置与更新提示");
+            ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
+            ImGui::TextWrapped(
+                "[DFM]已加载本地配置 (/data/adb/AXIOM/config/dfm.ini)，"
+                "若存在旧版配置格式将在保存设置时自动升级并持久化新增字段。");
+            ImGui::PopStyleColor();
+        }
     }
     qqly::ui::EndCard();
 
@@ -289,6 +356,102 @@ void DrawTabOverview(float fps)
     qqly::ui::EndCard();
 }
 
+void DrawTabSystem()
+{
+    if (qqly::ui::BeginCard("##card_sys_mode", "功能模式与交互"))
+    {
+        static const char *const kRunModes[] = {
+            "0.单透线程[安全]", "1.内核触摸[安全]", "2.普通触摸[高危]"};
+        ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x * 0.68f, 180.0f));
+        ImGui::Combo("功能选择##dfm_run_mode", &config.dfm_run_mode, kRunModes, 3);
+
+        const bool kernelReady = driver && driver->is_kernel_driver_connected();
+        if (config.dfm_run_mode == 1 && !kernelReady)
+        {
+            const ImVec4 dangerCol = qqly::ui::Danger();
+            qqly::ui::KpiRow(
+                "内核触摸状态",
+                "[DFM]syscall 不支持内核触摸，请选择单透或普通触摸。",
+                &dangerCol);
+        }
+        else if (config.dfm_run_mode == 0)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
+            ImGui::TextWrapped("单透线程：仅运行 ESP/雷达渲染，自瞄与触摸注入已静默关闭。");
+            ImGui::PopStyleColor();
+        }
+
+        qqly::ui::ToggleRow("防录屏 (skipScreenshot)##dfm_sec", &config.dfm_anti_screen_record);
+        ImGui::SetItemTooltip("1.不启用 - 2.启用防录；在窗口初始化时传入 SurfaceComposer skipScreenshot，保存设置后重启生效。");
+
+        qqly::ui::ToggleRow("音量键开关菜单##dfm_vol", &config.dfm_volume_key_toggle);
+        qqly::ui::KpiRow("音量键输入", volume_key_status());
+    }
+    qqly::ui::EndCard();
+
+    if (qqly::ui::BeginCard("##card_sys_region", "DFM 区服"))
+    {
+        static const char *const kRegions[] = {
+            "自动识别",
+            "国服 (dfm-cn)",
+            "国际服 (dfm-global)",
+            "台服 (dfm-tw)",
+            "越南服 (dfm-vn)"};
+        ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x * 0.68f, 180.0f));
+        if (ImGui::Combo("区服入口##dfm_region", &config.dfm_region, kRegions, 5))
+            init_game();
+        qqly::ui::KpiRow("当前识别区服", active_region_label());
+        if (game_pid <= 0)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::Warn());
+            ImGui::TextWrapped("无法识别当前 DFM 区服：请从国服、国际服或台服入口启动 DFM。");
+            ImGui::PopStyleColor();
+        }
+    }
+    qqly::ui::EndCard();
+
+    if (qqly::ui::BeginCard("##card_sys_render", "图形与显示"))
+    {
+        static const char *const kRenderApis[] = {
+            "自动 (Vulkan 优先)", "Vulkan", "OpenGL ES"};
+        ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x * 0.68f, 180.0f));
+        ImGui::Combo("渲染配置##dfm_render", &config.dfm_render_api, kRenderApis, 3);
+        ImGui::SetItemTooltip("保存设置后下次启动生效。");
+        qqly::ui::KpiRow("当前渲染后端", active_render_name());
+
+        qqly::ui::ToggleRow("镜像显示探测##dfm_mirror", &config.dfm_mirror_display);
+        qqly::ui::ToggleRow("锁定启动屏幕方向##dfm_lock_ori", &config.dfm_lock_orientation);
+    }
+    qqly::ui::EndCard();
+
+    if (qqly::ui::BeginCard("##card_sys_cfg", "配置生命周期"))
+    {
+        static char cfgNotice[96] = "[DFM]使用 /data/adb/AXIOM/config/dfm.ini";
+        const float btnW = std::max((ImGui::GetContentRegionAvail().x - 16.0f) / 3.0f, 90.0f);
+        if (qqly::ui::PrimaryButton("保存配置##sys_save", ImVec2(btnW, 0.0f)))
+        {
+            saveConfig();
+            std::snprintf(cfgNotice, sizeof(cfgNotice), "[DFM]配置已保存 (dfm.ini)");
+        }
+        ImGui::SameLine(0.0f, 8.0f);
+        if (qqly::ui::GhostButton("重载配置##sys_load", ImVec2(btnW, 0.0f)))
+        {
+            loadConfig();
+            std::snprintf(cfgNotice, sizeof(cfgNotice), "[DFM]已加载上次配置");
+        }
+        ImGui::SameLine(0.0f, 8.0f);
+        if (qqly::ui::DangerButton("恢复默认##sys_reset", ImVec2(btnW, 0.0f)))
+        {
+            config = Config{};
+            config.config_revision = 1;
+            saveConfig();
+            std::snprintf(cfgNotice, sizeof(cfgNotice), "[DFM]已恢复默认配置并保存");
+        }
+        qqly::ui::KpiRow("配置状态", cfgNotice);
+    }
+    qqly::ui::EndCard();
+}
+
 void DrawTabDecrypt()
 {
     const ImVec4 dangerCol = qqly::ui::Danger();
@@ -325,6 +488,118 @@ void DrawTabDecrypt()
         else
             ImGui::TextWrapped("断点解密：TwT 硬件执行断点 + 0xc220f8 数据流，自动扫描特征并安装");
         ImGui::PopStyleColor();
+    }
+    qqly::ui::EndCard();
+
+    if (qqly::ui::BeginCard("##card_dec_dfm_mapping", "DFM 坐标映射 & 解释器"))
+    {
+        qqly::ui::ToggleRow("启用 DFM 坐标映射管线", &config.dfm_coord_mapping);
+        static const char *const kCoordPriorities[] = {
+            "QingQingliyuan 默认 (UDP -> 坐标解释 -> RepMov -> Root -> Mesh)",
+            "引擎世界优先 (Mesh/Root -> RepMov -> 解释器)",
+            "仅 ReplicatedMovement.Location",
+            "仅解释器 (DFM UDP / coordinate)"};
+        ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x * 0.72f, 180.0f));
+        ImGui::Combo("坐标来源优先级##dfm_cp", &config.dfm_coord_priority, kCoordPriorities, 4);
+
+        qqly::ui::ToggleRow("coordinate DFM interpreter", &config.dfm_coord_interpreter);
+        qqly::ui::ToggleRow("100cm 跳变抑制", &config.dfm_jump_suppress);
+        if (config.dfm_jump_suppress)
+            qqly::ui::SliderRowInt("跳变阈值 (cm)", &config.dfm_jump_threshold_cm, 10, 2000, "%d cm");
+        qqly::ui::ToggleRow("Last-Good Hold (断帧保持)", &config.dfm_last_good_hold);
+        if (config.dfm_last_good_hold)
+            qqly::ui::SliderRowInt("保持最大帧数", &config.dfm_hold_max_frames, 1, 120, "%d 帧");
+        qqly::ui::ToggleRow("输出 dfm-coordinate 日志", &config.dfm_coord_log);
+
+        const dfm::coord::MappingDiagnostics md =
+            dfm::coord::SharedMapping().GetDiagnostics();
+        const ImVec4 okCol = qqly::ui::Ok();
+        const ImVec4 warnCol = qqly::ui::Warn();
+        const ImVec4 errCol = qqly::ui::Danger();
+
+        ImGui::Dummy(ImVec2(0.0f, 4.0f));
+        qqly::ui::KpiRow(
+            "当前坐标来源",
+            dfm::coord::SourceName(md.currentSource),
+            md.currentSource != dfm::coord::CoordinateSource::None ? &okCol : &warnCol);
+        qqly::ui::KpiRow(
+            "dfm-coordinate 状态",
+            dfm::coord::StatusName(md.lastStatus),
+            md.lastStatus == dfm::coord::CoordinateStatus::Ok ? &okCol : &warnCol);
+
+        char udpStateBuf[160]{};
+        std::snprintf(udpStateBuf, sizeof(udpStateBuf),
+                      "%s (%s)",
+                      dfm::coord::InterpreterCategoryName(md.udpInterpreterState),
+                      dfm::coord::InterpreterStateName(md.udpInterpreterState));
+        qqly::ui::KpiRow(
+            "UDP 解释器",
+            udpStateBuf,
+            md.udpInterpreterState == dfm::coord::InterpreterState::Ready
+                ? &okCol
+                : (std::strcmp(dfm::coord::InterpreterCategoryName(md.udpInterpreterState), "error") == 0
+                       ? &errCol
+                       : &warnCol));
+
+        char coordStateBuf[160]{};
+        std::snprintf(coordStateBuf, sizeof(coordStateBuf),
+                      "%s (%s)",
+                      dfm::coord::InterpreterCategoryName(md.coordInterpreterState),
+                      dfm::coord::InterpreterStateName(md.coordInterpreterState));
+        qqly::ui::KpiRow(
+            "坐标解释器",
+            coordStateBuf,
+            md.coordInterpreterState == dfm::coord::InterpreterState::Ready
+                ? &okCol
+                : (std::strcmp(dfm::coord::InterpreterCategoryName(md.coordInterpreterState), "error") == 0
+                       ? &errCol
+                       : &warnCol));
+
+        char buf[256]{};
+        std::snprintf(buf, sizeof(buf),
+                      "%.1f cm / %u 帧 (API %d | reject=%s)",
+                      md.lastReferenceError,
+                      static_cast<unsigned int>(md.lastReferenceAge),
+                      md.androidApiLevel,
+                      dfm::coord::RejectReasonName(md.lastRejectReason));
+        qqly::ui::KpiRow("ref_err / ref_age", buf);
+
+        std::snprintf(buf, sizeof(buf),
+                      "有效 %u(累计 %llu) | 非法拒绝 %u(累计 %llu: 范围 %u / NaN %u) | 跳变抑制 %u(累计 %llu) | Hold %u(累计 %llu)",
+                      static_cast<unsigned int>(md.resolvedCount),
+                      static_cast<unsigned long long>(md.totalValidCount),
+                      static_cast<unsigned int>(md.invalidRejectedCount),
+                      static_cast<unsigned long long>(md.totalInvalidRejectedCount),
+                      static_cast<unsigned int>(md.rangeRejectedCount),
+                      static_cast<unsigned int>(md.nanRejectedCount),
+                      static_cast<unsigned int>(md.countJumpSuppressed),
+                      static_cast<unsigned long long>(md.totalJumpSuppressed),
+                      static_cast<unsigned int>(md.countLastGoodHold),
+                      static_cast<unsigned long long>(md.totalLastGoodHold));
+        qqly::ui::KpiRow("坐标质量计数", buf);
+
+        std::snprintf(buf, sizeof(buf),
+                      "Breakpoint %u | UDP %u | 解释 %u | RepMovement %u | Root %u | Mesh %u | Hold %u",
+                      static_cast<unsigned int>(md.countBreakpoint),
+                      static_cast<unsigned int>(md.countUdp),
+                      static_cast<unsigned int>(md.countCoordInterp),
+                      static_cast<unsigned int>(md.countRepMovement),
+                      static_cast<unsigned int>(md.countRoot),
+                      static_cast<unsigned int>(md.countMesh),
+                      static_cast<unsigned int>(md.countLastGoodHold));
+        qqly::ui::KpiRow("源命中分布", buf);
+
+        if (md.sessionField[0] != '\0')
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
+            ImGui::TextWrapped("dfm-coordinate: %s | %s | %s | %s | %s",
+                               md.sessionField,
+                               md.entryField,
+                               md.executionField,
+                               md.outputField,
+                               md.contextField);
+            ImGui::PopStyleColor();
+        }
     }
     qqly::ui::EndCard();
 
@@ -785,7 +1060,15 @@ void DrawTabPlayer()
         qqly::ui::ToggleRow("骨骼", &config.bone);
         qqly::ui::ToggleRow("名字", &config.name);
         qqly::ui::ToggleRow("距离", &config.distance);
-        qqly::ui::ToggleRow("血量", &config.health);
+        qqly::ui::ToggleRow("血量总开关", &config.health);
+        if (config.health)
+        {
+            qqly::ui::ToggleRow("血条", &config.health_bar);
+            qqly::ui::ToggleRow("圈圈血量", &config.health_ring);
+        }
+        qqly::ui::ToggleRow("头像徽标", &config.avatar);
+        if (config.avatar)
+            qqly::ui::SliderRowInt("头像大小", &config.avatar_size, 8, 96, "%d px");
         qqly::ui::ToggleRow("武器", &config.weapon);
         qqly::ui::ToggleRow("装备", &config.equipment);
         qqly::ui::ToggleRow("屏外箭头", &config.outofscreen);
@@ -796,14 +1079,50 @@ void DrawTabPlayer()
             DFMEspRuntime::SetFovScale(fovScale);
     }
     qqly::ui::EndCard();
+
+    if (qqly::ui::BeginCard("##card_player_vis", "可视与特殊识别"))
+    {
+        qqly::ui::ToggleRow("掩体变色/可视检测", &config.visualize);
+        qqly::ui::ToggleRow("模型射线", &config.model_draw);
+        qqly::ui::ToggleRow("Boss / 特殊 AI 高亮", &config.dfm_boss_ai_highlight);
+        qqly::ui::ToggleRow("身份标签 (AI兵种/Boss)", &config.identity);
+        qqly::ui::ToggleRow("姿态显示 (待接线)", &config.posture);
+        qqly::ui::ToggleRow("射线网格 (待接线)", &config.ray_grid);
+        qqly::ui::ToggleRow("掩体快速刷新 (待接线)", &config.cover_fast_refresh);
+        qqly::ui::ToggleRow("本地掩体 (待接线)", &config.local_cover);
+        qqly::ui::ToggleRow("武器外观入口 v2 (待接线)", &config.dfm_weapon_appearance);
+    }
+    qqly::ui::EndCard();
 }
 
 void DrawTabAim()
 {
-    if (qqly::ui::BeginCard("##card_aim_main", "主开关"))
+    if (qqly::ui::BeginCard("##card_aim_main", "主开关与模式"))
     {
-        qqly::ui::ToggleRow("陀螺仪自瞄", &config.aimbot);
-        qqly::ui::ToggleRow("自瞄曲线", &config.aim_humanized);
+        qqly::ui::ToggleRow("自瞄总开关", &config.aimbot);
+        if (config.dfm_run_mode == 0)
+        {
+            ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::Warn());
+            ImGui::TextWrapped("当前处于「0.单透线程[安全]」，自瞄输出已暂停；如需启用请在「系统」页切换触摸模式。");
+            ImGui::PopStyleColor();
+        }
+        static const char *const kTouchModes[] = {
+            "触摸", "触摸 AimV2", "陀螺仪"};
+        ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x * 0.62f, 160.0f));
+        ImGui::Combo("输出通道##aim_touch_mode", &config.touch_mode, kTouchModes, 3);
+        qqly::ui::ToggleRow("自瞄曲线 (平滑)", &config.aim_humanized);
+        qqly::ui::ToggleRow("防打空 / 掩体不锁", &config.model_miss_prevention);
+        qqly::ui::ToggleRow("预瞄开关 (待接线)", &config.aim_preaim);
+        qqly::ui::ToggleRow("按住瞄准 (待接线)", &config.aim_hold);
+    }
+    qqly::ui::EndCard();
+
+    if (qqly::ui::BeginCard("##card_aim_ext", "DFM 自瞄扩展 (待接线)"))
+    {
+        qqly::ui::ToggleRow("坐标辅助瞄准 (待接线)", &config.dfm_coord_assist);
+        qqly::ui::ToggleRow("自动扳机 (待接线)", &config.dfm_auto_trigger);
+        qqly::ui::ToggleRow("HUD 开火/跳跃按键视图探测 (待接线)", &config.dfm_hud_button_view);
+        qqly::ui::ToggleRow("开始记录调试 (待接线)", &config.aim_debug_record);
     }
     qqly::ui::EndCard();
 
@@ -814,10 +1133,10 @@ void DrawTabAim()
     }
     qqly::ui::EndCard();
 
-    if (qqly::ui::BeginCard("##card_aim_target", "目标"))
+    if (qqly::ui::BeginCard("##card_aim_target", "目标与骨骼优先级"))
     {
-        static const char *const kBoneItems[] = {"头", "胸"};
-        qqly::ui::SegmentedInt("##aim_bone", &config.aim_bone_priority, kBoneItems, 2);
+        static const char *const kBoneItems[] = {"头", "胸", "颈", "盆", "智能"};
+        qqly::ui::SegmentedInt("##aim_bone", &config.aim_bone_priority, kBoneItems, 5);
 
         static const char *const kTargetItems[] = {"准星最近", "距离最近"};
         qqly::ui::SegmentedInt("##aim_target", &config.aim_target_priority, kTargetItems, 2);
@@ -836,10 +1155,11 @@ void DrawTabAim()
     if (qqly::ui::BeginCard("##card_aim_params", "参数"))
     {
         qqly::ui::SliderRowInt("范围", &config.aim_range, 20, 500, "%d");
-        qqly::ui::SliderRowInt("速度", &config.aim_strength, 1, 100, "%d");
+        qqly::ui::SliderRowInt("平滑/速度", &config.aim_strength, 1, 100, "%d");
         qqly::ui::SliderRowFloat("子弹速度", &config.aim_bullet_speed, 1000.0f, 120000.0f, "%.0f");
         qqly::ui::SliderRowFloat("预判", &config.aim_prediction_factor, 0.1f, 5.0f, "%.2f");
         qqly::ui::SliderRowFloat("压枪", &config.aim_recoil_strength, 0.0f, 8.0f, "%.2f");
+        qqly::ui::SliderRowInt("鼠标补偿", &config.mouse_compensation, -50, 50, "%d");
     }
     qqly::ui::EndCard();
 }
@@ -851,6 +1171,13 @@ void DrawTabLoot()
         qqly::ui::ToggleRow("物资", &config.material);
         qqly::ui::ToggleRow("容器", &config.container);
         qqly::ui::ToggleRow("电脑", &config.computer);
+        qqly::ui::ToggleRow("保险箱", &config.safe_box);
+        qqly::ui::ToggleRow("航空箱", &config.air_box);
+        qqly::ui::ToggleRow("密码门", &config.password_door);
+        qqly::ui::ToggleRow("门卡 / 门卡包", &config.dfm_keycard);
+        qqly::ui::ToggleRow("物资券", &config.loot_voucher);
+        qqly::ui::ToggleRow("虚空物品 (待接线)", &config.void_item);
+        qqly::ui::ToggleRow("物资列表 (待接线)", &config.loot_list);
     }
     qqly::ui::EndCard();
 
@@ -932,6 +1259,24 @@ void DrawTabRadar()
         qqly::ui::SliderRowInt("雷达节点", &config.radar_nodes, 0, 4, "%d");
     }
     qqly::ui::EndCard();
+
+    if (qqly::ui::BeginCard("##card_radar_web", "网页雷达 / 房间共享 (待接线)"))
+    {
+        qqly::ui::ToggleRow("网页雷达 WebRadar (待接线)", &config.dfm_web_radar);
+        qqly::ui::ToggleRow("Pitch / Elevation 头 (待接线)", &config.dfm_radar_telemetry);
+        ImGui::SetItemTooltip("附加 X-DFM-Radar-View-Pitch / X-DFM-Radar-Elevation 遥测字段。");
+
+        char hostBuf[96]{};
+        std::snprintf(hostBuf, sizeof(hostBuf), "%s", config.dfm_radar_host.c_str());
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::InputText("监听地址 (--radar-host)##radar_host", hostBuf, sizeof(hostBuf)))
+            config.dfm_radar_host = hostBuf;
+        qqly::ui::SliderRowInt("雷达端口", &config.dfm_radar_port, 1024, 65535, "%d");
+
+        qqly::ui::ToggleRow("开启房间共享 (待接线)", &config.share_enabled);
+        qqly::ui::SliderRowInt("共享节点", &config.share_node, 0, 4, "%d");
+    }
+    qqly::ui::EndCard();
 }
 
 } // namespace
@@ -982,11 +1327,16 @@ bool drawBegin()
 {
     static std::uint32_t orientation = UINT32_MAX;
     screen_config();
-    if (orientation != displayInfo.orientation)
+    if (!config.dfm_lock_orientation && orientation != displayInfo.orientation)
     {
         orientation = displayInfo.orientation;
         Touch::setOrientation(static_cast<int>(displayInfo.orientation));
         g_reset_window_pos_next = true;
+    }
+    else if (orientation == UINT32_MAX)
+    {
+        orientation = displayInfo.orientation;
+        Touch::setOrientation(static_cast<int>(displayInfo.orientation));
     }
     return true;
 }
@@ -1109,8 +1459,8 @@ void Layout_tick_UI()
         if (sidebarOpen)
         {
             static const char *const kTabs[] = {
-                "总览", "解密", "人物", "自瞄", "物资", "过滤", "雷达"};
-            for (int i = 0; i < 7; ++i)
+                "总览", "系统", "解密", "人物", "自瞄", "物资", "过滤", "雷达"};
+            for (int i = 0; i < 8; ++i)
             {
                 if (qqly::ui::NavItem(kTabs[i], g_active_tab == i))
                     g_active_tab = i;
@@ -1134,12 +1484,13 @@ void Layout_tick_UI()
             switch (g_active_tab)
             {
             case 0: DrawTabOverview(fps); break;
-            case 1: DrawTabDecrypt();     break;
-            case 2: DrawTabPlayer();      break;
-            case 3: DrawTabAim();         break;
-            case 4: DrawTabLoot();        break;
-            case 5: DrawTabFilter();      break;
-            case 6: DrawTabRadar();       break;
+            case 1: DrawTabSystem();      break;
+            case 2: DrawTabDecrypt();     break;
+            case 3: DrawTabPlayer();      break;
+            case 4: DrawTabAim();         break;
+            case 5: DrawTabLoot();        break;
+            case 6: DrawTabFilter();      break;
+            case 7: DrawTabRadar();       break;
             default: DrawTabOverview(fps); break;
             }
         }
@@ -1210,13 +1561,16 @@ void DrawWatermark(ImDrawList *draw)
         stats.boneSuccess,
         DFMEspRuntime::Status());
 
-    char coord[224]{};
+    const dfm::coord::MappingDiagnostics mapDiag =
+        dfm::coord::SharedMapping().GetDiagnostics();
+    char coord[256]{};
     std::snprintf(
         coord,
         sizeof(coord),
-        "坐标 ok %d / fail %d ｜ 网格 %d 根 %d UDP %d 外部 %d 断点 %d",
+        "坐标 ok %d / fail %d ｜ 来源:%s ｜ 网格 %d 根 %d UDP %d 外部 %d 断点 %d",
         stats.coordOk,
         stats.coordFail,
+        dfm::coord::SourceName(mapDiag.currentSource),
         stats.coordMesh,
         stats.coordRoot,
         stats.coordUdp,

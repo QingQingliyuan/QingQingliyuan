@@ -141,6 +141,27 @@ bool AllFiniteNonZero(const float v[3])
     return v[0] != 0.0f || v[1] != 0.0f || v[2] != 0.0f;
 }
 
+bool IsValidWorldCoord(const float v[3])
+{
+    if (!AllFiniteNonZero(v))
+        return false;
+    if (std::fabs(v[0]) <= 1.0f &&
+        std::fabs(v[1]) <= 1.0f &&
+        std::fabs(v[2]) <= 1.0f)
+    {
+        return false;
+    }
+    if (std::fabs(v[0] - 100.0f) < 2.0f &&
+        std::fabs(v[1] - 100.0f) < 2.0f)
+    {
+        return false;
+    }
+    constexpr float kMaxWorldCoordCm = 100000.0f;
+    return std::fabs(v[0]) <= kMaxWorldCoordCm &&
+           std::fabs(v[1]) <= kMaxWorldCoordCm &&
+           std::fabs(v[2]) <= kMaxWorldCoordCm;
+}
+
 uint64_t ReadThreadCpuTicks(int32_t pid, int32_t tid)
 {
     char path[96]{};
@@ -581,7 +602,7 @@ void ProcessHit(const twt_bp_hit_item &it, uint64_t expected_pc)
     d.tag = 0;
     std::memcpy(d.vec3_b, &r.vregs[0], 12);
     std::memcpy(d.vec3_a, d.vec3_b, sizeof(d.vec3_a));
-    if (!AllFiniteNonZero(d.vec3_b))
+    if (!IsValidWorldCoord(d.vec3_b))
     {
         ++g_dropped;
         return;
@@ -963,15 +984,22 @@ bool TryReadCoordinate(uint64_t key, float &x, float &y, float &z)
     // 入口断点记录的是 x0 = FEncHandler*：
     //   ComponentToWorld(+0x210): handler +0x238
     //   FEncVector(+0x148):       handler +0x154
-    //   副本(+0x160):             handler +0x16C
+    //   副本(+0x168):             handler +0x174 / +0x16C
     //   RepMovement(+0x9C+0x18):  handler +0xC0 (Location +0xB4)
+    //   组件探查(+0x140/+0x150/+0x160 等候选偏移，仅在范围有效时采信)
     const uint64_t candidates[] = {
         key,
         key + 0x238ULL,
         key + 0x154ULL,
+        key + 0x174ULL,
         key + 0x16CULL,
         key + 0xC0ULL,
+        key + 0x140ULL,
         key + 0x148ULL,
+        key + 0x150ULL,
+        key + 0x158ULL,
+        key + 0x160ULL,
+        key + 0x168ULL,
         key + 0x210ULL,
         key + 0x220ULL,
         key + 0xB4ULL};
@@ -985,8 +1013,10 @@ bool TryReadCoordinate(uint64_t key, float &x, float &y, float &z)
                 break;
             if (s.key != cand)
                 continue;
-            const float *v = AllFiniteNonZero(s.b) ? s.b : s.a;
-            if (!AllFiniteNonZero(v))
+            const float *v = IsValidWorldCoord(s.b)
+                ? s.b
+                : (IsValidWorldCoord(s.a) ? s.a : nullptr);
+            if (v == nullptr)
                 continue;
             x = v[0];
             y = v[1];

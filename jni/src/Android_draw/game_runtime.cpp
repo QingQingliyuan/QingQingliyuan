@@ -21,7 +21,15 @@
 namespace
 {
 
-constexpr const char *kGamePackage = "com.tencent.tmgp.dfm";
+constexpr const char *kGamePackageCn = "com.tencent.tmgp.dfm";
+constexpr const char *kGamePackageGlobal = "com.proxima.dfm";
+constexpr const char *kGamePackageTw = "com.garena.game.dfm";
+constexpr const char *kGamePackageVn = "com.vng.dfm";
+constexpr const char *kGamePackageVnAlt = "com.garena.game.dfmvn";
+
+char g_activePackage[64] = "com.tencent.tmgp.dfm";
+int g_detectedRegion = 0; // 0=未识别 1=cn 2=global 3=tw 4=vn
+
 constexpr std::uintptr_t kMinGamePointer = 0x0000001000000000ULL;
 constexpr std::uintptr_t kMaxGamePointer = 0x0000FFFFFFFFFFFFULL;
 
@@ -43,19 +51,66 @@ bool IsDecimalName(const char *name)
     return true;
 }
 
-bool HasExactCmdline(pid_t pid, const char *expected)
+bool ReadProcCmdline(pid_t pid, char *out, std::size_t outSize)
 {
+    if (!out || outSize == 0)
+        return false;
     char path[64]{};
     std::snprintf(path, sizeof(path), "/proc/%d/cmdline", pid);
     FILE *file = std::fopen(path, "rb");
     if (!file)
         return false;
 
-    char command[256]{};
     const std::size_t length =
-        std::fread(command, 1, sizeof(command) - 1, file);
+        std::fread(out, 1, outSize - 1, file);
     std::fclose(file);
-    command[length] = '\0';
+    out[length] = '\0';
+    return length > 0;
+}
+
+int MatchDfmPackageRegion(const char *cmdline, int desiredRegion)
+{
+    if (!cmdline || cmdline[0] == '\0')
+        return 0;
+    const auto matchesRegion = [&](int region) -> bool {
+        switch (region)
+        {
+        case 1: return std::strcmp(cmdline, kGamePackageCn) == 0;
+        case 2: return std::strcmp(cmdline, kGamePackageGlobal) == 0;
+        case 3: return std::strcmp(cmdline, kGamePackageTw) == 0;
+        case 4: return std::strcmp(cmdline, kGamePackageVn) == 0 ||
+                       std::strcmp(cmdline, kGamePackageVnAlt) == 0;
+        default: return false;
+        }
+    };
+    if (desiredRegion >= 1 && desiredRegion <= 4)
+        return matchesRegion(desiredRegion) ? desiredRegion : 0;
+    for (int r = 1; r <= 4; ++r)
+    {
+        if (matchesRegion(r))
+            return r;
+    }
+    return 0;
+}
+
+const char *RegionPrimaryPackage(int region)
+{
+    switch (region)
+    {
+    case 2: return kGamePackageGlobal;
+    case 3: return kGamePackageTw;
+    case 4: return kGamePackageVn;
+    case 1:
+    default:
+        return kGamePackageCn;
+    }
+}
+
+bool HasExactCmdline(pid_t pid, const char *expected)
+{
+    char command[256]{};
+    if (!ReadProcCmdline(pid, command, sizeof(command)))
+        return false;
     return std::strcmp(command, expected) == 0;
 }
 
@@ -74,13 +129,20 @@ pid_t FindGameProcessWithUe4(std::uintptr_t &ue4,
     pid_t selected = 0;
     std::uintptr_t selectedUe4 = 0;
     std::uintptr_t selectedTersafe = 0;
+    int selectedRegion = 0;
+    char selectedPkg[64]{};
+    char cmdline[256]{};
+
     while (dirent *entry = ::readdir(directory))
     {
         if (!IsDecimalName(entry->d_name))
             continue;
         const pid_t candidate =
             static_cast<pid_t>(std::strtol(entry->d_name, nullptr, 10));
-        if (candidate <= 0 || !HasExactCmdline(candidate, kGamePackage))
+        if (candidate <= 0 || !ReadProcCmdline(candidate, cmdline, sizeof(cmdline)))
+            continue;
+        const int matchedRegion = MatchDfmPackageRegion(cmdline, config.dfm_region);
+        if (matchedRegion == 0)
             continue;
 
         const std::uintptr_t candidateUe4 =
@@ -95,9 +157,23 @@ pid_t FindGameProcessWithUe4(std::uintptr_t &ue4,
             selected = candidate;
             selectedUe4 = candidateUe4;
             selectedTersafe = candidateTersafe;
+            selectedRegion = matchedRegion;
+            std::snprintf(selectedPkg, sizeof(selectedPkg), "%s", cmdline);
         }
     }
     ::closedir(directory);
+
+    if (selected > 0)
+    {
+        g_detectedRegion = selectedRegion;
+        std::snprintf(g_activePackage, sizeof(g_activePackage), "%s", selectedPkg);
+    }
+    else
+    {
+        g_detectedRegion = config.dfm_region;
+        std::snprintf(g_activePackage, sizeof(g_activePackage), "%s",
+                      RegionPrimaryPackage(config.dfm_region));
+    }
 
     ue4 = selectedUe4;
     tersafe = selectedTersafe;
@@ -478,9 +554,12 @@ void init_game()
     if (pid <= 0)
     {
         /* Keep the original driver lookup as a fallback for restricted /proc. */
-        pid = driver->get_pid(kGamePackage);
+        const char *fallbackPkg = RegionPrimaryPackage(config.dfm_region);
+        pid = driver->get_pid(fallbackPkg);
         if (pid > 0)
         {
+            std::snprintf(g_activePackage, sizeof(g_activePackage), "%s", fallbackPkg);
+            g_detectedRegion = config.dfm_region != 0 ? config.dfm_region : 1;
             ue4 = driver->get_module_base_process(pid, "libUE4.so");
             tersafe =
                 driver->get_module_base_process(pid, "libtersafe.so");
@@ -491,9 +570,11 @@ void init_game()
         std::snprintf(
             g_gameStatus,
             sizeof(g_gameStatus),
-            "未找到游戏进程（%s）",
+            "未找到 DFM 进程（%s | %s）",
+            active_region_slug(),
             backend);
-        EMU_LOGW("init_game FAIL: 未找到 %s 进程 (backend=%s)", kGamePackage, backend);
+        EMU_LOGW("init_game FAIL: 无法识别当前 DFM 区服或未启动 (%s, backend=%s)",
+                 g_activePackage, backend);
         return;
     }
 
@@ -667,7 +748,7 @@ bool validate_game_target()
     if (!driver->is_process_alive(game_pid, &alive) || alive == 0)
         return false;
 
-    if (!HasExactCmdline(game_pid, kGamePackage))
+    if (!HasExactCmdline(game_pid, g_activePackage))
         return false;
 
     const uintptr_t currentUe4 =
@@ -704,6 +785,32 @@ void refresh_game_backend_status()
             sizeof(g_gameStatus),
             "游戏已连接（%s），模块不全（ESP初始化）",
             backend);
+}
+
+const char *active_region_label()
+{
+    const int r = g_detectedRegion != 0 ? g_detectedRegion : config.dfm_region;
+    switch (r)
+    {
+    case 1: return "三角洲行动国服 (DFM: China)";
+    case 2: return "三角洲行动国际 (DFM: Global)";
+    case 3: return "三角洲行动台湾 (DFM: Taiwan)";
+    case 4: return "三角洲行动越南 (DFM: Vietnam)";
+    default: return "自动识别 (DFM)";
+    }
+}
+
+const char *active_region_slug()
+{
+    const int r = g_detectedRegion != 0 ? g_detectedRegion : config.dfm_region;
+    switch (r)
+    {
+    case 1: return "dfm-cn";
+    case 2: return "dfm-global";
+    case 3: return "dfm-tw";
+    case 4: return "dfm-vn";
+    default: return "dfm-auto";
+    }
 }
 
 void DrawPlayer(ImDrawList *draw)

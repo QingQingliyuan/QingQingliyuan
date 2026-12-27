@@ -158,6 +158,46 @@ struct Config {
     bool class_filter_unknown = false;
     // 0 = 自动（TwT 优先，失败后 DFM）, 1 = 仅 TwT, 2 = 仅 DFM
     int udp_backend = 0;
+
+    // ---- QingQingliyuan DFM UI & 坐标映射移植（追加在末尾，保持旧 ini 偏移兼容） ----
+    // 运行 / 输入 / 渲染 / 区服 / 提示
+    int dfm_run_mode = 0;               // 0 单透线程[安全] / 1 内核触摸[安全] / 2 普通触摸[高危]
+    bool dfm_anti_screen_record = false;// 防录屏（SurfaceComposer skipScreenshot，启动生效）
+    bool dfm_volume_key_toggle = false; // 音量键开关菜单显示/隐藏
+    bool dfm_mirror_display = false;    // 镜像显示探测
+    bool dfm_lock_orientation = false;  // 锁定启动屏幕方向
+    int dfm_render_api = 0;             // 0 自动(Vulkan优先) / 1 Vulkan / 2 OpenGL
+    int dfm_region = 0;                 // 0 自动 / 1 国服(dfm-cn) / 2 国际(dfm-global) / 3 台服(dfm-tw) / 4 越南(dfm-vn)
+    bool dfm_show_announcement = true;  // 公告面板开关
+    bool dfm_show_channels = true;      // 正版发布频道与安全提示
+    bool dfm_update_prompt = true;      // 更新与启动配置迁移提示
+    bool dfm_overlay_hud = true;        // DFMOverlay 悬浮状态水印
+
+    // DFM 坐标映射管线
+    bool dfm_coord_mapping = true;      // 启用 DFM 坐标映射（100cm 跳变抑制 + last-good hold）
+    int dfm_coord_priority = 0;         // 0 QingQingliyuan默认 / 1 引擎世界优先 / 2 仅RepMovement / 3 仅解释器
+    bool dfm_coord_interpreter = false; // coordinate DFM interpreter 开关
+    bool dfm_jump_suppress = true;      // 100cm 跳变抑制
+    int dfm_jump_threshold_cm = 100;    // 跳变抑制阈值 (cm)
+    bool dfm_last_good_hold = true;     // 失真/断帧时保持最后有效坐标
+    int dfm_hold_max_frames = 12;       // last-good hold 最大帧数
+    bool dfm_coord_log = true;          // 输出 dfm-coordinate session/entry/execution/output/context 日志
+
+    // DFM 人物 / AI / 武器外观扩展
+    bool dfm_boss_ai_highlight = true;  // Boss / 特殊兵种 AI 识别高亮
+    bool dfm_weapon_appearance = false; // QingQingliyuan DFM 武器外观/托管入口 v2（待接线）
+
+    // DFM 自瞄 / 触发 / HUD 扩展
+    bool dfm_coord_assist = false;      // 坐标辅助瞄准（待接线）
+    bool dfm_auto_trigger = false;      // 自动扳机（待接线）
+    bool dfm_hud_button_view = false;   // HUD 开火/跳跃按键视图探测（待接线）
+
+    // DFM 物资 / 门卡 / 网页雷达
+    bool dfm_keycard = true;            // 门卡/高级门卡包显示过滤
+    bool dfm_web_radar = false;         // WebRadar 网页雷达开关（待接线）
+    std::string dfm_radar_host = "0.0.0.0"; // --radar-host 绑定地址
+    int dfm_radar_port = 8080;          // 网页雷达监听端口
+    bool dfm_radar_telemetry = true;    // X-DFM-Radar-View-Pitch / Elevation 上报（待接线）
 };
 
 extern struct Config config;
@@ -286,6 +326,45 @@ private:
         BIND_BOOL(class_filter_unknown);
         BIND_INT(udp_backend);
     BIND_BOOL(udp_kernel_allow);
+
+        BIND_BOOL(model_draw);
+        BIND_BOOL(model_miss_prevention);
+        BIND_FLOAT(aim_bullet_speed);
+        BIND_FLOAT(aim_prediction_factor);
+        BIND_FLOAT(aim_recoil_strength);
+
+        // QingQingliyuan DFM 移植字段
+        BIND_INT(dfm_run_mode);
+        BIND_BOOL(dfm_anti_screen_record);
+        BIND_BOOL(dfm_volume_key_toggle);
+        BIND_BOOL(dfm_mirror_display);
+        BIND_BOOL(dfm_lock_orientation);
+        BIND_INT(dfm_render_api);
+        BIND_INT(dfm_region);
+        BIND_BOOL(dfm_show_announcement);
+        BIND_BOOL(dfm_show_channels);
+        BIND_BOOL(dfm_update_prompt);
+        BIND_BOOL(dfm_overlay_hud);
+
+        BIND_BOOL(dfm_coord_mapping);
+        BIND_INT(dfm_coord_priority);
+        BIND_BOOL(dfm_coord_interpreter);
+        BIND_BOOL(dfm_jump_suppress);
+        BIND_INT(dfm_jump_threshold_cm);
+        BIND_BOOL(dfm_last_good_hold);
+        BIND_INT(dfm_hold_max_frames);
+        BIND_BOOL(dfm_coord_log);
+
+        BIND_BOOL(dfm_boss_ai_highlight);
+        BIND_BOOL(dfm_weapon_appearance);
+        BIND_BOOL(dfm_coord_assist);
+        BIND_BOOL(dfm_auto_trigger);
+        BIND_BOOL(dfm_hud_button_view);
+        BIND_BOOL(dfm_keycard);
+        BIND_BOOL(dfm_web_radar);
+        BIND_STRING(dfm_radar_host);
+        BIND_INT(dfm_radar_port);
+        BIND_BOOL(dfm_radar_telemetry);
     }
 
     void EnsureDirectoryExists() {
@@ -526,6 +605,28 @@ public:
         config.udp_decrypt = (config.decrypt_method == 2);
         config.emu_decrypt = (config.decrypt_method == 3);
         config.breakpoint_decrypt = (config.decrypt_method == 4);
+
+        // QingQingliyuan DFM 移植字段 clamp
+        if (config.dfm_run_mode < 0 || config.dfm_run_mode > 2)
+            config.dfm_run_mode = 0;
+        if (config.dfm_render_api < 0 || config.dfm_render_api > 2)
+            config.dfm_render_api = 0;
+        if (config.dfm_region < 0 || config.dfm_region > 4)
+            config.dfm_region = 0;
+        if (config.dfm_coord_priority < 0 || config.dfm_coord_priority > 3)
+            config.dfm_coord_priority = 0;
+        if (config.dfm_jump_threshold_cm < 10)
+            config.dfm_jump_threshold_cm = 10;
+        else if (config.dfm_jump_threshold_cm > 2000)
+            config.dfm_jump_threshold_cm = 2000;
+        if (config.dfm_hold_max_frames < 1)
+            config.dfm_hold_max_frames = 1;
+        else if (config.dfm_hold_max_frames > 120)
+            config.dfm_hold_max_frames = 120;
+        if (config.dfm_radar_port < 1024 || config.dfm_radar_port > 65535)
+            config.dfm_radar_port = 8080;
+        if (config.dfm_radar_host.empty())
+            config.dfm_radar_host = "0.0.0.0";
     }
 
     bool Delete(const std::string& file) {
