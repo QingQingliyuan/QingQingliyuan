@@ -134,9 +134,7 @@ namespace
         bool aimReady = false;
         bool visible = false;
         bool memoryFallback = false;
-        bool udpPosition = false;   // 仅位置模式（无可用骨骼旋转或 ReadBones 失败）
-        bool hasAnchor = false;     // 坐标来自 Root/RepMovement/Actor 胶囊中心，ReadBones 需锚定 Pelvis
-        bool positionCenterOrigin = false; // 仅位置模式下原点为胶囊中心（z±halfHeight），否则为脚底原点（z+2*halfHeight）
+        bool udpPosition = false;   // 位置来自 UDP 解密坐标表
         int team = 0;
         float health = 0.0f;
         float maxHealth = 0.0f;
@@ -177,65 +175,6 @@ namespace
     };
     std::unordered_map<uintptr_t, LastActorPosition> g_lastActorPositions;
 
-// v24: RepMovement 读取统计。这三个计数直接回答
-// “远端真人的坐标到底密不密”。
-uint64_t g_repAttempted = 0;
-uint64_t g_repReadOk = 0;
-uint64_t g_repEncrypted = 0;
-uint64_t g_repValid = 0;
-uint64_t g_repEncryptedSeen = 0;
-
-    // v26: [rep] 日志按 actor 去重。
-    // 旧实现是全局计数 g_repEncryptedSeen（前 8 条 + 每 256 条），而远端
-    // 真人 actor 每帧都在轮转，计数一旦跨过 8 就直接把整段静音 —— 既刷不
-    // 出问题也不给信息。改成每个 actor 只在其 Index 变化时打一行，并限制
-    // 单次统计窗口内的总行数，保证日志量可控又能看到滚动 Index。
-    struct RepCipherStamp
-    {
-        uint16_t index = 0xFFFF;
-        uint64_t hits = 0;
-        uint64_t lastMs = 0;
-    };
-    std::unordered_map<uintptr_t, RepCipherStamp> g_repCipherSeen;
-    constexpr uint64_t kRepCipherLogIntervalMs = 5000;
-    constexpr size_t kRepCipherMapLimit = 512;
-
-    uint64_t RepMonoMs()
-    {
-        using namespace std::chrono;
-        return static_cast<uint64_t>(
-            duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count());
-    }
-
-    // 返回 true 表示这一次该打日志：该 actor 首次出现密文、Index 变了、
-    // 或距上次打印超过 5 s。
-    bool ShouldLogRepCipher(uintptr_t actor, uint16_t index, uint64_t &hits)
-    {
-        const uint64_t now = RepMonoMs();
-        auto it = g_repCipherSeen.find(actor);
-        if (it == g_repCipherSeen.end())
-        {
-            if (g_repCipherSeen.size() >= kRepCipherMapLimit)
-                g_repCipherSeen.clear();
-            RepCipherStamp stamp;
-            stamp.index = index;
-            stamp.hits = 1;
-            stamp.lastMs = now;
-            g_repCipherSeen.emplace(actor, stamp);
-            hits = 1;
-            return true;
-        }
-        ++it->second.hits;
-        hits = it->second.hits;
-        const bool indexChanged = it->second.index != index;
-        const bool stale = now - it->second.lastMs >= kRepCipherLogIntervalMs;
-        if (!indexChanged && !stale)
-            return false;
-        it->second.index = index;
-        it->second.lastMs = now;
-        return true;
-    }
-
     float CandidateDistance(const Vector3 &a, const Vector3 &b)
     {
         const float dx = a.x - b.x;
@@ -246,115 +185,22 @@ uint64_t g_repEncryptedSeen = 0;
 
     bool IsPlausibleDecryptedPosition(const Vector3 &position)
     {
-        if (!qingqingliyuan::babao::IsValidCoordinate(
-                {position.x, position.y, position.z}))
-            return false;
-        // v24: 拒掉“单一标量被当三元组读”的坐标。
-        // 真机日志里三个不同 actor 落在同一条直线上：
-        //   (-299.47,  299.47, -1105.47)   y == -x, z - x == -806
-        //   (-437.13,  437.13, -1243.13)
-        //   (-313.96,  313.96, -1119.96)
-        // 世界坐标不可能这样。这是步长/偏移错读的特征，
-        // 当坐标用会把所有实体投到同一个点。
-        const float ax = std::fabs(position.x);
-        const float ay = std::fabs(position.y);
-        if (ax > 1.0f && ay > 1.0f)
-        {
-            const float sum = std::fabs(position.x + position.y);
-            const float scale = std::max(ax, ay);
-            if (sum <= scale * 0.002f)
-                return false;  // y ≈ -x
-        }
-        return true;
+        return qingqingliyuan::babao::IsValidCoordinate(
+            {position.x, position.y, position.z});
     }
 
-    // v36: 普通坐标解密的密文门禁。
-    // USceneComponent 的三处坐标副本各自带一个 FEncHandler：
-    //   +0x220 ComponentToWorld.Translation -> handler +0x238
-    //   +0x148 FEncVector                   -> handler +0x154
-    //   +0x160 副本                         -> handler +0x16C
-    // uint16 Index == 0xFFFF 才是明文。以前只有 RepMovement 看了 Index，
-    // mesh/root 完全没看，密文三个 float 被当世界坐标直接送进 W2S，
-    // 表现就是「框有、位置全对不上或全挤在地图中心」。
-    // 单个站点读到非 0xFFFF 有可能只是那 2 字节不是 handler，
-    // 所以要求至少 2 个站点同时命中才判定密文。
-    // 判据必须是完整 FEncHandler（4 字节），而不是「低 16 位不是 0xFFFF」。
-    // 实测 component dump（emu_component 0x714C584720）：
-    //   +0x154 = 66 00 01 07 -> Index=0x0066 bEncrypted=1 flags=0x07  (真 handler)
-    //   +0x238 = 04 00 01 0F -> Index=0x0004 bEncrypted=1 flags=0x0F  (真 handler)
-    //   +0x16C = EC 44 31 43 -> 不是 handler（落在坐标尾巴上）
-    // 只看 Index != 0xFFFF 会让 +0x16C 恒真，明文组件被误判成密文后
-    // 整帧坐标被丢干净，表现成「开了坐标解密反而一个框都没有」。
-    // 现在要求 Index != 0xFFFF 且 bEncrypted == 1，两处同时命中才算密文。
-    int CountEncryptedSites(uintptr_t component)
-    {
-        // 回退到早期“绘制正常”版本的取点行为：breakpoint 模式下不启用 v36 密文门禁，
-        // 允许 mesh/root/RepMovement 的原始平移直接参与绘制（目标可能挤在一起，
-        // 但不会因为门禁把整帧目标都丢掉）。
-        if (config.breakpoint_decrypt)
-            return 0;
-        if (!driver || !IsPointer(component))
-            return 0;
-        struct EncHandlerBytes
-        {
-            uint16_t index;
-            int8_t bEncrypted;
-            uint8_t flags;
-        };
-        static_assert(sizeof(EncHandlerBytes) == 4, "FEncHandler 必须是 4 字节");
-        static constexpr uintptr_t kHandlerOffsets[] = {0x238, 0x154, 0x16C};
-        int hits = 0;
-        for (uintptr_t offset : kHandlerOffsets)
-        {
-            EncHandlerBytes handler{};
-            if (!driver->read(component + offset, &handler, sizeof(handler)))
-                continue;
-            if (handler.index != 0xFFFF && handler.bEncrypted == 1)
-                ++hits;
-        }
-        return hits;
-    }
-
-    // 每个 component 30 s 最多一行：密文 component 会让整帧框全错位，
-    // 日志里必须能看出是哪个组件被判成密文，否则无从排查。
-    std::unordered_map<uintptr_t, uint64_t> g_componentCipherSeen;
-    void MaybeLogComponentCipher(uintptr_t actor, uintptr_t component, const char *tag)
-    {
-        constexpr uint64_t kIntervalMs = 30000;
-        constexpr size_t kLimit = 256;
-        const uint64_t now = RepMonoMs();
-        auto it = g_componentCipherSeen.find(component);
-        if (it != g_componentCipherSeen.end())
-        {
-            if (now - it->second < kIntervalMs)
-                return;
-            it->second = now;
-        }
-        else
-        {
-            if (g_componentCipherSeen.size() >= kLimit)
-                g_componentCipherSeen.clear();
-            g_componentCipherSeen.emplace(component, now);
-        }
-        std::printf("[enc] %s actor=0x%llX component=0x%llX FEncHandler 命中 2+ 处"
-                    "（bEncrypted=1，密文；已从普通坐标解密剔除）\n",
-                    tag,
-                    static_cast<unsigned long long>(actor),
-                    static_cast<unsigned long long>(component));
-    }
-
-    // v26「坐标解密」= 候选矩阵挑选（A/B 已删）：
-    //   1) RepMovement / Mesh / Root 三个候选；
-    //   2) 有历史位置时按时间连续性选，没有历史时按离相机最近选；
-    //   3) RepMovement 最低惩罚（远端真人权威坐标），Mesh/Root 加惩罚。
+    // 「坐标解密」= 候选矩阵挑选：
+    //   1) A(+0x168) / B(+0x220) / Mesh / Root 全部作为候选；
+    //   2) 不再强制要求 A 的状态位合法（加密账号的状态位可能被改写）；
+    //   3) 有历史位置时按时间连续性选，没有历史时按离相机最近选；
+    //   4) A/B 优先，Mesh/Root 加惩罚，避免骨骼矩阵把点甩飞。
     bool PickDecryptedCandidate(
         uintptr_t actor,
+        const qingqingliyuan::babao::EntitySnapshot &snapshot,
         bool meshValid,
         const Vector3 &meshPosition,
         bool rootValid,
         const Vector3 &rootPosition,
-        bool repValid,
-        const Vector3 &repPosition,
         const Vector3 &observer,
         Vector3 &out,
         QingQingliyuanCoordinates::Source &source)
@@ -365,19 +211,24 @@ uint64_t g_repEncryptedSeen = 0;
             QingQingliyuanCoordinates::Source source = QingQingliyuanCoordinates::Source::None;
             float penalty = 0.0f;
         };
-        Candidate candidates[5]{};
+        Candidate candidates[4]{};
         size_t count = 0;
         const auto addCandidate =
             [&](const Vector3 &position, QingQingliyuanCoordinates::Source kind, float penalty)
         {
-            if (count >= 5 || !IsPlausibleDecryptedPosition(position))
+            if (count >= 4 || !IsPlausibleDecryptedPosition(position))
                 return;
             candidates[count++] = {position, kind, penalty};
         };
-        // v24: RepMovement 是远端真人玩家的权威坐标来源，
-        // ComponentToWorld 对他们不成立。给最低惩罚（负值）。
-        if (repValid)
-            addCandidate(repPosition, QingQingliyuanCoordinates::Source::RepMovement, -1000.0f);
+        if (snapshot.candidateARead)
+            addCandidate({snapshot.candidateA.x, snapshot.candidateA.y,
+                          snapshot.candidateA.z},
+                         QingQingliyuanCoordinates::Source::CandidateA, 0.0f);
+        if (snapshot.candidateBRead)
+            addCandidate(Vector3{snapshot.candidateB.x,
+                                 snapshot.candidateB.y,
+                                 snapshot.candidateB.z},
+                         QingQingliyuanCoordinates::Source::CandidateB, 0.0f);
         if (meshValid)
             addCandidate(meshPosition, QingQingliyuanCoordinates::Source::Mesh, 5000.0f);
         if (rootValid)
@@ -479,8 +330,6 @@ uint64_t g_repEncryptedSeen = 0;
     {
         bool memoryFallback = false;
         bool udp = false;
-        bool hasAnchor = false;
-        bool positionCenterOrigin = false;
         float capsuleHalfHeight = kDefaultCapsuleHalfHeightCm;
     };
 
@@ -1020,74 +869,6 @@ uint64_t g_repEncryptedSeen = 0;
         }
     }
 
-    float ReadCapsuleHalfHeight(uintptr_t actor)
-    {
-        if (!driver || !IsPointer(actor))
-            return kDefaultCapsuleHalfHeightCm;
-        const uintptr_t capsule =
-            driver->read<uintptr_t>(
-                actor + Offset::Character::CapsuleComponent);
-        if (IsPointer(capsule))
-        {
-            const float liveHalfHeight =
-                driver->read<float>(
-                    capsule + Offset::CapsuleComp::HalfHeight);
-            if (std::isfinite(liveHalfHeight) &&
-                liveHalfHeight >= 20.0f &&
-                liveHalfHeight <= 150.0f)
-            {
-                return liveHalfHeight;
-            }
-        }
-        return kDefaultCapsuleHalfHeightCm;
-    }
-
-    // FEncTransform(+0x210) 中 Rotation(+0x00) 与 Scale3D(+0x1C) 未加密；
-    // 当只有位置被解密（BP/Emu）时尝试提取 Mesh 旋转与缩放，以便正确还原骨骼。
-    bool TryPopulateMeshBasis(uintptr_t mesh, FTransform &component)
-    {
-        if (!driver || !IsPointer(mesh))
-            return false;
-        FTransform meshTf{};
-        if (!driver->read(mesh + Offset::Mesh::Transform, &meshTf, sizeof(meshTf)))
-            return false;
-        if (!IsFiniteTransformBasis(meshTf))
-            return false;
-        Quat normalized = meshTf.Rotation;
-        if (!NormalizeQuaternion(normalized) || !IsPlausibleScale(meshTf.Scale3D))
-            return false;
-        component.Rotation = normalized;
-        component.Scale3D = meshTf.Scale3D;
-        return true;
-    }
-
-    void ApplyExternalDecryptedTransform(
-        uintptr_t actor,
-        uintptr_t mesh,
-        const Vector3 &pos,
-        bool matchedMesh,
-        bool centerOrigin,
-        FTransform &component,
-        PlayerTransformResult &result)
-    {
-        component = {};
-        const bool basisOk = TryPopulateMeshBasis(mesh, component);
-        if (!basisOk)
-        {
-            component.Rotation.w = 1.0f;
-            component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
-        }
-        component.Translation = Vector3{
-            pos.x,
-            pos.y,
-            pos.z + static_cast<float>(config.coordinate_compensation)};
-        result.capsuleHalfHeight = ReadCapsuleHalfHeight(actor);
-        result.memoryFallback = true;
-        result.udp = !basisOk;
-        result.hasAnchor = basisOk && !matchedMesh;
-        result.positionCenterOrigin = result.udp && centerOrigin;
-    }
-
     bool ReadPlayerTransform(
         uintptr_t actor,
         uintptr_t mesh,
@@ -1102,31 +883,32 @@ uint64_t g_repEncryptedSeen = 0;
         ++g_coordinateDiagnostics.sampled;
         CountUnpackSample();
 
-        std::uint64_t rawComponent = 0;
+        qingqingliyuan::babao::EntitySnapshot snapshot{};
         const bool rootPointerRead = driver->read(
             actor + Offset::Actor::RootComponent,
-            &rawComponent, sizeof(rawComponent));
+            &snapshot.rawComponent, sizeof(snapshot.rawComponent));
         const uintptr_t root = static_cast<uintptr_t>(
-            qingqingliyuan::babao::ClearPointerTag(rawComponent));
+            qingqingliyuan::babao::ClearPointerTag(snapshot.rawComponent));
         const bool rootPointerValid = rootPointerRead &&
             qingqingliyuan::babao::IsValidComponent(root);
 
         // 外部模拟解密（Unicorn）：按 RootComponent 查坐标环。
-        // 优先从 FEncTransform(+0x210) 填充未加密的 Rotation/Scale3D；不可用时退回「仅位置」模式。
+        // 这条链路只有位置，没有骨骼旋转，所以按「仅位置」模式绘制。
         if (config.emu_decrypt && rootPointerValid)
         {
             emu::SetComponentHint(root);
             float ex = 0.0f, ey = 0.0f, ez = 0.0f;
             if (emu::TryReadCoordinate(root, ex, ey, ez))
             {
-                ApplyExternalDecryptedTransform(
-                    actor,
-                    mesh,
-                    Vector3{ex, ey, ez},
-                    false,
-                    true,
-                    component,
-                    result);
+                component = {};
+                component.Rotation.w = 1.0f;
+                component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
+                component.Translation = Vector3{
+                    ex,
+                    ey,
+                    ez + static_cast<float>(config.coordinate_compensation)};
+                result.memoryFallback = true;
+                result.udp = true;
                 ++g_espStats.coordOk;
                 ++g_espStats.coordEmu;
                 ++g_coordinateDiagnostics.succeeded;
@@ -1140,15 +922,12 @@ uint64_t g_repEncryptedSeen = 0;
             }
         }
 
-        // v40: 断点解密（decrypt_method==4）：查命中表。
-        // 原模块的键是 ptr（FEncHandler*）；这里依次试 RootComponent、actor、mesh。
-        // 优先读取 Mesh FEncTransform 中未加密的 Rotation/Scale3D；不可用时按「仅位置」模式绘制。
-        if (config.breakpoint_decrypt)
+        // v40 断点解密：沿用最新版采样表，命中后把真实坐标交给 V14 的绘制链。
+        if (config.breakpoint_decrypt && rootPointerValid)
         {
             float bx = 0.0f, by = 0.0f, bz = 0.0f;
             bool matchedMesh = false;
-            bool hit = rootPointerValid &&
-                QingQingliyuanBreakpointDecrypt::TryReadCoordinate(root, bx, by, bz);
+            bool hit = QingQingliyuanBreakpointDecrypt::TryReadCoordinate(root, bx, by, bz);
             if (!hit && actor != 0 && actor != root)
                 hit = QingQingliyuanBreakpointDecrypt::TryReadCoordinate(actor, bx, by, bz);
             if (!hit && mesh != 0 && mesh != root && mesh != actor)
@@ -1158,20 +937,21 @@ uint64_t g_repEncryptedSeen = 0;
             }
             if (hit)
             {
-                ApplyExternalDecryptedTransform(
-                    actor,
-                    mesh,
-                    Vector3{bx, by, bz},
-                    matchedMesh,
-                    !matchedMesh,
-                    component,
-                    result);
+                component = {};
+                component.Rotation.w = 1.0f;
+                component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
+                component.Translation = Vector3{
+                    bx,
+                    by,
+                    bz + static_cast<float>(config.coordinate_compensation)};
+                result.memoryFallback = true;
+                result.udp = true;
                 ++g_espStats.coordOk;
                 ++g_espStats.coordBp;
                 ++g_coordinateDiagnostics.succeeded;
                 CountUnpackCoordinate();
                 g_coordinateDiagnostics.lastSource =
-                    QingQingliyuanCoordinates::Source::Breakpoint;
+                    QingQingliyuanCoordinates::Source::None;
                 g_coordinateDiagnostics.lastX = bx;
                 g_coordinateDiagnostics.lastY = by;
                 g_coordinateDiagnostics.lastZ = bz;
@@ -1195,11 +975,8 @@ uint64_t g_repEncryptedSeen = 0;
                     ux,
                     uy,
                     uz + static_cast<float>(config.coordinate_compensation)};
-                result.capsuleHalfHeight = ReadCapsuleHalfHeight(actor);
                 result.memoryFallback = true;
                 result.udp = true;
-                result.hasAnchor = false;
-                result.positionCenterOrigin = false;
                 ++g_espStats.coordOk;
                 ++g_espStats.coordUdp;
                 ++g_coordinateDiagnostics.succeeded;
@@ -1237,13 +1014,8 @@ uint64_t g_repEncryptedSeen = 0;
             meshTransformOk = false;
         // v14：世界坐标只看平移是否合理。四元数/缩放被改写时 basis 会失败，
         // 但 Translation 仍然是引擎算好的世界坐标，不该跟着一起丢。
-        // v36: 但密文必须丢 —— 先看 FEncHandler，再看平移。
-        const int meshCipherSites = meshReadOk ? CountEncryptedSites(mesh) : 0;
-        const bool meshCipher = meshCipherSites >= 2;
-        if (meshCipher)
-            MaybeLogComponentCipher(actor, mesh, "mesh");
         const bool meshTranslationOk =
-            meshReadOk && !meshCipher && IsWorldVector(component.Translation);
+            meshReadOk && IsWorldVector(component.Translation);
         const bool meshPositionOk = meshTransformOk && meshTranslationOk;
         g_coordinateDiagnostics.mesh.valid += meshPositionOk;
         if (meshTranslationOk)
@@ -1266,17 +1038,12 @@ uint64_t g_repEncryptedSeen = 0;
             driver->read(root + Offset::Component::Transform,
                 &rootTransform, sizeof(rootTransform));
         g_coordinateDiagnostics.root.readOk += rootReadOk;
-        // v36: root 侧同样的密文门禁（声明必须在 rootReadOk 之后）。
-        const int rootCipherSites = rootReadOk ? CountEncryptedSites(root) : 0;
-        const bool rootCipher = rootCipherSites >= 2;
-        if (rootCipher)
-            MaybeLogComponentCipher(actor, root, "root");
         const bool rootTransformBasisOk =
             rootReadOk &&
             IsFiniteTransformBasis(rootTransform);
 
         const bool rootTranslationOk =
-            rootReadOk && !rootCipher && IsWorldVector(rootTransform.Translation);
+            rootReadOk && IsWorldVector(rootTransform.Translation);
         const bool rootTransformPositionOk =
             rootTransformBasisOk &&
             rootTranslationOk;
@@ -1285,58 +1052,59 @@ uint64_t g_repEncryptedSeen = 0;
             ++g_espStats.coordRootValid;
 
         const auto mode = static_cast<QingQingliyuanCoordinates::Mode>(
-            std::clamp(config.coordinate_mode, 0, 2));
-        // v24: 远端真人玩家的坐标在 AActor::ReplicatedMovement(0x9C) 里的
-        // FRepMovement::Location(0x18)，带自己的 FEncHandler(+0xC)。
-        // 旧代码从来没读过它，所以远端玩家只能靠 ComponentToWorld
-        // —— 而那一块对远端是陈旧值或密文，画出来就挤在地图中间。
-        Vector3 repPosition{};
-        bool repValid = false;
-        bool repEncrypted = false;
-        uint16_t repIndex = 0xFFFF;
-        if (IsPointer(actor))
+            std::clamp(config.coordinate_mode, 0, 4));
+        const bool readA = mode == QingQingliyuanCoordinates::Mode::Automatic ||
+            mode == QingQingliyuanCoordinates::Mode::CandidateA;
+        const bool readB = mode == QingQingliyuanCoordinates::Mode::Automatic ||
+            mode == QingQingliyuanCoordinates::Mode::CandidateB;
+        if (rootPointerValid && readA)
         {
-            const bool repIndexOk = driver->read(
-                actor + Offset::RepMovement::LocationHandlerAbs,
-                &repIndex, sizeof(repIndex));
-            const bool repPosOk = driver->read(
-                actor + Offset::RepMovement::LocationAbs,
-                &repPosition, sizeof(repPosition));
-            repEncrypted = repIndexOk && repIndex != 0xFFFF;
-            // 密文就不能当坐标用；交给后续解密链路。
-            repValid = repPosOk && !repEncrypted &&
-                IsWorldVector(repPosition);
-            ++g_repAttempted;
-            g_repReadOk += repPosOk;
-            g_repEncrypted += repEncrypted;
-            g_repValid += repValid;
-            if (repEncrypted)
+            ++g_coordinateDiagnostics.candidateA.attempted;
+            snapshot.candidateARead = driver->read(
+                root + Offset::Component::Position,
+                &snapshot.candidateA, sizeof(snapshot.candidateA));
+            g_coordinateDiagnostics.candidateA.readOk += snapshot.candidateARead;
+        }
+        const bool candidateAValid = snapshot.candidateARead &&
+            qingqingliyuan::babao::IsCandidateAStatusValid(snapshot.candidateA) &&
+            qingqingliyuan::babao::IsValidCoordinate(
+                {snapshot.candidateA.x, snapshot.candidateA.y, snapshot.candidateA.z});
+        g_coordinateDiagnostics.candidateA.valid += candidateAValid;
+        // v14：Automatic 也总是读 B。B 是世界坐标，A 只是相对坐标；
+        // 只读 A 会拿到「合法但偏移」的值，方框就会整体偏。
+        if (rootPointerValid && readB)
+        {
+            ++g_coordinateDiagnostics.candidateB.attempted;
+            snapshot.candidateBRead = driver->read(
+                root + Offset::Component::Position2,
+                &snapshot.candidateB, sizeof(snapshot.candidateB));
+            g_coordinateDiagnostics.candidateB.readOk += snapshot.candidateBRead;
+        }
+        const bool candidateBValid = snapshot.candidateBRead &&
+            qingqingliyuan::babao::IsValidCoordinate(snapshot.candidateB);
+        g_coordinateDiagnostics.candidateB.valid += candidateBValid;
+        // A/B 都读到且差值 >1m：说明 A 确实被改写/加密。只统计，不参与选择。
+        if (candidateAValid && candidateBValid)
+        {
+            const float dx = snapshot.candidateA.x - snapshot.candidateB.x;
+            const float dy = snapshot.candidateA.y - snapshot.candidateB.y;
+            const float dz = snapshot.candidateA.z - snapshot.candidateB.z;
+            const float deltaCm = std::sqrt(dx * dx + dy * dy + dz * dz);
+            if (deltaCm > 100.0f)
             {
-                // 这是关键事实：远端真人的 EncHandler 不是 0xFFFF。
-                ++g_repEncryptedSeen;
-                uint64_t repHits = 0;
-                if (ShouldLogRepCipher(actor, repIndex, repHits))
-                {
-                    std::printf("[rep] actor=0x%llX Index=0x%04X "
-                                "raw=(%.1f,%.1f,%.1f) 密文 (hits=%llu)\n",
-                                static_cast<unsigned long long>(actor),
-                                static_cast<unsigned>(repIndex),
-                                repPosition.x, repPosition.y, repPosition.z,
-                                static_cast<unsigned long long>(repHits));
-                }
+                ++g_espStats.coordAbMismatch;
+                if (deltaCm > g_espStats.coordAbMaxCm)
+                    g_espStats.coordAbMaxCm = deltaCm;
             }
         }
 
         QingQingliyuanCoordinates::SelectionInput input{};
+        input.snapshot = snapshot;
         input.observer = {observer.x, observer.y, observer.z};
         input.meshPosition = {component.Translation.x, component.Translation.y, component.Translation.z};
         input.rootPosition = {rootTransform.Translation.x, rootTransform.Translation.y, rootTransform.Translation.z};
         input.meshValid = meshTranslationOk;
         input.rootValid = rootTranslationOk;
-        // v24: 远端真人玩家的坐标走 RepMovement。
-        // repValid 已在上面按 EncHandler 过滤过密文。
-        input.repMovementValid = repValid;
-        input.repMovement = {repPosition.x, repPosition.y, repPosition.z};
         // Original mode preserves the legacy relative-location fallback.
         if (mode == QingQingliyuanCoordinates::Mode::Original && !input.rootValid && rootPointerValid)
         {
@@ -1360,12 +1128,11 @@ uint64_t g_repEncryptedSeen = 0;
                 QingQingliyuanCoordinates::Source::None;
             if (PickDecryptedCandidate(
                     actor,
+                    snapshot,
                     meshPositionOk,
                     component.Translation,
                     rootTransformPositionOk,
                     rootTransform.Translation,
-                    repValid,
-                    repPosition,
                     observer,
                     decrypted,
                     decryptedSource))
@@ -1378,7 +1145,21 @@ uint64_t g_repEncryptedSeen = 0;
         if (!selected.valid)
             selected = QingQingliyuanCoordinates::Select(input, mode);
 
-        result.capsuleHalfHeight = ReadCapsuleHalfHeight(actor);
+        const uintptr_t capsule =
+            driver->read<uintptr_t>(
+                actor + Offset::Character::CapsuleComponent);
+        if (IsPointer(capsule))
+        {
+            const float liveHalfHeight =
+                driver->read<float>(
+                    capsule + Offset::CapsuleComp::HalfHeight);
+            if (std::isfinite(liveHalfHeight) &&
+                liveHalfHeight >= 20.0f &&
+                liveHalfHeight <= 150.0f)
+            {
+                result.capsuleHalfHeight = liveHalfHeight;
+            }
+        }
 
         if (!selected.valid)
         {
@@ -1390,17 +1171,12 @@ uint64_t g_repEncryptedSeen = 0;
                 if (qingqingliyuan::udp::SharedCoordinates().Lookup(
                         actor, ux, uy, uz, &matched))
                 {
-                    component = {};
-                    component.Rotation.w = 1.0f;
-                    component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
                     component.Translation = Vector3{
                         ux,
                         uy,
                         uz + static_cast<float>(config.coordinate_compensation)};
                     result.memoryFallback = true;
                     result.udp = true;
-                    result.hasAnchor = false;
-                    result.positionCenterOrigin = false;
                     ++g_espStats.coordOk;
                     ++g_espStats.coordUdp;
                     ++g_coordinateDiagnostics.succeeded;
@@ -1416,7 +1192,11 @@ uint64_t g_repEncryptedSeen = 0;
                 }
             }
             ++g_espStats.coordFail;
-            if (!rootPointerValid)
+            if ((snapshot.candidateARead &&
+                 !qingqingliyuan::babao::IsCandidateAStatusValid(snapshot.candidateA)) ||
+                (snapshot.candidateBRead &&
+                 !qingqingliyuan::babao::IsValidCoordinate(snapshot.candidateB)) ||
+                !rootPointerValid)
             {
                 ++g_espStats.coordSuspect;
             }
@@ -1437,11 +1217,8 @@ uint64_t g_repEncryptedSeen = 0;
                 400.0f);
         }
         result.memoryFallback = selected.source != QingQingliyuanCoordinates::Source::Mesh;
-        // 没有可信 Mesh 旋转时一律进入仅位置模式，禁止再用默认 Rotation.w=1 推算骨骼。
-        result.udp = !meshTransformOk;
-        result.hasAnchor = meshTransformOk &&
-            selected.source != QingQingliyuanCoordinates::Source::Mesh;
-        result.positionCenterOrigin = result.udp &&
+        // 没有可信 Mesh 旋转时一律只画位置，避免用单位矩阵解骨骼画飞。
+        result.udp = !meshTransformOk &&
             selected.source != QingQingliyuanCoordinates::Source::Mesh;
         g_lastActorPositions[actor] = {
             Vector3{selected.position.x, selected.position.y, selected.position.z},
@@ -1449,6 +1226,8 @@ uint64_t g_repEncryptedSeen = 0;
         ++g_espStats.coordOk;
         switch (selected.source)
         {
+        case QingQingliyuanCoordinates::Source::CandidateA: ++g_espStats.coordA; break;
+        case QingQingliyuanCoordinates::Source::CandidateB: ++g_espStats.coordB; break;
         case QingQingliyuanCoordinates::Source::Mesh: ++g_espStats.coordMesh; break;
         case QingQingliyuanCoordinates::Source::Root: ++g_espStats.coordRoot; break;
         default: break;
@@ -1461,6 +1240,8 @@ uint64_t g_repEncryptedSeen = 0;
         g_coordinateDiagnostics.lastZ = selected.position.z;
         switch (selected.source)
         {
+        case QingQingliyuanCoordinates::Source::CandidateA: ++g_coordinateDiagnostics.candidateA.selected; break;
+        case QingQingliyuanCoordinates::Source::CandidateB: ++g_coordinateDiagnostics.candidateB.selected; break;
         case QingQingliyuanCoordinates::Source::Mesh: ++g_coordinateDiagnostics.mesh.selected; break;
         case QingQingliyuanCoordinates::Source::Root: ++g_coordinateDiagnostics.root.selected; break;
         default: break;
@@ -1711,31 +1492,19 @@ uint64_t g_repEncryptedSeen = 0;
         // 拿 Mesh 骨骼矩阵去解算会把点甩到天边，所以 UDP 路径直接用解出的
         // 坐标当锚点，构造一个最小可见点集（头/脚），方框、雷达、屏上点
         // 和距离都落在人身上。
-        auto populatePositionOnly = [&](const Vector3 &anchor)
+        if (player.udpPosition)
         {
+            const Vector3 anchor = component.Translation;
+            player.bones.world[Pelvis] = anchor;
+            player.bones.world[Head] = Vector3{
+                anchor.x,
+                anchor.y,
+                anchor.z + player.capsuleHalfHeight * 2.0f};
             for (size_t slot = 0; slot < BoneSlotCount; ++slot)
+            {
+                if (slot == Pelvis || slot == Head)
+                    continue;
                 player.bones.world[slot] = anchor;
-            if (player.positionCenterOrigin)
-            {
-                player.bones.world[Head] = Vector3{
-                    anchor.x,
-                    anchor.y,
-                    anchor.z + player.capsuleHalfHeight};
-                const Vector3 feetWorld{
-                    anchor.x,
-                    anchor.y,
-                    anchor.z - player.capsuleHalfHeight};
-                player.bones.world[LeftFoot] = feetWorld;
-                player.bones.world[RightFoot] = feetWorld;
-            }
-            else
-            {
-                player.bones.world[Head] = Vector3{
-                    anchor.x,
-                    anchor.y,
-                    anchor.z + player.capsuleHalfHeight * 2.0f};
-                player.bones.world[LeftFoot] = anchor;
-                player.bones.world[RightFoot] = anchor;
             }
             for (size_t slot = 0; slot < BoneSlotCount; ++slot)
             {
@@ -1745,32 +1514,15 @@ uint64_t g_repEncryptedSeen = 0;
                 player.bones.depth[slot] = projected.depth;
             }
             player.position = player.bones.world[Head];
-        };
-
-        if (player.udpPosition)
-        {
-            populatePositionOnly(component.Translation);
         }
         else if (!ReadBones(
                      player.mesh,
                      component,
                      frame.projection,
                      player.bones,
-                     player.position,
-                     player.hasAnchor ? &component.Translation : nullptr))
+                     player.position))
         {
-            // 若骨骼数组不可读（例如远距/遮挡裁剪），但坐标本身来自已校验解密源，
-            // 回退到仅位置模式，避免整个人消失。
-            if (player.memoryFallback || config.breakpoint_decrypt || config.emu_decrypt)
-            {
-                player.udpPosition = true;
-                player.positionCenterOrigin = player.hasAnchor || player.positionCenterOrigin;
-                populatePositionOnly(component.Translation);
-            }
-            else
-            {
-                return false;
-            }
+            return false;
         }
 
         player.bones.blocked.fill(true);
@@ -1908,20 +1660,13 @@ uint64_t g_repEncryptedSeen = 0;
             !player.isBot &&
             !player.weapon.empty())
         {
-            const float weaponY = player.udpPosition
-                ? ((player.positionCenterOrigin
-                        ? player.bones.screen[LeftFoot].y
-                        : player.bones.screen[Pelvis].y) +
-                   8.0f)
-                : (player.bones.screen[Pelvis].y +
-                   PlayerSpan(player, 1.4f) +
-                   4.0f);
-            const float weaponX = player.udpPosition
-                ? player.bones.screen[Head].x
-                : player.bones.screen[Pelvis].x;
             DrawCenteredText(
                 draw,
-                ImVec2(weaponX, weaponY),
+                ImVec2(
+                    player.bones.screen[Pelvis].x,
+                    player.bones.screen[Pelvis].y +
+                        PlayerSpan(player, 1.4f) +
+                        4.0f),
                 player.weapon);
         }
     }
@@ -2009,31 +1754,11 @@ uint64_t g_repEncryptedSeen = 0;
         if (player.maxHealth <= 0.0f)
             return;
 
-        float x = 0.0f;
-        float y = 0.0f;
-        float height = 0.0f;
-        if (player.udpPosition)
-        {
-            const ImVec2 &head = player.bones.screen[Head];
-            const ImVec2 &feet = player.positionCenterOrigin
-                ? player.bones.screen[LeftFoot]
-                : player.bones.screen[Pelvis];
-            const float topY = std::min(head.y, feet.y) - 4.0f;
-            const float bottomY = std::max(head.y, feet.y) + 4.0f;
-            height = std::max(bottomY - topY, 12.0f);
-            const float halfWidth = std::max(height * 0.30f, 6.0f);
-            const float centerX = (head.x + feet.x) * 0.5f;
-            x = centerX - halfWidth - 9.0f;
-            y = topY;
-        }
-        else
-        {
-            const float span = PlayerSpan(player, 1.3f);
-            height = span * 2.0f;
-            const ImVec2 &feet = player.bones.screen[Pelvis];
-            x = feet.x - span * 0.65f - 9.0f;
-            y = feet.y - span;
-        }
+        float span = PlayerSpan(player, 1.3f);
+        float height = span * 2.0f;
+        const ImVec2 &feet = player.bones.screen[Pelvis];
+        float x = feet.x - span * 0.65f - 9.0f;
+        float y = feet.y - span;
 
         draw->AddRectFilled(
             ImVec2(x, y),
@@ -2054,50 +1779,21 @@ uint64_t g_repEncryptedSeen = 0;
 
     void DrawOffscreenArrow(
         ImDrawList *draw,
-        const FrameContext &frame,
         const PlayerData &player)
     {
-        // Project() 在目标位于相机后方 (forward < 1) 时会写死 (-100000, -100000)，
-        // 因此不能用 positionScreen - center 算方向（否则所有身后目标全指向左上角）。
-        // 直接把相对相机的世界向量投影到相机 right / up 平面，实现 360° 准确指示。
-        const float centerX = abs_ScreenX * 0.5f;
-        const float centerY = abs_ScreenY * 0.5f;
-        const Vector3 delta(
-            player.position.x - frame.projection.camera.x,
-            player.position.y - frame.projection.camera.y,
-            player.position.z - frame.projection.camera.z);
-        const float right =
-            delta.x * frame.projection.right.x +
-            delta.y * frame.projection.right.y +
-            delta.z * frame.projection.right.z;
-        const float up =
-            delta.x * frame.projection.up.x +
-            delta.y * frame.projection.up.y +
-            delta.z * frame.projection.up.z;
-        const float fx = frame.projection.focalX > 1.0f ? frame.projection.focalX : 1.0f;
-        const float fy = frame.projection.focalY > 1.0f ? frame.projection.focalY : 1.0f;
-        float dx = right * fx;
-        float dy = -up * fy;
+        float centerX = abs_ScreenX * 0.5f;
+        float centerY = abs_ScreenY * 0.5f;
+        float dx = player.positionScreen.screen.x - centerX;
+        float dy = player.positionScreen.screen.y - centerY;
         float length = std::sqrt(dx * dx + dy * dy);
-        if (length < 1e-3f)
-        {
-            const float forward =
-                delta.x * frame.projection.forward.x +
-                delta.y * frame.projection.forward.y +
-                delta.z * frame.projection.forward.z;
-            if (forward >= 0.0f)
-                return;
-            // 正后方时指向下边缘提示回头
-            dx = 0.0f;
-            dy = 1.0f;
-            length = 1.0f;
-        }
+        if (length < 1.0f)
+            return;
 
         dx /= length;
         dy /= length;
         float edgeDistance = 1000000000.0f;
 
-        if (std::fabs(dx) > 1e-5f)
+        if (dx != 0.0f)
         {
             float edgeX =
                 dx > 0.0f
@@ -2107,7 +1803,7 @@ uint64_t g_repEncryptedSeen = 0;
             if (distance > 0.0f)
                 edgeDistance = distance;
         }
-        if (std::fabs(dy) > 1e-5f)
+        if (dy != 0.0f)
         {
             float edgeY =
                 dy > 0.0f
@@ -2129,47 +1825,31 @@ uint64_t g_repEncryptedSeen = 0;
         ImVec2 left(
             border.x - dy * 10.0f,
             border.y + dx * 10.0f);
-        ImVec2 rightPt(
+        ImVec2 right(
             border.x + dy * 10.0f,
             border.y - dx * 10.0f);
-        draw->AddTriangleFilled(tip, left, rightPt, player.color);
+        draw->AddTriangleFilled(tip, left, right, player.color);
     }
 
     bool IsPlayerOnScreen(const PlayerData &player)
     {
-        if (player.positionScreen.depth >= 1.0f &&
-            InsideScreen(player.positionScreen.screen))
-        {
-            const ImVec2 &pelvis = player.bones.screen[Pelvis];
-            return pelvis.x > -200.0f &&
-                   pelvis.x < static_cast<float>(abs_ScreenX + 200) &&
-                   pelvis.y > -200.0f &&
-                   pelvis.y < static_cast<float>(abs_ScreenY + 200);
-        }
-        // 头部刚超出屏幕顶边但躯干/脚底仍在屏幕内时，保留在屏内绘制避免方框闪烁切走
-        if (player.bones.depth[Pelvis] >= 1.0f &&
-            InsideScreen(player.bones.screen[Pelvis]))
-        {
-            return true;
-        }
-        if (player.udpPosition && player.positionCenterOrigin &&
-            player.bones.depth[LeftFoot] >= 1.0f &&
-            InsideScreen(player.bones.screen[LeftFoot]))
-        {
-            return true;
-        }
-        return false;
+        const ImVec2 &pelvis = player.bones.screen[Pelvis];
+        return player.positionScreen.depth >= 1.0f &&
+               InsideScreen(player.positionScreen.screen) &&
+               pelvis.x > -200.0f &&
+               pelvis.x < static_cast<float>(abs_ScreenX + 200) &&
+               pelvis.y > -200.0f &&
+               pelvis.y < static_cast<float>(abs_ScreenY + 200);
     }
 
     void DrawPlayerRecord(
         ImDrawList *draw,
-        const FrameContext &frame,
         const PlayerData &player)
     {
         if (!IsPlayerOnScreen(player))
         {
             if (config.outofscreen)
-                DrawOffscreenArrow(draw, frame, player);
+                DrawOffscreenArrow(draw, player);
             return;
         }
 
@@ -2189,31 +1869,26 @@ uint64_t g_repEncryptedSeen = 0;
 
         if (player.udpPosition)
         {
-            // 仅位置模式（无可靠旋转/骨骼）：按头顶到脚底（或中心胶囊上下界）对齐竖杆与方框，不再用默认旋转推算骨骼 AABB。
+            // UDP 坐标没有可信骨骼：只画「立杆 + 头点」，避免用错矩阵画出乱线。
             const ImVec2 &head = player.bones.screen[Head];
-            const ImVec2 &feet = player.positionCenterOrigin
-                ? player.bones.screen[LeftFoot]
-                : player.bones.screen[Pelvis];
+            const ImVec2 &feet = player.bones.screen[Pelvis];
             if (config.line)
             {
                 draw->AddLine(
-                    head,
-                    feet,
+                    ImVec2(head.x, head.y),
+                    ImVec2(feet.x, feet.y),
                     player.color,
                     1.5f);
             }
             draw->AddCircleFilled(head, 4.0f, player.color);
-            draw->AddCircleFilled(player.bones.screen[Pelvis], 3.0f, player.color);
+            draw->AddCircleFilled(feet, 3.0f, player.color);
             if (config.box)
             {
-                const float topY = std::min(head.y, feet.y) - 4.0f;
-                const float bottomY = std::max(head.y, feet.y) + 4.0f;
-                const float height = std::max(bottomY - topY, 12.0f);
-                const float halfWidth = std::max(height * 0.30f, 6.0f);
-                const float centerX = (head.x + feet.x) * 0.5f;
+                const float span = PlayerSpan(player, 1.4f);
+                const float halfWidth = std::max(span * 0.5f, 6.0f);
                 draw->AddRect(
-                    ImVec2(centerX - halfWidth, topY),
-                    ImVec2(centerX + halfWidth, bottomY),
+                    ImVec2(feet.x - halfWidth, head.y - 4.0f),
+                    ImVec2(feet.x + halfWidth, feet.y + 4.0f),
                     player.color,
                     0.0f,
                     0,
@@ -2734,8 +2409,6 @@ namespace DFMPlayerEsp
             ++g_espStats.transformSuccess;
             player.memoryFallback = transformResult.memoryFallback;
             player.udpPosition = transformResult.udp;
-            player.hasAnchor = transformResult.hasAnchor;
-            player.positionCenterOrigin = transformResult.positionCenterOrigin;
             player.capsuleHalfHeight =
                 transformResult.capsuleHalfHeight;
             if (transformResult.memoryFallback)
@@ -2980,7 +2653,7 @@ namespace DFMPlayerEsp
             if (IsPlayerOnScreen(player))
                 ++g_espStats.screenPlayers;
             DrawRadarPlayer(draw, frame, player);
-            DrawPlayerRecord(draw, frame, player);
+            DrawPlayerRecord(draw, player);
             if (IsPlayerOnScreen(player) || config.outofscreen)
                 ++g_espStats.drawnPlayers;
         }
