@@ -288,6 +288,11 @@ uint64_t g_repEncryptedSeen = 0;
     // 现在要求 Index != 0xFFFF 且 bEncrypted == 1，两处同时命中才算密文。
     int CountEncryptedSites(uintptr_t component)
     {
+        // 回退到早期“绘制正常”版本的取点行为：breakpoint 模式下不启用 v36 密文门禁，
+        // 允许 mesh/root/RepMovement 的原始平移直接参与绘制（目标可能挤在一起，
+        // 但不会因为门禁把整帧目标都丢掉）。
+        if (config.breakpoint_decrypt)
+            return 0;
         if (!driver || !IsPointer(component))
             return 0;
         struct EncHandlerBytes
@@ -1320,66 +1325,6 @@ uint64_t g_repEncryptedSeen = 0;
                                 static_cast<unsigned long long>(repHits));
                 }
             }
-        }
-
-        // v40：断点采样尚未命中时，不要让人物完全消失。退而求其次用可读的
-        // RepMovement / Root / Mesh 平移当“近似坐标”画人（允许目标挤在一起），
-        // 但以胶囊中心为原点，避免低头时方框贴在地面。
-        if (config.breakpoint_decrypt && !meshTranslationOk && !rootTranslationOk && !repValid)
-        {
-            Vector3 approx{};
-            bool haveApprox = false;
-            bool centerOrigin = true;
-            if (IsFiniteVector(repPosition) &&
-                (repPosition.x != 0.0f || repPosition.y != 0.0f || repPosition.z != 0.0f))
-            {
-                approx = repPosition;
-                haveApprox = true;
-                centerOrigin = true;
-            }
-            else if (rootReadOk && IsFiniteVector(rootTransform.Translation) &&
-                     (rootTransform.Translation.x != 0.0f ||
-                      rootTransform.Translation.y != 0.0f ||
-                      rootTransform.Translation.z != 0.0f))
-            {
-                approx = rootTransform.Translation;
-                haveApprox = true;
-                centerOrigin = true;
-            }
-            else if (meshReadOk && IsFiniteVector(component.Translation) &&
-                     (component.Translation.x != 0.0f ||
-                      component.Translation.y != 0.0f ||
-                      component.Translation.z != 0.0f))
-            {
-                approx = component.Translation;
-                haveApprox = true;
-                centerOrigin = false;
-            }
-            if (haveApprox)
-            {
-                component = {};
-                component.Rotation.w = 1.0f;
-                component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
-                component.Translation = Vector3{
-                    approx.x,
-                    approx.y,
-                    approx.z + static_cast<float>(config.coordinate_compensation)};
-                result.capsuleHalfHeight = ReadCapsuleHalfHeight(actor);
-                result.memoryFallback = true;
-                result.udp = true;
-                result.hasAnchor = false;
-                result.positionCenterOrigin = centerOrigin;
-                ++g_espStats.coordOk;
-                ++g_coordinateDiagnostics.succeeded;
-                CountUnpackCoordinate();
-                g_coordinateDiagnostics.lastSource =
-                    QingQingliyuanCoordinates::Source::Breakpoint;
-                g_coordinateDiagnostics.lastX = approx.x;
-                g_coordinateDiagnostics.lastY = approx.y;
-                g_coordinateDiagnostics.lastZ = approx.z;
-                return true;
-            }
-            return false;
         }
 
         QingQingliyuanCoordinates::SelectionInput input{};
