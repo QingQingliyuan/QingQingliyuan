@@ -369,8 +369,11 @@ static_assert(offsetof(dfm_execute_pacga_cmd, result) == 0x18, "result 必须在
 // ---------------------------------------------------------------------------
 
 // ---------------------------------------------------------------------------
-//  v31: TwT 驱动完整协议常量与结构体（对齐 kernel.h / twt_client.hpp）
+//  v31/v40: TwT 驱动完整协议常量与结构体（对齐 kernel_utf8.h）
 // ---------------------------------------------------------------------------
+#define TWT_ADDR_MASK_48   0x0000FFFFFFFFFFFFULL
+#define TWT_PTR_UNTAG_MASK 0x00FFFFFFFFFFFFFFULL
+
 #pragma pack(push, 8)
 struct twt_request_cmd {
     pid_t     pid;
@@ -379,6 +382,10 @@ struct twt_request_cmd {
     size_t    size;
 };
 static_assert(sizeof(twt_request_cmd) == 32, "twt_request_cmd 必须是 32 字节");
+static_assert(offsetof(twt_request_cmd, pid) == 0x00, "twt_request_cmd::pid 偏移错误");
+static_assert(offsetof(twt_request_cmd, addr) == 0x08, "twt_request_cmd::addr 偏移错误");
+static_assert(offsetof(twt_request_cmd, buffer) == 0x10, "twt_request_cmd::buffer 偏移错误");
+static_assert(offsetof(twt_request_cmd, size) == 0x18, "twt_request_cmd::size 偏移错误");
 
 struct twt_touch_event_cmd {
     int slot;
@@ -402,6 +409,8 @@ struct twt_tls_request_cmd {
     uint32_t reserved;
 };
 static_assert(sizeof(twt_tls_request_cmd) == 24, "twt_tls_request_cmd 必须是 24 字节");
+static_assert(offsetof(twt_tls_request_cmd, tls_value) == 0x08, "twt_tls_request_cmd::tls_value 偏移错误");
+static_assert(offsetof(twt_tls_request_cmd, result) == 0x10, "twt_tls_request_cmd::result 偏移错误");
 
 struct twt_pacga_request_cmd {
     int32_t  pid;
@@ -413,6 +422,10 @@ struct twt_pacga_request_cmd {
     uint32_t reserved1;
 };
 static_assert(sizeof(twt_pacga_request_cmd) == 40, "twt_pacga_request_cmd 必须是 40 字节");
+static_assert(offsetof(twt_pacga_request_cmd, value) == 0x08, "twt_pacga_request_cmd::value 偏移错误");
+static_assert(offsetof(twt_pacga_request_cmd, modifier) == 0x10, "twt_pacga_request_cmd::modifier 偏移错误");
+static_assert(offsetof(twt_pacga_request_cmd, result_pac) == 0x18, "twt_pacga_request_cmd::result_pac 偏移错误");
+static_assert(offsetof(twt_pacga_request_cmd, ok) == 0x20, "twt_pacga_request_cmd::ok 偏移错误");
 #pragma pack(pop)
 
 #define TWT_IOCTL_GET_PID        _IOW('T', 0, twt_request_cmd)
@@ -491,6 +504,13 @@ struct twt_bp_inst_args
     uint64_t regs_to_set_ptr;
     uint32_t flags;
 };
+struct twt_bp_modify_args
+{
+    uint64_t handle;
+    uint64_t reg_modify_mask;
+    uint64_t fp_reg_modify_mask;
+    uint64_t regs_to_set_ptr;
+};
 #pragma pack()
 static_assert(sizeof(twt_bp_user_pt_regs) == 0x320, "twt_bp_user_pt_regs 必须是 0x320 字节");
 static_assert(offsetof(twt_bp_user_pt_regs, sp) == 0xF8, "twt_bp_user_pt_regs::sp 偏移错误");
@@ -503,6 +523,7 @@ static_assert(sizeof(twt_bp_get_hit_items_args) == 0x20, "twt_bp_get_hit_items_a
 static_assert(sizeof(twt_bp_inst_args) == 0x30, "twt_bp_inst_args 必须是 0x30 字节");
 static_assert(offsetof(twt_bp_inst_args, addr) == 0x04, "twt_bp_inst_args::addr 偏移错误");
 static_assert(offsetof(twt_bp_inst_args, flags) == 0x2C, "twt_bp_inst_args::flags 偏移错误");
+static_assert(sizeof(twt_bp_modify_args) == 0x20, "twt_bp_modify_args 必须是 0x20 字节");
 
 // ---------------------------------------------------------------------------
 //  v27/v31 三态驱动探测
@@ -526,11 +547,17 @@ private:
     pid_t pid;
     int   fd;                 // DFM 主 fd（drv_fops）
     int   twt_fd;             // v31: TwT 主 fd（anon_inode:TwT_driver / /dev/TwT_driver）
+    int   configured_mode_ = 0; // 0=auto, 1=proc, 2=dfm, 3=twt
     bool  twt_fd_owned_ = false;
     bool  twt_read_v2_unsupported_ = false;
     bool  twt_touch_inited_ = false;
     std::atomic<uint32_t> backend_generation_{0};
     mutable std::mutex twt_io_mutex_;
+    mutable std::mutex diag_mutex_;
+    char  twt_diag_[192] = "not-connected(unprobed)";
+    char  dfm_diag_[192] = "not-connected(unprobed)";
+    int   twt_last_errno_ = 0;
+    int   dfm_last_errno_ = 0;
     int   udp_fd;             // 保留字段（TwT 的 fd 由 qingqingliyuan::twt::UdpCapture 持有）
     long  udp_syscall_number; // 保留字段（恒 -1）
 
@@ -558,7 +585,10 @@ private:
     std::mutex proc_mem_mutex;
 
     int  install_dfm_fd();
-    int  install_twt_fd(bool &owned_out);
+    int  install_twt_fd(bool &owned_out, char *via_out = nullptr, size_t via_len = 0);
+    void publish_twt_fd(int new_fd, bool owned, const char *via);
+    void set_twt_diag(int err, const char *fmt, ...);
+    void set_dfm_diag(int err, const char *fmt, ...);
     int  ensure_proc_mem_fd(pid_t target_pid);
     void close_proc_mem_fd_locked();
     void ensure_connected();
@@ -581,11 +611,18 @@ public:
 
     // v27/v31 驱动门禁：三态探测（同时支持 DFM 与 TwT 驱动）。
     DriverState probe_kernel_driver() const;
+    // 启动门禁 ModuleOnly / 延迟加载时主动尝试探测与握手激活内核后端（TwT 优先 -> DFM），
+    // 成功后同步更新 backend_name() / is_twt_connected() / UDP 共享 fd / backend_generation()。
+    bool activate_kernel_driver(const char *reason = "gate");
+    // 带探测点与 errno 的连接状态摘要，避免笼统输出 not-connected。
+    const char *twt_status_summary() const;
+    const char *dfm_status_summary() const;
+    const char *probe_diagnostic() const;
     // 兼容旧调用点：NotLoaded 以外都算 present。
     bool is_any_kernel_driver_present() const;
     const char *backend_name() const {
-        if (fd >= 0) return "DFM kernel";
         if (twt_fd >= 0) return "TwT kernel";
+        if (fd >= 0) return "DFM kernel";
         return "proc mem (pure C)";
     }
     static const char *driver_state_name(DriverState state) {

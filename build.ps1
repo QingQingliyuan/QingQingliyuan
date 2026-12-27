@@ -130,7 +130,7 @@ $launcherLines = @(
     "# build: $buildStamp  git: $gitStamp",
     '# v39: ASCII only. Non-ASCII text here was mangled by the generator and left',
     '# unbalanced quotes, which made the shell abort before exec.',
-    '# Optional override: QQLY_ELF=/path/to/elf sh QingQingliyuan.sh',
+    '# Optional overrides: QQLY_ELF=/path/to/elf  QQLY_DRIVER_MODE=auto|twt|dfm|proc',
     'SELF=$0',
     'case "$SELF" in',
     '  */*) BASE=${SELF%/*} ;;',
@@ -146,7 +146,6 @@ $launcherLines = @(
     '  exit 1',
     'fi',
     'chmod 755 "$BIN" 2>/dev/null',
-    'export QQLY_DRIVER_MODE=${QQLY_DRIVER_MODE:-auto}',
     'echo "QingQingliyuan.sh: exec $BIN"',
     'exec "$BIN" "$@"'
 )

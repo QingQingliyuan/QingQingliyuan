@@ -105,31 +105,52 @@ int main()
         const bool gateSkipped = skipGate != nullptr && std::strcmp(skipGate, "1") == 0;
         DriverState state = DriverState::NotLoaded;
         if (driver != nullptr)
+        {
             state = driver->probe_kernel_driver();
+            // ModuleOnly 说明内核模块（如 /sys/module/TwT 或 /sys/kernel/btf/TwT）已加载，
+            // 但尚未持有可用 fd（例如受旧启动脚本环境变量影响）；不得直接固定为 proc-mem 终态，
+            // 立即在此尝试握手激活驱动并刷新后端状态与版本号。
+            if (!gateSkipped && state == DriverState::ModuleOnly)
+            {
+                if (driver->activate_kernel_driver("startup-gate"))
+                {
+                    state = driver->probe_kernel_driver();
+                    QQLY_LOGI("driver gate RECOVERED: module-only -> %s backend=%s gen=%u (%s)",
+                              paradise_driver::driver_state_name(state),
+                              driver->backend_name(),
+                              driver->backend_generation(),
+                              driver->probe_diagnostic());
+                    EMU_LOGI("driver gate RECOVERED: module-only -> %s backend=%s gen=%u (%s)",
+                             paradise_driver::driver_state_name(state),
+                             driver->backend_name(),
+                             driver->backend_generation(),
+                             driver->probe_diagnostic());
+                }
+            }
+        }
 
         if (gateSkipped)
         {
-            QQLY_LOGI("driver gate SKIPPED (QQLY_SKIP_DRIVER_GATE=1), probe=%s",
-                      paradise_driver::driver_state_name(state));
-            EMU_LOGI("driver gate SKIPPED, probe=%s",
-                     paradise_driver::driver_state_name(state));
+            QQLY_LOGI("driver gate SKIPPED (QQLY_SKIP_DRIVER_GATE=1), probe=%s (%s)",
+                      paradise_driver::driver_state_name(state),
+                      driver ? driver->probe_diagnostic() : "driver=null");
+            EMU_LOGI("driver gate SKIPPED, probe=%s (%s)",
+                     paradise_driver::driver_state_name(state),
+                     driver ? driver->probe_diagnostic() : "driver=null");
         }
         else if (state == DriverState::NotLoaded)
         {
-            // v38: 不再硬退。旧逻辑在这里 return 2，窗口来不及创建，
-            // 表现就是「刷了驱动、点了没反应、没有悬浮窗」。
-            // 探测为 not-loaded 的常见原因：模块名带后缀（dfm61）、
-            // 本进程 /proc/self/fd 里还没有 anon_inode、142 未被 KO 接管。
-            // 这些都不该让界面起不来 —— 改成按 proc-mem 继续，并打印探测细节。
             QQLY_LOGE("driver gate WARN: 未探测到内核驱动（TwT / DFM），"
-                      "按 proc-mem 继续运行");
-            EMU_LOGW("driver gate WARN: not-loaded, continuing with proc-mem");
+                      "按 proc-mem 继续运行 (%s)",
+                      driver ? driver->probe_diagnostic() : "driver=null");
+            EMU_LOGW("driver gate WARN: not-loaded, continuing with proc-mem (%s)",
+                     driver ? driver->probe_diagnostic() : "driver=null");
             {
                 const bool devTwt = ::access("/dev/TwT_driver", F_OK) == 0;
                 const bool devTwtShort = ::access("/dev/TWT", F_OK) == 0;
                 const bool sysDfm = ::access("/sys/module/dfm", F_OK) == 0;
-                const bool sysTwt = ::access("/sys/module/TwT", F_OK) == 0 ||
-                                    ::access("/sys/kernel/btf/TwT", F_OK) == 0;
+                const bool sysTwt = ::access("/sys/module/TwT", F_OK) == 0;
+                const bool btfTwt = ::access("/sys/kernel/btf/TwT", F_OK) == 0;
                 char hits[256] = {};
                 std::size_t used = 0;
                 int total = 0;
@@ -174,34 +195,48 @@ int main()
                     std::fclose(mods);
                 }
                 EMU_LOGW("driver probe detail: /dev/TwT_driver=%d /dev/TWT=%d "
-                         "/sys/module/dfm=%d /sys/module/TwT=%d modules(all=%d twt/dfm=[%s])",
-                         devTwt ? 1 : 0, devTwtShort ? 1 : 0, sysDfm ? 1 : 0, sysTwt ? 1 : 0,
+                         "/sys/module/dfm=%d /sys/module/TwT=%d /sys/kernel/btf/TwT=%d "
+                         "modules(all=%d twt/dfm=[%s])",
+                         devTwt ? 1 : 0, devTwtShort ? 1 : 0, sysDfm ? 1 : 0,
+                         sysTwt ? 1 : 0, btfTwt ? 1 : 0,
                          total, used != 0 ? hits : "none");
             }
             std::fprintf(stderr,
                 "\n[QingQingliyuan] 警告：没探测到内核驱动（TwT / DFM），"
                 "本次按 proc-mem 运行（解密可能无效）。\n"
-                "  检查：cat /proc/modules | grep -iE 'twt|dfm' 或 ls -l /dev/TwT_driver\n"
-                "  强制指定后端：export QQLY_DRIVER_MODE=twt（或 dfm / proc）\n\n");
+                "  诊断：%s\n"
+                "  检查：ls -ld /sys/module/TwT /sys/kernel/btf/TwT /dev/TwT_driver\n"
+                "  可选覆盖：export QQLY_DRIVER_MODE=auto（或 twt / dfm / proc）\n\n",
+                driver ? driver->probe_diagnostic() : "driver=null");
             std::fflush(stderr);
         }
         else if (state == DriverState::ModuleOnly)
         {
-            QQLY_LOGE("driver gate WARN: 驱动模块已加载，但本进程拿不到可用 fd "
-                      "(magic install 未成功)，已回退 proc-mem，解密可能无效");
-            EMU_LOGW("driver gate WARN: module-only, falling back to proc-mem");
+            QQLY_LOGE("driver gate WARN: 驱动模块已加载但握手仍未获取可用 fd，回退 proc-mem (%s)",
+                      driver ? driver->probe_diagnostic() : "driver=null");
+            EMU_LOGW("driver gate WARN: module-only after handshake retry, falling back to proc-mem (%s)",
+                     driver ? driver->probe_diagnostic() : "driver=null");
             std::fprintf(stderr,
-                "\n[QingQingliyuan] 警告：驱动模块已加载，但拿不到内核 fd，"
-                "本次按 proc-mem 运行（解密可能无效）。\n\n");
+                "\n[QingQingliyuan] 警告：驱动模块已加载，但握手未获取到内核 fd，"
+                "本次按 proc-mem 运行（解密可能无效）。\n"
+                "  诊断：%s\n\n",
+                driver ? driver->probe_diagnostic() : "driver=null");
             std::fflush(stderr);
         }
         else
         {
-            QQLY_LOGI("driver gate OK: fd-ready backend=%s", driver->backend_name());
-            EMU_LOGI("driver gate OK: fd-ready backend=%s", driver->backend_name());
+            QQLY_LOGI("driver gate OK: fd-ready backend=%s gen=%u (%s)",
+                      driver->backend_name(),
+                      driver->backend_generation(),
+                      driver->probe_diagnostic());
+            EMU_LOGI("driver gate OK: fd-ready backend=%s gen=%u (%s)",
+                     driver->backend_name(),
+                     driver->backend_generation(),
+                     driver->probe_diagnostic());
             std::fprintf(stderr,
-                "\n[QingQingliyuan] 驱动获取成功（fd-ready, %s），继续运行。\n\n",
-                driver->backend_name());
+                "\n[QingQingliyuan] 驱动获取成功（fd-ready, %s, %s），继续运行。\n\n",
+                driver->backend_name(),
+                driver->probe_diagnostic());
             std::fflush(stderr);
         }
     }
@@ -312,10 +347,11 @@ int main()
             {
                 lastBackendGen = curBackendGen;
                 refresh_game_backend_status();
-                EMU_LOGI("driver backend updated: backend=%s dfm=%s twt=%s status=%s",
+                EMU_LOGI("driver backend updated: backend=%s gen=%u dfm=%s twt=%s status=%s",
                          driver->backend_name(),
-                         driver->is_dfm_connected() ? "connected" : "not-connected",
-                         driver->is_twt_connected() ? "connected" : "not-connected",
+                         curBackendGen,
+                         driver->dfm_status_summary(),
+                         driver->twt_status_summary(),
                          game_runtime_status());
             }
         }

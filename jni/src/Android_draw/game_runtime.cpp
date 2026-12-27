@@ -466,10 +466,11 @@ void init_game()
     }
 
     const char *const backend = driver->backend_name();
-    EMU_LOGI("init_game: backend=%s dfm=%s twt=%s",
+    EMU_LOGI("init_game: backend=%s gen=%u dfm=%s twt=%s",
              backend,
-             driver->is_dfm_connected() ? "connected" : "not-connected",
-             driver->is_twt_connected() ? "connected" : "not-connected");
+             driver->backend_generation(),
+             driver->dfm_status_summary(),
+             driver->twt_status_summary());
 
     std::uintptr_t ue4 = 0;
     std::uintptr_t tersafe = 0;

@@ -92,12 +92,22 @@ int FindDriverFd()
     return found;
 }
 
-int InjectTwtFd()
+int InjectTwtFd(long *svc_ret_out = nullptr, int *svc_errno_out = nullptr)
 {
+    if (svc_ret_out)
+        *svc_ret_out = -ENOSYS;
+    if (svc_errno_out)
+        *svc_errno_out = ENOSYS;
 #if defined(__aarch64__)
     const char *const disableMagic = getenv("QQLY_NO_MAGIC_INSTALL");
     if (disableMagic != nullptr && strcmp(disableMagic, "1") == 0)
+    {
+        if (svc_ret_out)
+            *svc_ret_out = -EPERM;
+        if (svc_errno_out)
+            *svc_errno_out = EPERM;
         return -1;
+    }
     int fd_buf[2] = {-1, 0};
     register long x0 __asm__("x0") = static_cast<long>(TWT_INSTALL_MAGIC0);
     register long x1 __asm__("x1") = static_cast<long>(TWT_INSTALL_MAGIC1);
@@ -108,13 +118,29 @@ int InjectTwtFd()
                      : "+r"(x0)
                      : "r"(x1), "r"(x2), "r"(x3), "r"(x8)
                      : "memory", "cc");
+    const long svc_ret = x0;
+    if (svc_ret_out)
+        *svc_ret_out = svc_ret;
+    int svc_err = 0;
+    if (svc_ret < 0 && svc_ret >= -4095)
+        svc_err = static_cast<int>(-svc_ret);
+    if (svc_errno_out)
+        *svc_errno_out = svc_err;
     const int out_fd = fd_buf[0];
     if (out_fd >= 0 && out_fd <= 65535 && fcntl(out_fd, F_GETFD) != -1)
         return out_fd;
+    if (svc_errno_out && *svc_errno_out == 0)
+        *svc_errno_out = ENODEV;
     return -1;
 #else
     return -1;
 #endif
+}
+
+bool TwtModulePresentInSysfs()
+{
+    return access("/sys/module/TwT", F_OK) == 0 ||
+           access("/sys/kernel/btf/TwT", F_OK) == 0;
 }
 
 } // namespace
@@ -181,14 +207,14 @@ int UdpCapture::OpenLocked(bool allowHandshake)
         LOGE("TwT fd unavailable; handshake disabled (allowHandshake=0)");
         return -1;
     }
-    if (!TwtSyscallHooked())
+    const bool sysTwt = TwtModulePresentInSysfs();
+    const bool hooked = TwtSyscallHooked();
+    if (!sysTwt && !hooked)
     {
         stats_.last_errno = ENOSYS;
-        LOGE("TwT handshake skipped: reboot syscall not hooked by KO");
+        LOGE("TwT handshake skipped: /sys/module/TwT & /sys/kernel/btf/TwT absent and reboot not hooked");
         return -1;
     }
-    // kernel.h c_driver() 的握手没有环境变量门槛。allowHandshake 已经由调用方
-    // 显式打开（仅 TwT 后端），这里只保留 QQLY_TWT_HANDSHAKE=0 作为禁用开关。
     const char *const handshakeEnv = getenv("QQLY_TWT_HANDSHAKE");
     if (handshakeEnv != nullptr && strcmp(handshakeEnv, "0") == 0)
     {
@@ -197,18 +223,24 @@ int UdpCapture::OpenLocked(bool allowHandshake)
         return -1;
     }
 
-    out_fd = InjectTwtFd();
+    long svc_ret = 0;
+    int svc_err = 0;
+    out_fd = InjectTwtFd(&svc_ret, &svc_err);
+    if (out_fd < 0)
+        out_fd = FindDriverFd();
     if (out_fd >= 0)
     {
-        LOGI("TwT fd installed via syscall 142 handshake: %d", out_fd);
+        LOGI("TwT fd installed via syscall 142 handshake: fd=%d svc_ret=%ld", out_fd, svc_ret);
         fd_ = out_fd;
         borrowed_fd_ = false;
         stats_.opened = true;
+        stats_.last_errno = 0;
         return fd_;
     }
 
-    stats_.last_errno = ENODEV;
-    LOGE("TwT fd unavailable (/proc/self/fd, /dev/TwT_driver, syscall 142 all failed)");
+    stats_.last_errno = svc_err != 0 ? svc_err : ENODEV;
+    LOGE("TwT fd unavailable (/proc/self/fd, /dev/TwT_driver, syscall 142 ret=%ld errno=%d:%s)",
+         svc_ret, stats_.last_errno, strerror(stats_.last_errno));
     return -1;
 }
 
