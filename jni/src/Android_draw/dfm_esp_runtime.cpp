@@ -274,15 +274,19 @@ namespace
         projection.centerX = abs_ScreenX * 0.5f;
         projection.centerY = abs_ScreenY * 0.5f;
 
+        // BlackSnow/LightSnow 的 RenderCameraReader 使用完整的
+        // view-matrix + projection-matrix 链；这里保持同样的几何定义：
+        //   FOV 是水平视场角，aspect = width / height，
+        //   tanHalfX = tan(FOV/2)，tanHalfY = tanHalfX / aspect。
+        // 旧实现把 16:9 当成硬参考做二次缩放，非 16:9 手机（20:9/21:9）
+        // 会把 x/y 焦距同时拉偏，导致方框和骨骼整体偏移。
         const float aspect =
             static_cast<float>(abs_ScreenX) / static_cast<float>(abs_ScreenY);
         const float tanHalfX =
             std::tan(view.FOV * static_cast<float>(M_PI) / 360.0f);
-        constexpr float kRef = 16.0f / 9.0f;
-        const float tanHalfXView =
-            tanHalfX * (aspect > kRef ? aspect / kRef : 1.0f);
+        const float tanHalfXView = tanHalfX;
         const float tanHalfYView =
-            (tanHalfX / kRef) * (aspect > kRef ? 1.0f : kRef / aspect);
+            aspect > 1e-6f ? tanHalfX / aspect : tanHalfX;
         if (!std::isfinite(aspect) ||
             !std::isfinite(tanHalfX) ||
             !std::isfinite(tanHalfXView) ||
@@ -2072,7 +2076,9 @@ namespace DFMEspRuntime
 
         ProjectedPoint result;
         result.depth = forward;
-        if (forward >= 1.0f)
+        // 与投影矩阵的 clip.w 判定一致：只有相机前方的点才投影；
+        // 贴脸/后方统一返回屏幕外哨兵，避免堆在屏幕中心。
+        if (forward > 0.01f)
         {
             float scaleX = projection.focalX / forward;
             float scaleY = projection.focalY / forward;
