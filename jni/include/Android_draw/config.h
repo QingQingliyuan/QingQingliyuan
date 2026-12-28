@@ -58,40 +58,23 @@ struct Config {
     bool aim_ignore_down = true;
     int aim_range = 500;
     int aim_strength = 20;
-    int aim_prediction = 50;   // enen 预判分量 0-100（50 = 中性）
-    int aim_recoil = 50;       // enen 压枪力度 0-100（50 = 中性）
     float aim_bullet_speed = 60000.0f;
     float aim_prediction_factor = 1.0f;
     float aim_recoil_strength = 0.0f;
     bool model_miss_prevention = false;
-    // Append new fields to preserve the original Config member offsets.
-    int coordinate_mode = 0;
-    bool coordinate_scan = false;
 
-    // ---- enen 内核 UI 对齐新增（一律追加，禁止插到中间，否则旧 ini 偏移错位） ----
     // 人物页
-    bool ray_grid = false;              // 射线网格
     bool health_bar = true;             // 血条
     bool health_ring = false;           // 圈圈血量
     bool avatar = false;                // 头像
     int avatar_size = 24;               // 头像大小
-    bool posture = false;               // 姿态
     bool identity = false;              // 身份
-    bool cover_tint = true;             // 掩体变色
-    bool cover_fast_refresh = false;    // 掩体快速刷新
-    bool local_cover = false;           // 本地掩体
 
     // 物资页
-    bool loot_list = false;             // 物资列表
     bool safe_box = true;               // 保险箱
     bool air_box = true;                // 航空箱
-    bool void_item = true;              // 虚空物品
     bool loot_voucher = true;           // 物资券
     bool password_door = true;          // 密码门
-
-    // 过滤页
-    bool show_teammate = false;         // 显示队友
-    bool real_box = true;               // 真人盒子
 
     // 雷达页
     int radar_nodes = 1;                // 雷达节点
@@ -101,41 +84,21 @@ struct Config {
 
     // 解密页
     int coordinate_compensation = 0;    // 坐标补偿
-    int page_offset = 0;                // 页偏移
-    bool manual_fallback = false;       // 手动回退
     bool coordinate_decrypt = false;    // 坐标解密（默认关，用户自己在解密页选择）
     bool udp_decrypt = false;           // UDP解密
     // v15: 内核抓包必须显式授权。默认关时管线不碰任何内核 ioctl/syscall，
     // 避免部分环境一开 UDP 就被游戏自保护直接重启。
     bool udp_kernel_allow = false;      // 允许内核抓包（可能触发游戏重启）
-    bool software_flash_guard = false;  // 软件防闪
     bool decrypt_debug = false;         // 解密调试
-
-    // 碰撞页
-    bool collision_sample = false;      // 碰撞采样
 
     // 自瞄页
     int touch_mode = 0;                 // 0 触摸 1 触摸AimV2 2 陀螺仪
-    bool aim_debug_record = false;      // 开始记录调试
 
     // 总览页
     bool frame_unlock = false;          // 脱框时打开
 
-    // ---- enen 第二轮对齐（继续追加，禁止插到中间） ----
-    bool aim_preaim = false;            // 预瞄开关 (enen 0x674)
-    bool aim_hold = false;              // 按住瞄准 (enen 0x694)
-    int mouse_compensation = 0;         // 鼠标补偿 (enen 0x6a4)
-    int unpack_packets = 0;             // 解包计数（运行时统计，仅落盘）
-    int unpack_coordinates = 0;         // 坐标解密成功计数
-    int room_id = 0;                    // 房间号（运行时统计）
-
-    // ---- enen 第三轮对齐（共享页，继续追加） ----
-    bool share_enabled = false;         // 开启分享 / 停止分享
-    int share_node = 0;                 // 节点：开启时自动选择
-
-    // ---- 解密方式（enen 0x67b698 同组单选：0=关闭 1=内存直读 2=UDP） ----
-    // 追加在末尾，保证旧 ini 偏移不变。
-    int decrypt_method = 0;             // 0 关闭 / 1 内存直读+候选校验 / 2 UDP / 3 外部模拟
+    // ---- 解密方式（0=关闭 1=内存直读 2=UDP 3=外部模拟 4=断点解密 5=断点解密2） ----
+    int decrypt_method = 0;             // 0 关闭 / 1 内存直读+候选校验 / 2 UDP / 3 外部模拟 / 4 断点解密 / 5 断点解密2（全量复刻）
     // UDP 优先：开启时先用 UDP 坐标，命中不到再回落内存直读；
     // 关闭时反过来，只用内存坐标并顺便把 UDP 样本与 actor 就近绑定。
     bool udp_priority = true;
@@ -146,6 +109,8 @@ struct Config {
     int config_revision = 0;         // 配置布局版本：<1 的旧 ini 首次加载强制解密关
     // v40: 断点解密（decrypt_method == 4）—— TwT 硬件执行断点 + 0xc220f8 数据流
     bool breakpoint_decrypt = false;
+    // v41: 断点解密2（decrypt_method == 5）—— 全量复刻 libUE4+0x200beb60 decryptFn 入口/RET + 热探针
+    bool breakpoint_decrypt_v2 = false;
 
     // ---- v11 类名过滤 / 类名日志（追加在末尾，保证旧 ini 偏移不变）----
     bool class_filter_enable = false;   // 自定义类名过滤开关（默认关 = 全画）
@@ -185,19 +150,28 @@ struct Config {
 
     // DFM 人物 / AI / 武器外观扩展
     bool dfm_boss_ai_highlight = true;  // Boss / 特殊兵种 AI 识别高亮
-    bool dfm_weapon_appearance = false; // QingQingliyuan DFM 武器外观/托管入口 v2（待接线）
+    bool dfm_weapon_appearance = false; // 武器外观托管入口 v2（UNSUPPORTED: 进程内换肤写入未接入）
+    int dfm_player_max_distance = 500;  // 人物最大绘制距离 (m)
+    float dfm_box_thickness = 1.0f;     // 方框与骨骼线宽 (px)
+    float dfm_fov_scale = 1.0f;         // 投影视野校准倍率
 
-    // DFM 自瞄 / 触发 / HUD 扩展
-    bool dfm_coord_assist = false;      // 坐标辅助瞄准（待接线）
-    bool dfm_auto_trigger = false;      // 自动扳机（待接线）
-    bool dfm_hud_button_view = false;   // HUD 开火/跳跃按键视图探测（待接线）
+    // DFM 坐标辅助 / 自瞄 / 触发 / HUD 扩展
+    bool dfm_coord_assist = false;      // 坐标辅助瞄准（基于坐标解密/映射结果锁敌与引导）
+    bool dfm_auto_trigger = false;      // 自动扳机（目标可见且在准星阈值内自动触发开火）
+    int dfm_fire_btn_x = 0;             // 自动扳机开火点 X（0=自动右侧默认区）
+    int dfm_fire_btn_y = 0;             // 自动扳机开火点 Y（0=自动右侧默认区）
+    bool dfm_hud_button_view = false;   // HUD 开火/跳跃按键视图探测
 
-    // DFM 物资 / 门卡 / 网页雷达
+    // DFM 物资 / 门卡 / 网页雷达 / 日志
     bool dfm_keycard = true;            // 门卡/高级门卡包显示过滤
-    bool dfm_web_radar = false;         // WebRadar 网页雷达开关（待接线）
+    int dfm_loot_max_distance = 300;    // 物资/容器最大绘制距离 (m)
+    int dfm_radar_range_m = 400;        // 小雷达半径对应游戏距离 (m)
+    bool dfm_web_radar = false;         // WebRadar 局域网网页雷达开关
     std::string dfm_radar_host = "0.0.0.0"; // --radar-host 绑定地址
     int dfm_radar_port = 8080;          // 网页雷达监听端口
-    bool dfm_radar_telemetry = true;    // X-DFM-Radar-View-Pitch / Elevation 上报（待接线）
+    bool dfm_radar_telemetry = true;    // X-DFM-Radar-View-Pitch / Elevation 上报
+    int dfm_log_filter = 0;             // 日志区过滤：0全部 / 1警告错误 / 2坐标 / 3解密
+    bool dfm_log_autoscroll = true;     // 日志区自动滚动到底部
 };
 
 extern struct Config config;
@@ -219,8 +193,6 @@ private:
 
     void BindAll() {
         BIND_INT(renderTargetFps);
-        BIND_INT(coordinate_mode);
-        BIND_BOOL(coordinate_scan);
 
         // 绘制
         BIND_BOOL(box);
@@ -268,64 +240,40 @@ private:
         BIND_BOOL(aim_ignore_down);
         BIND_INT(aim_range);
         BIND_INT(aim_strength);
-        BIND_INT(aim_prediction);
-        BIND_INT(aim_recoil);
 
-        // enen 对齐新增
-        BIND_BOOL(ray_grid);
         BIND_BOOL(health_bar);
         BIND_BOOL(health_ring);
         BIND_BOOL(avatar);
         BIND_INT(avatar_size);
-        BIND_BOOL(posture);
         BIND_BOOL(identity);
-        BIND_BOOL(cover_tint);
-        BIND_BOOL(cover_fast_refresh);
-        BIND_BOOL(local_cover);
-        BIND_BOOL(loot_list);
         BIND_BOOL(safe_box);
         BIND_BOOL(air_box);
-        BIND_BOOL(void_item);
         BIND_BOOL(loot_voucher);
         BIND_BOOL(password_door);
-        BIND_BOOL(show_teammate);
-        BIND_BOOL(real_box);
         BIND_INT(radar_nodes);
         BIND_INT(map_position);
         BIND_INT(map_zoom);
         BIND_BOOL(icon_follow_avatar);
         BIND_INT(coordinate_compensation);
-        BIND_INT(page_offset);
-        BIND_BOOL(manual_fallback);
         BIND_BOOL(coordinate_decrypt);
         BIND_BOOL(udp_decrypt);
-        BIND_BOOL(software_flash_guard);
         BIND_BOOL(decrypt_debug);
-        BIND_BOOL(collision_sample);
         BIND_INT(touch_mode);
-        BIND_BOOL(aim_debug_record);
         BIND_BOOL(frame_unlock);
 
-        BIND_BOOL(aim_preaim);
-        BIND_BOOL(aim_hold);
-        BIND_INT(mouse_compensation);
-        BIND_INT(unpack_packets);
-        BIND_INT(unpack_coordinates);
-        BIND_INT(room_id);
-        BIND_BOOL(share_enabled);
-        BIND_INT(share_node);
         BIND_INT(decrypt_method);
         BIND_BOOL(udp_priority);
         BIND_BOOL(emu_decrypt);
         BIND_BOOL(emu_dump_shellcode);
         BIND_BOOL(breakpoint_decrypt);
-    BIND_INT(config_revision);
+        BIND_BOOL(breakpoint_decrypt_v2);
+        BIND_INT(config_revision);
         BIND_BOOL(class_filter_enable);
         BIND_STRING(class_filter);
         BIND_BOOL(class_log_dump);
         BIND_BOOL(class_filter_unknown);
         BIND_INT(udp_backend);
-    BIND_BOOL(udp_kernel_allow);
+        BIND_BOOL(udp_kernel_allow);
 
         BIND_BOOL(model_draw);
         BIND_BOOL(model_miss_prevention);
@@ -357,14 +305,23 @@ private:
 
         BIND_BOOL(dfm_boss_ai_highlight);
         BIND_BOOL(dfm_weapon_appearance);
+        BIND_INT(dfm_player_max_distance);
+        BIND_FLOAT(dfm_box_thickness);
+        BIND_FLOAT(dfm_fov_scale);
         BIND_BOOL(dfm_coord_assist);
         BIND_BOOL(dfm_auto_trigger);
+        BIND_INT(dfm_fire_btn_x);
+        BIND_INT(dfm_fire_btn_y);
         BIND_BOOL(dfm_hud_button_view);
         BIND_BOOL(dfm_keycard);
+        BIND_INT(dfm_loot_max_distance);
+        BIND_INT(dfm_radar_range_m);
         BIND_BOOL(dfm_web_radar);
         BIND_STRING(dfm_radar_host);
         BIND_INT(dfm_radar_port);
         BIND_BOOL(dfm_radar_telemetry);
+        BIND_INT(dfm_log_filter);
+        BIND_BOOL(dfm_log_autoscroll);
     }
 
     void EnsureDirectoryExists() {
@@ -504,8 +461,6 @@ public:
             config.item_price = 0;
         else if (config.item_price > 10)
             config.item_price = 10;
-        if (config.coordinate_mode < 0 || config.coordinate_mode > 2)
-            config.coordinate_mode = 0;
         if (config.password_computer_distance < 0)
             config.password_computer_distance = 0;
         else if (config.password_computer_distance > 500)
@@ -524,16 +479,7 @@ public:
             config.aim_strength = 1;
         else if (config.aim_strength > 100)
             config.aim_strength = 100;
-        if (config.aim_prediction < 0)
-            config.aim_prediction = 0;
-        else if (config.aim_prediction > 100)
-            config.aim_prediction = 100;
-        if (config.aim_recoil < 0)
-            config.aim_recoil = 0;
-        else if (config.aim_recoil > 100)
-            config.aim_recoil = 100;
 
-        // enen 对齐新增字段 clamp
         if (config.avatar_size < 8)
             config.avatar_size = 8;
         else if (config.avatar_size > 96)
@@ -554,35 +500,13 @@ public:
             config.coordinate_compensation = -200;
         else if (config.coordinate_compensation > 200)
             config.coordinate_compensation = 200;
-        if (config.page_offset < -64)
-            config.page_offset = -64;
-        else if (config.page_offset > 64)
-            config.page_offset = 64;
         if (config.touch_mode < 0)
             config.touch_mode = 0;
         else if (config.touch_mode > 2)
             config.touch_mode = 2;
-        if (config.aim_bone_priority > 4)
-            config.aim_bone_priority = 4;
-        if (config.mouse_compensation < -50)
-            config.mouse_compensation = -50;
-        else if (config.mouse_compensation > 50)
-            config.mouse_compensation = 50;
-        if (config.unpack_packets < 0)
-            config.unpack_packets = 0;
-        if (config.unpack_coordinates < 0)
-            config.unpack_coordinates = 0;
-        if (config.room_id < 0)
-            config.room_id = 0;
-        else if (config.room_id > 9999)
-            config.room_id = 9999;
-        if (config.share_node < 0)
-            config.share_node = 0;
-        else if (config.share_node > 4)
-            config.share_node = 4;
         if (config.decrypt_method < 0)
             config.decrypt_method = 0;
-        else if (config.decrypt_method > 4)
+        else if (config.decrypt_method > 5)
             config.decrypt_method = 0;
         // 旧 ini 没有 decrypt_method 时，从两个旧开关反推单选值，避免丢配置
         if (!methodInFile) {
@@ -600,11 +524,12 @@ public:
             config.decrypt_method = 0;
             config.config_revision = 1;
         }
-        // 单选组 → 开关，保持旧字段语义一致（0 关 / 1 坐标 / 2 UDP / 3 外部模拟）
+        // 单选组 → 开关，保持旧字段语义一致（0 关 / 1 坐标 / 2 UDP / 3 外部模拟 / 4 断点 / 5 断点2）
         config.coordinate_decrypt = (config.decrypt_method == 1);
         config.udp_decrypt = (config.decrypt_method == 2);
         config.emu_decrypt = (config.decrypt_method == 3);
         config.breakpoint_decrypt = (config.decrypt_method == 4);
+        config.breakpoint_decrypt_v2 = (config.decrypt_method == 5);
 
         // QingQingliyuan DFM 移植字段 clamp
         if (config.dfm_run_mode < 0 || config.dfm_run_mode > 2)
@@ -627,6 +552,32 @@ public:
             config.dfm_radar_port = 8080;
         if (config.dfm_radar_host.empty())
             config.dfm_radar_host = "0.0.0.0";
+        if (config.dfm_player_max_distance < 50)
+            config.dfm_player_max_distance = 50;
+        else if (config.dfm_player_max_distance > 1000)
+            config.dfm_player_max_distance = 1000;
+        if (config.dfm_box_thickness < 1.0f)
+            config.dfm_box_thickness = 1.0f;
+        else if (config.dfm_box_thickness > 4.0f)
+            config.dfm_box_thickness = 4.0f;
+        if (config.dfm_fov_scale < 0.50f)
+            config.dfm_fov_scale = 0.50f;
+        else if (config.dfm_fov_scale > 2.00f)
+            config.dfm_fov_scale = 2.00f;
+        if (config.dfm_loot_max_distance < 20)
+            config.dfm_loot_max_distance = 20;
+        else if (config.dfm_loot_max_distance > 500)
+            config.dfm_loot_max_distance = 500;
+        if (config.dfm_radar_range_m < 100)
+            config.dfm_radar_range_m = 100;
+        else if (config.dfm_radar_range_m > 800)
+            config.dfm_radar_range_m = 800;
+        if (config.dfm_fire_btn_x < 0)
+            config.dfm_fire_btn_x = 0;
+        if (config.dfm_fire_btn_y < 0)
+            config.dfm_fire_btn_y = 0;
+        if (config.dfm_log_filter < 0 || config.dfm_log_filter > 3)
+            config.dfm_log_filter = 0;
     }
 
     bool Delete(const std::string& file) {

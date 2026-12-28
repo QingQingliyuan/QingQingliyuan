@@ -1,6 +1,7 @@
 #include "BridgeLocator.h"
 
 #include "coord_driver_bridge.h"
+#include "decrypt/arm64_bridge_pattern.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -37,12 +38,6 @@ constexpr uint64_t kHeadBacktrack = 0x800;
 constexpr size_t kMaxHits = 256;
 constexpr size_t kMaxHeads = 24;
 
-// MADD/SMADDL: (insn & 0x7FE08000) == 0x1B000000 / 0x1B200000
-// sf 位被掩掉，所以 0x9B.. 与 0x1B.. 都能命中。
-constexpr uint32_t kMaddMask = 0x7FE08000U;
-constexpr uint32_t kMaddValue = 0x1B000000U;
-constexpr uint32_t kSmaddlValue = 0x1B200000U;
-
 uint64_t Untag(uint64_t value)
 {
 	return value & 0x00FFFFFFFFFFFFFFULL;
@@ -58,42 +53,15 @@ bool ReadMem(uint64_t address, void *buffer, size_t size)
 	return CoordDriverBridge::Read(address, buffer, size);
 }
 
-bool IsMaddWord(uint32_t insn)
-{
-	return (insn & kMaddMask) == kMaddValue;
-}
-
-bool IsSmaddlWord(uint32_t insn)
-{
-	return (insn & kMaddMask) == kSmaddlValue;
-}
-
-// v19: 解密例程的“算法指纹”。
-// find_dec 真正需要的是 find_binary_search_end 那三件事：
-//   1) 方法体内有 MADD/SMADDL（hash 混合）；
-//   2) 该 MADD 的结果被 STP/STR 落到 [sp]（hash_end）；
-//   3) 之后还能找到第二条 MADD/UMADDL 做 48 步长的环地址计算。
-// 只数第 1 条会把“下一个函数的 MADD”算进来，所以这里：
-//   - 窗口收到 0x200，且遇到 ret 立刻停（只看本函数）；
-//   - 额外统计“MADD 之后 8 条内有没有 STP/STR [sp]”和“有没有第二条 MADD”。
-// 调用方用 HasAlgorithmShape 做门，CountMaddNear 只用于打分/日志。
-struct EntryFingerprint
-{
-	uint32_t madd = 0;        // MADD/SMADDL 条数（本函数内）
-	bool stackStore = false;  // MADD 结果落栈
-	bool secondMadd = false;  // 第二条 MADD/UMADDL（环地址计算）
-	uint32_t insns = 0;       // 本函数指令数
-	bool truncated = false;   // 0x200 内没遇到 ret（可能不是函数头）
-};
-
-// STP/STR 到 [sp]：任意寻址模式，Rn == SP。
-bool IsStackStore(uint32_t insn)
-{
-	const uint32_t cls = insn & 0x3F000000U;
-	const bool stp = cls == 0x29000000U || cls == 0x28000000U;
-	const bool str = cls == 0x39000000U || cls == 0x38000000U;
-	return (stp || str) && (((insn >> 5) & 0x1FU) == 31U);
-}
+// v19/v41: 解密例程的“算法指纹”统一使用 arm64_bridge_pattern.h：
+//   1) IsMaddWord/IsSmaddlWord 排除 Ra==31 的 MUL/SMULL 别名；
+//   2) IsStackStore 校验 V=0、L=0（排除 LDP/LDR/SIMD），且 MADD Rd 与 [sp] 存入寄存器一致；
+//   3) HasAlgorithmShape 强制要求存在 [sp] 落栈，拦截 FUObjectArray::IndexToObject 等纯乘法扫描。
+using EntryFingerprint = coord_dec::pattern::EntryFingerprint;
+using coord_dec::pattern::HasAlgorithmShape;
+using coord_dec::pattern::IsMaddWord;
+using coord_dec::pattern::IsSmaddlWord;
+using coord_dec::pattern::IsStackStore;
 
 EntryFingerprint FingerprintEntry(uint64_t entry)
 {
@@ -106,72 +74,12 @@ EntryFingerprint FingerprintEntry(uint64_t entry)
 			return fp;
 		std::memcpy(buffer, head, sizeof(head));
 	}
-
-	const size_t limit = sizeof(buffer) / 4;
-	bool sawRet = false;
-	size_t maddAt[8] = {};
-	size_t maddCount = 0;
-	for (size_t i = 0; i < limit; ++i)
-	{
-		uint32_t insn = 0;
-		std::memcpy(&insn, buffer + i * 4, sizeof(insn));
-		if (insn == 0xD65F03C0U) // ret
-		{
-			sawRet = true;
-			fp.insns = static_cast<uint32_t>(i + 1);
-			break;
-		}
-		if (IsMaddWord(insn) || IsSmaddlWord(insn))
-		{
-			if (maddCount < 8)
-				maddAt[maddCount] = i;
-			++maddCount;
-		}
-	}
-	if (!sawRet)
-	{
-		fp.truncated = true;
-		fp.insns = static_cast<uint32_t>(limit);
-	}
-	fp.madd = static_cast<uint32_t>(maddCount);
-	fp.secondMadd = maddCount >= 2;
-
-	// hash_end：MADD 之后 8 条内出现 STP/STR [sp]。
-	for (size_t k = 0; k < maddCount && k < 8; ++k)
-	{
-		for (size_t step = 1; step <= 8; ++step)
-		{
-			const size_t idx = maddAt[k] + step;
-			if (idx >= limit)
-				break;
-			uint32_t next = 0;
-			std::memcpy(&next, buffer + idx * 4, sizeof(next));
-			if (next == 0xD65F03C0U)
-				break;
-			if (IsStackStore(next))
-			{
-				fp.stackStore = true;
-				break;
-			}
-		}
-		if (fp.stackStore)
-			break;
-	}
-	return fp;
+	return coord_dec::pattern::FingerprintCodeBuffer(buffer, sizeof(buffer));
 }
 
 uint32_t CountMaddNear(uint64_t entry)
 {
 	return FingerprintEntry(entry).madd;
-}
-
-// 门：必须有 MADD，且（结果落栈 或 有第二条 MADD）。两条都不满足的，
-// find_binary_search_end 必死，直接不占候选名额。
-bool HasAlgorithmShape(const EntryFingerprint &fp)
-{
-	if (fp.madd == 0)
-		return false;
-	return fp.stackStore || fp.secondMadd;
 }
 
 // 打分：越像解密例程越高。

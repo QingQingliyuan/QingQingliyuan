@@ -4,6 +4,7 @@
 #include "draw.h"
 #include "dfm_esp_runtime.h"
 #include "dfm_player_esp.h"
+#include "dfm_web_radar.h"
 #include "driver/driver.h"
 #include "emu/emu_log.h"
 #include "emu/emu_runtime.h"
@@ -362,6 +363,7 @@ int main()
         }
     }
     loadConfig();
+    DFMEspRuntime::SetFovScale(config.dfm_fov_scale);
     init_game();
 
     screen_config();
@@ -496,6 +498,11 @@ int main()
             g_volumeKeyMonitor.Tick(config.dfm_volume_key_toggle);
             if (config.dfm_mirror_display)
                 android::ANativeWindowCreator::ProcessMirrorDisplay();
+            DFMWebRadar::Tick(
+                config.dfm_web_radar,
+                config.dfm_radar_host,
+                config.dfm_radar_port,
+                config.dfm_radar_telemetry);
 
             emu::Tick(gameReady ? game_pid : 0,
                       gameReady ? libUE4 : 0);
@@ -527,8 +534,8 @@ int main()
                 QingQingliyuanBreakpointDecrypt::GetStatus();
             EMU_LOGI("loop: fps=%.1f ready=%d world=0x%llX actors=%d "
                      "prep=%d tf=%d/%d drawn=%d screen=%d bone=%d/%d "
-                     "coord=%d/%d [M%d R%d U%d E%d] "
-                     "valid(R%d M%d) method=%d bp:tid=%d/%d p=%llu e=%llu r=%llu s=%llu | %s",
+                     "coord=%d/%d [M%d R%d U%d E%d B%d] "
+                     "valid(R%d M%d) method=%d %s:tid=%d/%s rot=%d/%d p=%llu e=%llu r=%llu s=%llu h=%llu | %s",
                      ImGui::GetIO().Framerate,
                      gameReady ? 1 : 0,
                      static_cast<unsigned long long>(game_world()),
@@ -546,15 +553,20 @@ int main()
                      esp.coordRoot,
                      esp.coordUdp,
                      esp.coordEmu,
+                     esp.coordBp,
                      esp.coordRootValid,
                      esp.coordMeshValid,
                      config.decrypt_method,
+                     bp.mode == 2 ? "bp2" : "bp",
                      bp.bp_tid,
-                     bp.bp_tid_name[0] ? bp.bp_tid_name[0] : '-',
+                     bp.bp_tid_name[0] ? bp.bp_tid_name : "-",
+                     bp.thread_idx,
+                     bp.thread_count,
                      static_cast<unsigned long long>(bp.probe_hits),
                      static_cast<unsigned long long>(bp.entry_hits),
                      static_cast<unsigned long long>(bp.ret_hits),
                      static_cast<unsigned long long>(bp.stored),
+                     static_cast<unsigned long long>(bp.table_hits),
                      DFMEspRuntime::Status());
             nextHeartbeat = now + std::chrono::seconds(2);
         }
@@ -565,6 +577,7 @@ int main()
     }
 
     g_volumeKeyMonitor.CloseAll();
+    DFMWebRadar::Shutdown();
     QingQingliyuanBreakpointDecrypt::Reset();
     Touch::Close();
     if (graphics)

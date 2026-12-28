@@ -82,6 +82,7 @@ namespace DFMEspRuntime
     void AppendUtf8(std::string &text, uint32_t codePoint);
     std::string ReadUtf16(uintptr_t address, int count);
     std::string ReadFString(uintptr_t address);
+    std::string GetActorClassName(uintptr_t actor);
 
     bool GetFrame(FrameContext &frame);
     // 最近一次 Frame 构建状态（供 HUD / 日志用）
@@ -126,4 +127,20 @@ namespace DFMEspRuntime
     void SetFovScale(float scale);
     float GetFovScale();
     const char *ProjectionDiag();
+
+    struct HudButtonProbeStatus
+    {
+        bool enabled = false;
+        bool hudReady = false;
+        bool jumpButtonFound = false;
+        bool fireButtonFound = false;
+        uint8_t jumpVisibility = 0;
+        uint8_t fireVisibility = 0;
+        uintptr_t jumpView = 0;
+        uintptr_t fireView = 0;
+        char summary[160] = "未探测";
+    };
+
+    void ProbeHudButtonViews(const FrameContext &frame, bool enabled);
+    HudButtonProbeStatus GetHudButtonProbeStatus();
 }

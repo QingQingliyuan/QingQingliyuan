@@ -23,6 +23,30 @@ namespace DFMLootEsp
                    : kDefaultItemColor;
     }
 
+    struct Stats
+    {
+        int totalLootActors = 0;
+        int drawnLoot = 0;
+        int containers = 0;
+        int materials = 0;
+        int keycards = 0;
+        int doors = 0;
+        int computers = 0;
+        int deadBoxes = 0;
+    };
+
+    struct RadarLootItem
+    {
+        float x = 0.0f;
+        float y = 0.0f;
+        float z = 0.0f;
+        float distance = 0.0f;
+        std::uint32_t color = kDefaultItemColor;
+        char text[96] = {};
+    };
+
     const char *FindItemName(std::uint64_t id);
+    Stats GetStats();
+    std::size_t CopyRadarLoot(RadarLootItem *out, std::size_t maxCount);
     void Draw(ImDrawList *draw);
 }
