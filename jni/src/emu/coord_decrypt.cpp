@@ -24,6 +24,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 extern pid_t game_pid;
@@ -208,6 +209,8 @@ std::vector<uint8_t> g_cachedShellcode;
 constexpr const char *kEvidenceDisasmPath = "/sdcard/QingQingliyuan_dec.txt";
 int g_evidenceCandidates = 0;
 bool g_componentDumped = false;
+std::unordered_set<uint64_t> g_dumpedComponents;
+std::unordered_set<uint64_t> g_dumpedEvidenceEntries;
 
 void AppendEvidenceLine(const char *format, ...)
 {
@@ -346,15 +349,16 @@ void CloseDecryptLocked()
 	g_cachedShellcodeBase = 0;
 	g_cachedShellcodeSize = 0;
 	std::vector<uint8_t>().swap(g_cachedShellcode);
-	g_evidenceCandidates = 0;
-	g_componentDumped = false;
 	g_plainJumps = 0;
 	g_encCipherSeen.clear();
 }
 
 void DumpComponentOnce(uint64_t component)
 {
-	if (g_componentDumped || !IsPointer(component))
+	const uint64_t cleanComponent = Untag(component);
+	if (g_componentDumped || !IsPointer(cleanComponent))
+		return;
+	if (!g_dumpedComponents.insert(cleanComponent).second)
 		return;
 	g_componentDumped = true;
 
@@ -998,32 +1002,36 @@ bool TryInitFromBridge(uint64_t context, uint64_t entry, uint64_t component)
 		// 完整原因看 QingQingliyuan_emu.log 与 dec.txt 的 find_dec reason 行。
 		emu::SetLastError("外部模拟：find_dec 失败 madd=%u，原因见日志 find_dec reason",
 						  maddCount);
-		if (g_evidenceCandidates < 6)
+		if (g_evidenceCandidates < 6 &&
+			g_dumpedEvidenceEntries.insert(analysisEntry).second)
 		{
 			++g_evidenceCandidates;
+			const uint32_t dumpInsns =
+				std::min<uint32_t>(std::max<uint32_t>(methodInsns + 8U, 32U), 400U);
 			FILE *dump = std::fopen(kEvidenceDisasmPath, "a");
 			if (dump)
 			{
 				std::fprintf(dump,
-							 "\n=== cand %d ctx=0x%llX entry=0x%llX analysis=0x%llX end=0x%llX madd=%u ===\n",
+							 "\n=== cand %d ctx=0x%llX entry=0x%llX analysis=0x%llX end=0x%llX insns=%u madd=%u ===\n",
 							 g_evidenceCandidates,
 							 static_cast<unsigned long long>(context),
 							 static_cast<unsigned long long>(entry),
 							 static_cast<unsigned long long>(analysisEntry),
 							 static_cast<unsigned long long>(methodEnd),
+							 methodInsns,
 							 maddCount);
-				g_findDec.dump_entry_text(dump, analysisEntry, 2200);
+				g_findDec.dump_entry_text(dump, analysisEntry, dumpInsns);
 				std::fclose(dump);
-				std::printf("[bridge] evidence appended: %s (cand %d)\n",
-							kEvidenceDisasmPath, g_evidenceCandidates);
+				std::printf("[bridge] evidence appended: %s (cand %d, insns=%u)\n",
+							kEvidenceDisasmPath, g_evidenceCandidates, dumpInsns);
 				if (g_evidenceCandidates <= 3)
 				{
-					// 日志里也留一份前 400 条：只要重新导出 QingQingliyuan_emu.log
-					// 就能直接看到失败候选的反汇编，不用再单独取文件。
-					std::printf("--- cand %d disasm @0x%llX (first 400) ---\n",
+					// 日志里也留一份当前方法体（上限 400 条），避免溢出到后续函数。
+					std::printf("--- cand %d disasm @0x%llX (limit %u) ---\n",
 								g_evidenceCandidates,
-								static_cast<unsigned long long>(analysisEntry));
-					g_findDec.dump_entry_text(stdout, analysisEntry, 400);
+								static_cast<unsigned long long>(analysisEntry),
+								dumpInsns);
+					g_findDec.dump_entry_text(stdout, analysisEntry, dumpInsns);
 					std::printf("--- end cand %d ---\n", g_evidenceCandidates);
 				}
 			}
@@ -1770,5 +1778,9 @@ void Reset()
 {
 	std::lock_guard<std::mutex> lock(g_mutex);
 	CloseDecryptLocked();
+	g_evidenceCandidates = 0;
+	g_componentDumped = false;
+	g_dumpedComponents.clear();
+	g_dumpedEvidenceEntries.clear();
 }
 } // namespace CoordDecrypt

@@ -1,5 +1,6 @@
 #include "decrypt/coordinate_decrypt_lab.h"
 
+#include "decrypt/arm64_bridge_pattern.h"
 #include "decrypt/udp_self_test.h"
 
 #ifdef __ANDROID__
@@ -972,6 +973,43 @@ TrackReport CoordinateDecryptLab::RunExternalSimTrack()
         RecordCase(tr, "SimRuntime_JumpSuppress_Hold_SessionReset", ok,
                    ok ? "100cm jump suppressed -> WindowUnchanged hold -> session reset accept"
                       : "Jump suppress / hold / session reset failed");
+    }
+
+    // 5. BridgeLocator/FindDec 指令指纹回归：排除 MUL/SMULL(Ra=31) 与 LDP/无关栈槽，匹配 MADD+STR[sp]
+    {
+        using namespace coord_dec::pattern;
+        const uint32_t mulOnly[] = {
+            0x9B0A7D28U, // MUL X8, X9, X10 (MADD XZR)
+            0x9B2A7D28U, // SMULL X8, W9, W10 (SMADDL XZR)
+            0xF9000BE8U, // STR X8, [SP, #0x10]
+            0xD65F03C0U, // RET
+        };
+        const uint32_t fuobjectNoSpill[] = {
+            0x9B2A2D28U, // SMADDL X8, W9, W10, X11
+            0x9B2A2D28U, // SMADDL X8, W9, W10, X11
+            0xA94127E8U, // LDP X8, X9, [SP, #0x10] (load, not store)
+            0xF9000BECU, // STR X12, [SP, #0x10] (unrelated reg)
+            0xD65F03C0U, // RET
+        };
+        const uint32_t validHashSpill[] = {
+            0x9B0A2D28U, // MADD X8, X9, X10, X11
+            0xF9000BE8U, // STR X8, [SP, #0x10]
+            0xD65F03C0U, // RET
+        };
+
+        const EntryFingerprint fpMul = FingerprintCodeBuffer(
+            reinterpret_cast<const uint8_t *>(mulOnly), sizeof(mulOnly));
+        const EntryFingerprint fpObj = FingerprintCodeBuffer(
+            reinterpret_cast<const uint8_t *>(fuobjectNoSpill), sizeof(fuobjectNoSpill));
+        const EntryFingerprint fpValid = FingerprintCodeBuffer(
+            reinterpret_cast<const uint8_t *>(validHashSpill), sizeof(validHashSpill));
+
+        const bool ok = (fpMul.madd == 0 && !HasAlgorithmShape(fpMul)) &&
+                        (fpObj.madd == 2 && fpObj.secondMadd && !fpObj.stackStore && !HasAlgorithmShape(fpObj)) &&
+                        (fpValid.madd == 1 && fpValid.stackStore && HasAlgorithmShape(fpValid));
+        RecordCase(tr, "BridgePattern_MulRejection_And_SpillChain", ok,
+                   ok ? "MUL/SMULL(Ra=31) + FUObjectArray/LDP rejected; MADD+STR[sp] matched"
+                      : "Bridge pattern fingerprint mismatch");
     }
 
     FinalizeTrack(tr, timer);

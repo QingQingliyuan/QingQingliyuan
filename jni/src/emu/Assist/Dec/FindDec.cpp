@@ -310,6 +310,7 @@ namespace coord_dec {
 				<< " start=0x" << dfm_dec_format::Format("{:x}", entry ? entry->start_address() : 0)
 				<< " end=0x" << dfm_dec_format::Format("{:x}", entry ? entry->end_address() : 0)
 				<< std::endl;
+			last_error = "hash_binary_search failed: 方法体内无 MADD/SMADDL 指令";
 			return false;
 		}
 
@@ -356,6 +357,7 @@ namespace coord_dec {
 
 		if (!hash_end) {
 			std::cout << "found hash end failed" << std::endl;
+			last_error = "hash_binary_search failed: 存在 MADD/SMADDL 但未找到 mov #1 + [sp] 存储链";
 			return false;
 		}
 
@@ -377,8 +379,13 @@ namespace coord_dec {
 
 		arm64_reg reg = entry->reg(madd, 3);
 		uint32_t stp = madd;
+		std::set<uint32_t> visited_stp;
 
-		while (true) {
+		for (int hop = 0; hop < 16; ++hop) {
+			if (!visited_stp.insert(stp).second) {
+				last_error = "hash_binary_search failed: find_pool_ptr_offset 栈追溯成环";
+				return false;
+			}
 
 			uint32_t pool_ptr_calc_b = entry->find_reverse([&](finder& f) {
 				f.is_b();
@@ -386,6 +393,7 @@ namespace coord_dec {
 
 			if (!pool_ptr_calc_b) {
 				std::cout << "[pool_ptr_offset]pool_ptr_calc_b not found" << std::endl;
+				last_error = "hash_binary_search failed: find_pool_ptr_offset 未找到前驱分支块(pool_ptr_calc_b)";
 				return false;
 			}
 
@@ -402,9 +410,12 @@ namespace coord_dec {
 			std::set<mem_param> pool_ptr_calc_params;
 			int32_t disp = 0;
 			pool_ptr_calc.list_mem_param(reg, pool_ptr_calc_params);
+			const int32_t v87_disp = (v87_supported && v87_str_point != 0)
+				? entry->mem_disp(v87_str_point, 1)
+				: 0;
 			for (auto p : pool_ptr_calc_params) {
 
-				if (p.disp == entry->mem_disp(v87_str_point, 1)) {
+				if (v87_supported && v87_str_point != 0 && p.disp == v87_disp) {
 					if (p.offset.size() > 0) {
 						pool_ptr_offset = p.offset[0];
 					}
@@ -428,6 +439,8 @@ namespace coord_dec {
 
 			if (disp == 0) {
 				std::cout << "[pool_ptr_offset]pool ptr str not found" << std::endl;
+				last_error = "hash_binary_search failed: pool_ptr_calc 未解析到 [sp] 8字节槽位";
+				return false;
 			}
 
 			stp = entry->find([&](finder& f) {
@@ -436,6 +449,7 @@ namespace coord_dec {
 
 			if (!stp) {
 				std::cout << "[pool_ptr_offset]stp" << std::endl;
+				last_error = "hash_binary_search failed: 未找到 pool ptr 栈槽回写(stp/str [sp])";
 				return false;
 			}
 
@@ -443,6 +457,7 @@ namespace coord_dec {
 
 			if (reg == ARM64_REG_INVALID) {
 				std::cout << "[pool_ptr_offset]reg" << std::endl;
+				last_error = "hash_binary_search failed: pool ptr 栈槽源寄存器无效";
 				return false;
 			}
 
@@ -450,7 +465,7 @@ namespace coord_dec {
 				   static_cast<unsigned long long>(entry->address(stp)));
 		}
 
-
+		last_error = "hash_binary_search failed: find_pool_ptr_offset 超过最大追溯跳数(16)";
 		return false;
 	}
 
@@ -916,7 +931,8 @@ namespace coord_dec {
 		}
 
 		if (!analyze_hash_binary_search()) {
-			last_error = "hash_binary_search failed: MADD/SMADDL + STP/STR[sp] 链未闭合（二分查找块或 pool 指针未定位）";
+			if (last_error.empty())
+				last_error = "hash_binary_search failed: MADD/SMADDL + STP/STR[sp] 链未闭合（二分查找块或 pool 指针未定位）";
 			std::cout << "analyze hash binary search failed" << std::endl;
 			return -1;
 		}

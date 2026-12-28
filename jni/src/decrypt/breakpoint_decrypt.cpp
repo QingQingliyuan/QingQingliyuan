@@ -187,6 +187,7 @@ bool g_recheck_fn_done = false;
 bool g_using_call_site = false;
 bool g_single_slot = false;
 int g_last_install_errno = 0;
+int g_enospc_retry_count = 0;
 int g_logged_single_slot_hits = 0;
 
 uint64_t g_total_hits = 0;
@@ -321,15 +322,19 @@ void BuildThreadCandidates(int32_t pid)
     ThreadCandidate leader{};
     leader.tid = pid;
     leader.name = "tgid";
-    leader.priority = 0;
+    // 优先挂 GameThread/RenderThread/TaskGraph 等工作线程，tgid 作为兜底放在其后，
+    // 避免启动即在 tgid 占满槽位 8s 后轮换引发 ENOSPC 跳过真正 GameThread。
+    leader.priority = 10;
     leader.cpu_ticks = ReadThreadCpuTicks(pid, pid);
-    g_thread_candidates.push_back(leader);
 
     char taskDir[64]{};
     std::snprintf(taskDir, sizeof(taskDir), "/proc/%d/task", pid);
     DIR *dir = ::opendir(taskDir);
     if (!dir)
+    {
+        g_thread_candidates.push_back(std::move(leader));
         return;
+    }
 
     std::vector<ThreadCandidate> extras;
     while (dirent *entry = ::readdir(dir))
@@ -378,14 +383,16 @@ void BuildThreadCandidates(int32_t pid)
     }
     ::closedir(dir);
 
+    extras.push_back(std::move(leader));
+
     std::sort(extras.begin(), extras.end(), [](const ThreadCandidate &a, const ThreadCandidate &b) {
         if (a.priority != b.priority)
             return a.priority < b.priority;
         return a.cpu_ticks > b.cpu_ticks;
     });
 
-    constexpr size_t kMaxExtra = 10;
-    for (size_t i = 0; i < extras.size() && i < kMaxExtra; ++i)
+    constexpr size_t kMaxCandidates = 11;
+    for (size_t i = 0; i < extras.size() && i < kMaxCandidates; ++i)
         g_thread_candidates.push_back(std::move(extras[i]));
 
     std::string summary;
@@ -671,6 +678,7 @@ bool InstallBreakpointsForTid(int32_t targetTid, const char *tidName)
             g_install_fail_ms = 0;
             g_install_cooldown_ms = 0;
             g_last_install_errno = 0;
+            g_enospc_retry_count = 0;
             std::snprintf(g_phase, sizeof(g_phase), "单槽轮询");
             char msg[160]{};
             std::snprintf(msg, sizeof(msg),
@@ -739,6 +747,7 @@ bool InstallBreakpointsForTid(int32_t targetTid, const char *tidName)
     g_install_ms = NowMs();
     g_install_fail_ms = 0;
     g_install_cooldown_ms = 0;
+    g_enospc_retry_count = 0;
     std::snprintf(g_phase, sizeof(g_phase), "轮询命中");
     SetError("-");
     EMU_LOGI("%s: breakpoints installed tid=%d(%s) brps=%d slots=%d source=%s entry=0x%llX(h=0x%llX) ret=0x%llX(h=0x%llX) probe=0x%llX(h=0x%llX)",
@@ -1747,6 +1756,7 @@ void Reset()
     g_using_call_site = false;
     g_single_slot = false;
     g_last_install_errno = 0;
+    g_enospc_retry_count = 0;
     g_logged_single_slot_hits = 0;
     g_last_init_try_ms = 0;
     g_last_scan_try_ms = 0;
@@ -1898,8 +1908,16 @@ void Tick(int32_t pid, uint64_t libUE4)
         {
             const uint64_t failNow = NowMs();
             g_install_fail_ms = failNow;
-            if (g_thread_candidates.size() > 1)
+            if (g_last_install_errno == ENOSPC && g_enospc_retry_count < 2)
             {
+                ++g_enospc_retry_count;
+                g_install_cooldown_ms = 250;
+                EMU_LOGW("%s: install ENOSPC on tid=%d(%s), retry #%d/2 in 250ms",
+                         LogTag(), tc.tid, tc.name.c_str(), g_enospc_retry_count);
+            }
+            else if (g_thread_candidates.size() > 1)
+            {
+                g_enospc_retry_count = 0;
                 const size_t nextIdx = (curIdx + 1) % g_thread_candidates.size();
                 if (nextIdx == 0)
                 {
@@ -1921,6 +1939,7 @@ void Tick(int32_t pid, uint64_t libUE4)
             }
             else
             {
+                g_enospc_retry_count = 0;
                 g_install_cooldown_ms = 2000;
             }
             return;
@@ -2021,21 +2040,14 @@ void Tick(int32_t pid, uint64_t libUE4)
                      static_cast<unsigned long long>(waitMs),
                      static_cast<unsigned long long>(total_probe),
                      nextTc.tid, nextTc.name.c_str());
-            std::snprintf(g_phase, sizeof(g_phase), "轮换线程");
+            std::snprintf(g_phase, sizeof(g_phase), "轮换释放");
             UninstallBreakpoints();
-            if (!InstallBreakpointsForTid(nextTc.tid, nextTc.name.c_str()))
-            {
-                const uint64_t failNow = NowMs();
-                g_install_fail_ms = failNow;
-                const size_t fallbackIdx = (g_thread_idx + 1) % g_thread_candidates.size();
-                g_thread_idx = fallbackIdx;
-                g_install_cooldown_ms = (fallbackIdx == 0) ? 3000 : 250;
-                const ThreadCandidate &nx = g_thread_candidates[g_thread_idx];
-                EMU_LOGW("%s: install failed after rotate on tid=%d(%s) errno=%d(%s), rotating to tid=%d(%s)",
-                         LogTag(), nextTc.tid, nextTc.name.c_str(),
-                         g_last_install_errno, std::strerror(g_last_install_errno),
-                         nx.tid, nx.name.c_str());
-            }
+            g_recheck_fn_done = false;
+            g_enospc_retry_count = 0;
+            // 非阻塞释放窗口：先卸载旧槽并返回，50ms 后在下一轮 Tick 安装新线程，
+            // 避免同毫秒紧接 twt_bp_inst 触发内核 ENOSPC 跳过核心线程。
+            g_install_fail_ms = curNow;
+            g_install_cooldown_ms = (nextIdx == 0) ? 500 : 50;
             return;
         }
 
@@ -2066,7 +2078,11 @@ void Tick(int32_t pid, uint64_t libUE4)
             g_ret_candidates = std::move(rets);
             g_ret_candidate_idx = 0;
             g_target_pc = g_ret_candidates[0];
-            InstallBreakpointsForTid(g_bp_tid, g_bp_tid_name);
+            if (!InstallBreakpointsForTid(g_bp_tid, g_bp_tid_name))
+            {
+                g_install_fail_ms = NowMs();
+                g_install_cooldown_ms = 100;
+            }
             return;
         }
         EMU_LOGW("%s: hot probe hit=%llu on 0x%llX while entry_hits=0 on decryptFn=0x%llX",
