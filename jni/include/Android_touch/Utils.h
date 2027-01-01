@@ -1,43 +1,16 @@
 #ifndef GAMEHELPER_UTILS_H
 #define GAMEHELPER_UTILS_H
 
-#include <cstring>
-#include <fcntl.h>
-#include <unistd.h>
+#include "FileUtils.h"
+#include "StringUtils.h"
+
+#include <cstdint>
 #include <cstdlib>
-#include <sys/system_properties.h>
 #include <ctime>
-#include <string>
+#include <iterator>
 #include <jni.h>
 #include <random>
-#include <algorithm>
-//#include "Log.h"
-
-inline bool isStartWith(const std::string &str, const char *check) {
-    return (str.rfind(check, 0) == 0);
-}
-
-inline bool isEqual(char *s1, const char *s2) {
-    return (strcmp(s1, s2) == 0);
-}
-
-inline bool isEqual(const std::string &s1, const char *check) {
-    std::string s2(check);
-    return (s1 == s2);
-}
-
-inline bool isEqual(const std::string &s1, const std::string &s2) {
-    return (s1 == s2);
-}
-
-inline bool isContain(const std::string &str, const std::string &check) {
-    size_t found = str.find(check);
-    return (found != std::string::npos);
-}
-
-inline void trimStr(std::string &str) {
-    str.erase(std::remove(str.begin(), str.end(), ' '), str.end());
-}
+#include <sys/system_properties.h>
 
 inline std::string getSystemProperty(const char *name) {
     char tmp[PROP_VALUE_MAX]{0};
@@ -73,44 +46,6 @@ inline int getAndroidVersion() {
 
     var = std::stoi(getSystemProperty("ro.build.version.release"));
     return var;
-}
-
-inline size_t ReadFile(const char *path, void *buff, size_t size) {
-    int fd = open(path, O_RDONLY);
-    if (fd > 0) {
-        auto len = read(fd, buff, size);
-        close(fd);
-        return len;
-    }
-    return 0;
-}
-
-inline std::string ReadFile(const std::string &path) {
-    std::string str;
-    int fd = open(path.c_str(), O_RDONLY);
-    if (fd > 0) {
-        char buff[4096]{0};
-        ssize_t len;
-        while ((len = read(fd, buff, sizeof(buff))) > 0) {
-            str.append(buff, len);
-        }
-        close(fd);
-    }
-    return str;
-}
-
-inline size_t WriteFile(const char *path, void *buff, size_t size) {
-    int fd = open(path, O_WRONLY | O_CREAT, 0666);
-    if (fd > 0) {
-        auto len = write(fd, buff, size);
-        close(fd);
-        return len;
-    }
-    return 0;
-}
-
-inline size_t WriteFile(const std::string &path, const std::string &str) {
-    return WriteFile(path.c_str(), (void *) str.c_str(), str.size());
 }
 
 inline void genRandomString(char *string, int length) {
@@ -213,29 +148,13 @@ inline uint8_t *FindBytes(const uint8_t *dest, size_t dest_n, const uint8_t *src
     return nullptr;
 }
 
-inline bool isFileExist(const char *name) {
-    if (access(name, F_OK) == 0) {
-        return true;
-    }
-    return false;
-}
-
-inline bool isAlphaNumericString(const char *str) {
-    while (*str) {
-        if (!isalnum(*str)) {
-            return false;
-        }
-        str++;
-    }
-    return true;
-}
-
-
 inline std::string getJString(JNIEnv *env, jstring jstr) {
     if (jstr == nullptr || env == nullptr) {
         return {};
     }
     const char *cstr = env->GetStringUTFChars(jstr, nullptr);
+    if (!cstr)
+        return {};
     std::string str(cstr);
     env->ReleaseStringUTFChars(jstr, cstr);
     return str;
@@ -247,71 +166,5 @@ inline int getRandomNumber(int minNumber, int maxNumber) {
     std::uniform_int_distribution<int> distribution(minNumber, maxNumber);
     return distribution(gen);
 }
-
-inline std::vector<std::string> split(const std::string &s, const char &delim = ' ') {
-    std::vector<std::string> tokens;
-    size_t lastPos = s.find_first_not_of(delim, 0);
-    size_t pos = s.find(delim, lastPos);
-    while (lastPos != std::string::npos) {
-        tokens.emplace_back(s.substr(lastPos, pos - lastPos));
-        lastPos = s.find_first_not_of(delim, pos);
-        pos = s.find(delim, lastPos);
-    }
-    return tokens;
-}
-
-inline std::string fileNameFromPath(const std::string &filePath) {
-    std::string filename;
-    const size_t last_slash_idx = filePath.find_last_of("/\\");
-    if (std::string::npos != last_slash_idx)
-        filename = filePath.substr(last_slash_idx + 1);
-    return filename;
-}
-
-inline std::string fileDirectory(const std::string &filePath) {
-    std::string directory;
-    const size_t last_slash_idx = filePath.find_last_of("/\\");
-    if (std::string::npos != last_slash_idx)
-        directory = filePath.substr(0, last_slash_idx);
-    return directory;
-}
-
-inline std::string fileExtension(const std::string &filePath) {
-    std::string ext;
-    const size_t last_slash_idx = filePath.find_last_of(".");
-    if (std::string::npos != last_slash_idx)
-        ext = filePath.substr(last_slash_idx + 1);
-    return ext;
-}
-
-inline void Trim(std::string &str) {
-    // https://www.techiedelight.com/remove-whitespaces-string-cpp/
-    str.erase(std::remove_if(str.begin(), str.end(), [](char c) {
-                  return (c == ' ' || c == '\n' || c == '\r' ||
-                          c == '\t' || c == '\v' || c == '\f');
-              }),
-              str.end());
-}
-
-inline bool ValidateHex(std::string &hex) {
-    if (hex.empty())
-        return false;
-
-    if (hex.compare(0, 2, "0x") == 0)
-        hex.erase(0, 2);
-
-    Trim(hex); // first remove spaces
-
-    if (hex.length() < 2 || hex.length() % 2 != 0)
-        return false;
-
-    for (size_t i = 0; i < hex.length(); i++) {
-        if (!std::isxdigit((unsigned char) hex[i]))
-            return false;
-    }
-
-    return true;
-}
-
 
 #endif

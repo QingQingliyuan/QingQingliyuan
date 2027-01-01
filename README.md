@@ -4,6 +4,28 @@ Android arm64 user-mode overlay kernel for `com.tencent.tmgp.dfm`, built with th
 Android NDK. UI: ImGui (SurfaceFlinger overlay). Data path: external driver
 (kernel module) `read_process` / `execute_pacga`.
 
+## Version and verification scope
+
+[REPO.md](REPO.md) records the v86 integration. The v40 notes and the older
+runtime descriptions below describe those releases. The experiment introduced
+in PR #5 was reverted in PR #6. The Git trees at `8cf38e6` and `0650b39` are
+identical. Historical device results do not establish the behavior of a new build.
+
+## Common component tests
+
+Run these checks from the repository root on Linux with GNU Make and a C++17
+compiler. The second command requires AddressSanitizer and UndefinedBehaviorSanitizer.
+
+```sh
+make -C tests/common -j4 check
+make -C tests/common -j4 SANITIZE=1 check
+```
+
+The tests cover file, string and vector helpers, ImGui widgets, texture loading
+and resource cleanup. They use the bundled ImGui and stb_image sources with a
+test window and renderer. They do not run the Android application, hardware
+graphics backends, kernel modules or breakpoint code.
+
 ## Layout
 
 ```
@@ -69,7 +91,7 @@ Runtime behavior:
 Key lines: `objects-scan HIT/MISS`, `ULevel 数组链命中`,
 `GWorld 槽命中`, `init_game OK`, `globals: GNames(...) OK/BAD`.
 
-## Decrypt
+## Decrypt (v40 historical notes)
 
 Default off. The decrypt page offers: off / coordinate decrypt / UDP decrypt /
 external emulation decrypt (Unicorn + PACGA oracle) / breakpoint decrypt (v40, TwT HW BP).

@@ -9,6 +9,7 @@
 #include <memory>
 #include "vulkan_wrapper.h"
 #include "AndroidImgui.h"
+#include <cstdio>
 #include "imgui_impl_vulkan.h"
 
 class VulkanGraphics : public AndroidImgui {
@@ -40,7 +41,7 @@ private:
     int m_LastHeight = 0;
 public:
     VulkanGraphics() {
-		snprintf(RenderName, sizeof(RenderName), "Vulkan");
+        std::snprintf(RenderName, sizeof(RenderName), "Vulkan");
     }
     bool Create() override;
 

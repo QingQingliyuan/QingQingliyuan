@@ -1,10 +1,7 @@
 #ifndef ANDROIDIMGUI_ANDROIDIMGUI_H
 #define ANDROIDIMGUI_ANDROIDIMGUI_H
 
-#include <memory>
-#include <functional>
 #include <vector>
-
 
 struct ANativeWindow;
 struct ImDrawData;
@@ -14,24 +11,20 @@ struct BaseTexData {
     int Width = 0;
     int Height = 0;
     int Channels = 0;
-
-    BaseTexData() = default;
-
-    BaseTexData(BaseTexData &other) = default;
 };
 
 struct TextureInfo {
     unsigned long long DS = 0;
-    int w;
-    int h;
+    int w = 0;
+    int h = 0;
 };
 
 struct TextureInfo_gif {
     unsigned long long *DS = nullptr;
-    int *delays;
-    int frames;
-    int w;
-    int h;
+    int *delays = nullptr;
+    int frames = 0;
+    int w = 0;
+    int h = 0;
 };
 
 class AndroidImgui {
@@ -42,11 +35,13 @@ protected:
     bool m_Initialized = false;
 
     std::vector<BaseTexData *> m_Textures;
-public:
-    char RenderName[16];
 
 public:
+    char RenderName[16]{};
+
     AndroidImgui() = default;
+    AndroidImgui(const AndroidImgui &) = delete;
+    AndroidImgui &operator=(const AndroidImgui &) = delete;
 
     virtual ~AndroidImgui() = default;
 
@@ -61,14 +56,21 @@ public:
     TextureInfo LoadTextureFromFile(const char *filepath);
 
     TextureInfo LoadTextureFromMemory(void *data, int len);
+
+    // Free the returned metadata once with FreeGifMetadata. Do not free copies.
+    // Textures remain owned by the renderer until deletion or Shutdown().
     TextureInfo_gif LoadTextureFromMemory_gif(void *data, int len);
+
+    static void FreeGifMetadata(TextureInfo_gif &gif);
 
     void DeleteTexture(BaseTexData *tex_data);
 
     void DeleteTextureByID(unsigned long long texture_id);
-    
+
 private:
-    TextureInfo LoadTextureData(const std::function<unsigned char *(BaseTexData *)> &loadFunc);
+    void ReleaseWindow();
+    TextureInfo UploadTexture(BaseTexData info, unsigned char *pixels);
+    void EraseTexture(std::vector<BaseTexData *>::iterator it);
 
     virtual bool Create() = 0;
 

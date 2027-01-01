@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <cstdlib>
+#include <memory>
 #include <android/native_window.h>
 #include "AndroidImgui.h"
 #include "imgui.h"
@@ -14,10 +17,7 @@ bool AndroidImgui::Init_Render(ANativeWindow *window, float width, float height)
 
     ANativeWindow_acquire(window);
     if (!Create()) {
-        ANativeWindow_release(window);
-        m_Window = nullptr;
-        m_Width = 0.0f;
-        m_Height = 0.0f;
+        ReleaseWindow();
         return false;
     }
 
@@ -29,13 +29,12 @@ bool AndroidImgui::Init_Render(ANativeWindow *window, float width, float height)
     io.IniFilename = nullptr;
     io.LogFilename = nullptr;
     io.DisplaySize = {width, height};
-    //io.FontGlobalScale = 1.3f;
-    // Setup Dear ImGui style
-    //ImGui::StyleColorsDark();
-    //ImGui::StyleColorsLight(); //白
-    //style.ScaleAllSizes(1.5);
-    //style.WindowRounding = 3.f;
-    My_ImGui_ImplAndroid_Init(window);
+    if (!My_ImGui_ImplAndroid_Init(window)) {
+        ImGui::DestroyContext();
+        Cleanup();
+        ReleaseWindow();
+        return false;
+    }
 
     Setup();
     m_Initialized = true;
@@ -63,7 +62,7 @@ void AndroidImgui::Shutdown() {
     if (!m_Initialized)
         return;
 
-    for (auto &texture: m_Textures) {
+    for (auto *texture : m_Textures) {
         RemoveTexture(texture);
     }
     m_Textures.clear();
@@ -71,117 +70,111 @@ void AndroidImgui::Shutdown() {
     My_ImGui_ImplAndroid_Shutdown();
     ImGui::DestroyContext();
     Cleanup();
+    ReleaseWindow();
+    m_Initialized = false;
+}
+
+void AndroidImgui::ReleaseWindow() {
     ANativeWindow_release(m_Window);
     m_Window = nullptr;
     m_Width = 0.0f;
     m_Height = 0.0f;
-    m_Initialized = false;
 }
 
-TextureInfo AndroidImgui::LoadTextureData(const std::function<unsigned char *(BaseTexData *)> &loadFunc) {
-    TextureInfo ret_data{};
-    if (!m_Initialized)
-        return ret_data;
+namespace {
+using Image = std::unique_ptr<stbi_uc, decltype(&stbi_image_free)>;
+constexpr int kChannels = STBI_rgb_alpha;
+} // namespace
 
-    BaseTexData tex_data{};
+TextureInfo AndroidImgui::UploadTexture(BaseTexData info, unsigned char *pixels) {
+    if (!pixels || info.Width <= 0 || info.Height <= 0)
+        return {};
 
-    tex_data.Channels = 4;
-    unsigned char *image_data = loadFunc(&tex_data);
-    if (image_data == nullptr)
-        return ret_data;
+    info.Channels = kChannels;
+    auto release = [this](BaseTexData *texture) { RemoveTexture(texture); };
+    std::unique_ptr<BaseTexData, decltype(release)> texture(LoadTexture(&info, pixels), release);
+    if (!texture)
+        return {};
 
-    auto result = LoadTexture(&tex_data, image_data);
-
-    stbi_image_free(image_data);
-
-    if (result == nullptr)
-        return ret_data;
-
-    m_Textures.push_back(result);
-    ret_data.DS = (unsigned long long)result->DS;
-    ret_data.w = result->Width;
-    ret_data.h = result->Height;
-    //delete(result);
-    return ret_data;
+    m_Textures.push_back(texture.get());
+    const auto *result = texture.release();
+    return {reinterpret_cast<unsigned long long>(result->DS), result->Width, result->Height};
 }
 
 TextureInfo AndroidImgui::LoadTextureFromFile(const char *filepath) {
-    return LoadTextureData([filepath](BaseTexData *tex_data) {
-        return stbi_load(filepath, &tex_data->Width, &tex_data->Height, nullptr, tex_data->Channels);
-    });
+    if (!m_Initialized || !filepath || !*filepath)
+        return {};
+
+    BaseTexData info;
+    Image pixels(stbi_load(filepath, &info.Width, &info.Height, nullptr, kChannels), stbi_image_free);
+    return UploadTexture(info, pixels.get());
 }
 
 TextureInfo AndroidImgui::LoadTextureFromMemory(void *data, int len) {
-    return LoadTextureData([data, len](BaseTexData *tex_data) {
-        return stbi_load_from_memory((const stbi_uc *) data, len, &tex_data->Width, &tex_data->Height, nullptr, tex_data->Channels);
-    });
+    if (!m_Initialized || !data || len <= 0)
+        return {};
+
+    BaseTexData info;
+    Image pixels(stbi_load_from_memory(static_cast<const stbi_uc *>(data), len,
+                                       &info.Width, &info.Height, nullptr, kChannels),
+                 stbi_image_free);
+    return UploadTexture(info, pixels.get());
 }
 
 TextureInfo_gif AndroidImgui::LoadTextureFromMemory_gif(void *data, int len) {
-    int w, h, n;
-    int *delays = NULL, frames = 0;
-    TextureInfo_gif textureInfo_gif{};
-    if (!m_Initialized)
-        return textureInfo_gif;
+    if (!m_Initialized || !data || len <= 0)
+        return {};
 
-    stbi_uc *gif_alldata = stbi_load_gif_from_memory((const stbi_uc *) data, len, &delays, &w, &h, &frames, &n, 4);
-    if (gif_alldata == nullptr || frames <= 0 || w <= 0 || h <= 0) {
-        stbi_image_free(gif_alldata);
-        stbi_image_free(delays);
-        return textureInfo_gif;
-    }
-    textureInfo_gif.DS = (ImTextureID *)malloc(
-            sizeof(ImTextureID) * static_cast<std::size_t>(frames));
-    if (textureInfo_gif.DS == nullptr) {
-        stbi_image_free(gif_alldata);
-        stbi_image_free(delays);
-        return textureInfo_gif;
-    }
-    for (int vi = 0; vi < frames; vi++) {
-        BaseTexData tex_data{};
-        tex_data.Width = w;
-        tex_data.Height = h;
-        tex_data.Channels = 4;
-        stbi_uc *image_data = (stbi_uc *)(gif_alldata + (vi * w * h * 4));
-        auto result = LoadTexture(&tex_data, image_data);
-        if (result != nullptr) {
-            m_Textures.push_back(result);
-            textureInfo_gif.DS[vi] = (unsigned long long)result->DS;
-        } else {
-            textureInfo_gif.DS[vi] = 0;
-        }
-    }
-    stbi_image_free((void *)gif_alldata);        
-    textureInfo_gif.w = w;
-    textureInfo_gif.h = h;
-    textureInfo_gif.frames = frames;
-    textureInfo_gif.delays = delays;
-    return textureInfo_gif;
+    BaseTexData info;
+    int frames = 0;
+    int channels = 0;
+    int *delays = nullptr;
+    Image pixels(stbi_load_gif_from_memory(static_cast<const stbi_uc *>(data), len, &delays,
+                                           &info.Width, &info.Height, &frames, &channels, kChannels),
+                 stbi_image_free);
+    // On allocation failure stb already freed delays and may leave a dangling pointer.
+    if (!pixels)
+        return {};
+
+    std::unique_ptr<int, decltype(&stbi_image_free)> times(delays, stbi_image_free);
+    if (frames <= 0 || info.Width <= 0 || info.Height <= 0)
+        return {};
+
+    using FrameId = unsigned long long;
+    std::unique_ptr<FrameId[], decltype(&std::free)> ids(
+        static_cast<FrameId *>(std::calloc(frames, sizeof(FrameId))), std::free);
+    if (!ids)
+        return {};
+
+    const auto stride = static_cast<std::size_t>(info.Width) * info.Height * kChannels;
+    for (int i = 0; i < frames; ++i)
+        ids[i] = UploadTexture(info, pixels.get() + i * stride).DS;
+
+    return {ids.release(), times.release(), frames, info.Width, info.Height};
 }
 
+void AndroidImgui::FreeGifMetadata(TextureInfo_gif &gif) {
+    std::free(gif.DS);
+    stbi_image_free(gif.delays);
+    gif = {};
+}
 
-
-
-void AndroidImgui::DeleteTexture(BaseTexData *tex_data) {
-    auto it = std::find(m_Textures.begin(), m_Textures.end(), tex_data);
+void AndroidImgui::EraseTexture(std::vector<BaseTexData *>::iterator it) {
     if (it == m_Textures.end())
         return;
 
     BaseTexData *texture = *it;
     m_Textures.erase(it);
     RemoveTexture(texture);
+}
+
+void AndroidImgui::DeleteTexture(BaseTexData *tex_data) {
+    EraseTexture(std::find(m_Textures.begin(), m_Textures.end(), tex_data));
 }
 
 void AndroidImgui::DeleteTextureByID(unsigned long long texture_id) {
-    auto it = std::find_if(
-            m_Textures.begin(), m_Textures.end(),
-            [texture_id](const BaseTexData *texture) {
-                return reinterpret_cast<unsigned long long>(texture->DS) == texture_id;
-            });
-    if (it == m_Textures.end())
-        return;
-
-    BaseTexData *texture = *it;
-    m_Textures.erase(it);
-    RemoveTexture(texture);
+    EraseTexture(std::find_if(m_Textures.begin(), m_Textures.end(),
+                             [texture_id](const BaseTexData *texture) {
+                                 return reinterpret_cast<unsigned long long>(texture->DS) == texture_id;
+                             }));
 }

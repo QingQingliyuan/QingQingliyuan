@@ -4,6 +4,7 @@
 #include <cfloat>
 #include <cstdio>
 #include <cstring>
+#include <type_traits>
 
 namespace qqly::ui
 {
@@ -29,10 +30,8 @@ inline ImVec4 WithAlpha(const ImVec4 &c, float a)
 
 inline const char *DisplayEnd(const char *label)
 {
-    if (label == nullptr)
-        return "";
-    const char *hash = std::strstr(label, "##");
-    return hash != nullptr ? hash : (label + std::strlen(label));
+    // A null end pointer tells ImGui to draw the entire string.
+    return std::strstr(label, "##");
 }
 
 } // namespace
@@ -357,14 +356,20 @@ bool ToggleRow(const char *label, bool *v, const char *hint)
     return clicked;
 }
 
-bool SliderRowInt(const char *label, int *v, int vmin, int vmax, const char *fmt)
+namespace
+{
+
+template <typename T>
+bool SliderRow(const char *label, T *v, T vmin, T vmax, const char *fmt)
 {
     if (v == nullptr)
         return false;
 
     const char *textStart = label != nullptr ? label : "";
     const char *textEnd = DisplayEnd(textStart);
-    const char *format = (fmt != nullptr && fmt[0] != '\0') ? fmt : "%d";
+    constexpr bool isInt = std::is_same_v<T, int>;
+    constexpr const char *defaultFormat = isInt ? "%d" : "%.2f";
+    const char *format = (fmt && *fmt) ? fmt : defaultFormat;
 
     char valBuf[64]{};
     std::snprintf(valBuf, sizeof(valBuf), format, *v);
@@ -391,11 +396,12 @@ bool SliderRowInt(const char *label, int *v, int vmin, int vmax, const char *fmt
     ImGui::Dummy(ImVec2(availW, lineH + 2.0f));
 
     ImGui::SetNextItemWidth(-FLT_MIN);
-    const bool changed = ImGui::SliderInt(
-        "##slider_int",
+    const bool changed = ImGui::SliderScalar(
+        isInt ? "##slider_int" : "##slider_float",
+        isInt ? ImGuiDataType_S32 : ImGuiDataType_Float,
         v,
-        vmin,
-        vmax,
+        &vmin,
+        &vmax,
         "",
         ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_NoInput);
 
@@ -403,10 +409,9 @@ bool SliderRowInt(const char *label, int *v, int vmin, int vmax, const char *fmt
     const ImVec2 itemMax = ImGui::GetItemRectMax();
     if (vmax > vmin && itemMax.x > itemMin.x)
     {
-        const float ratio = std::clamp(
-            static_cast<float>(*v - vmin) / static_cast<float>(vmax - vmin),
-            0.0f,
-            1.0f);
+        const double span = static_cast<double>(vmax) - vmin;
+        const float ratio = static_cast<float>(
+            std::clamp((static_cast<double>(*v) - vmin) / span, 0.0, 1.0));
         const float fillX = itemMin.x + (itemMax.x - itemMin.x) * ratio;
         if (fillX > itemMin.x + 2.0f)
         {
@@ -423,70 +428,16 @@ bool SliderRowInt(const char *label, int *v, int vmin, int vmax, const char *fmt
     return changed;
 }
 
-bool SliderRowFloat(const char *label,
-                    float *v,
-                    float vmin,
-                    float vmax,
-                    const char *fmt)
+} // namespace
+
+bool SliderRowInt(const char *label, int *v, int vmin, int vmax, const char *fmt)
 {
-    if (v == nullptr)
-        return false;
+    return SliderRow(label, v, vmin, vmax, fmt);
+}
 
-    const char *textStart = label != nullptr ? label : "";
-    const char *textEnd = DisplayEnd(textStart);
-    const char *format = (fmt != nullptr && fmt[0] != '\0') ? fmt : "%.2f";
-
-    char valBuf[64]{};
-    std::snprintf(valBuf, sizeof(valBuf), format, *v);
-
-    const float availW = std::max(ImGui::GetContentRegionAvail().x, 100.0f);
-    const ImVec2 headerPos = ImGui::GetCursorScreenPos();
-    const float lineH = ImGui::GetTextLineHeight();
-    const ImVec2 valSize = ImGui::CalcTextSize(valBuf);
-    ImDrawList *dl = ImGui::GetWindowDrawList();
-
-    ImGui::PushID(textStart);
-
-    dl->AddText(
-        headerPos,
-        ImGui::GetColorU32(kTextPrimary),
-        textStart,
-        textEnd);
-    const float valX = std::max(headerPos.x + 8.0f, headerPos.x + availW - valSize.x);
-    dl->AddText(
-        ImVec2(valX, headerPos.y),
-        ImGui::GetColorU32(kAccent),
-        valBuf);
-    ImGui::Dummy(ImVec2(availW, lineH + 2.0f));
-
-    ImGui::SetNextItemWidth(-FLT_MIN);
-    const bool changed = ImGui::SliderFloat(
-        "##slider_float",
-        v,
-        vmin,
-        vmax,
-        "",
-        ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_NoInput);
-
-    const ImVec2 itemMin = ImGui::GetItemRectMin();
-    const ImVec2 itemMax = ImGui::GetItemRectMax();
-    if (vmax > vmin && itemMax.x > itemMin.x)
-    {
-        const float ratio = std::clamp((*v - vmin) / (vmax - vmin), 0.0f, 1.0f);
-        const float fillX = itemMin.x + (itemMax.x - itemMin.x) * ratio;
-        if (fillX > itemMin.x + 2.0f)
-        {
-            dl->AddRectFilled(
-                ImVec2(itemMin.x, itemMin.y),
-                ImVec2(fillX, itemMax.y),
-                ImGui::GetColorU32(WithAlpha(kAccent, 0.24f)),
-                ImGui::GetStyle().FrameRounding);
-        }
-    }
-
-    ImGui::PopID();
-    ImGui::Dummy(ImVec2(0.0f, 2.0f));
-    return changed;
+bool SliderRowFloat(const char *label, float *v, float vmin, float vmax, const char *fmt)
+{
+    return SliderRow(label, v, vmin, vmax, fmt);
 }
 
 bool SegmentedInt(const char *id,
@@ -581,48 +532,66 @@ bool SegmentedInt(const char *id,
     return changed;
 }
 
-bool PrimaryButton(const char *label, const ImVec2 &size)
+namespace
 {
-    ImGui::PushStyleColor(ImGuiCol_Button, kAccent);
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.420f, 0.816f, 1.000f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.220f, 0.678f, 0.922f, 1.00f));
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.047f, 0.067f, 0.098f, 1.00f));
+
+struct ButtonColors
+{
+    ImVec4 normal;
+    ImVec4 hovered;
+    ImVec4 active;
+    ImVec4 text;
+    ImVec4 border;
+};
+
+bool StyledButton(const char *label, const ImVec2 &size, const ButtonColors &colors)
+{
+    ImGui::PushStyleColor(ImGuiCol_Button, colors.normal);
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, colors.hovered);
+    ImGui::PushStyleColor(ImGuiCol_ButtonActive, colors.active);
+    ImGui::PushStyleColor(ImGuiCol_Text, colors.text);
+    ImGui::PushStyleColor(ImGuiCol_Border, colors.border);
     ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 0.0f);
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, colors.border.w > 0.0f ? 1.0f : 0.0f);
     const bool clicked = ImGui::Button(label, size);
     ImGui::PopStyleVar(2);
-    ImGui::PopStyleColor(4);
+    ImGui::PopStyleColor(5);
     return clicked;
+}
+
+} // namespace
+
+bool PrimaryButton(const char *label, const ImVec2 &size)
+{
+    return StyledButton(label, size, {
+        kAccent,
+        ImVec4(0.420f, 0.816f, 1.000f, 1.00f),
+        ImVec4(0.220f, 0.678f, 0.922f, 1.00f),
+        ImVec4(0.047f, 0.067f, 0.098f, 1.00f),
+        ImVec4()
+    });
 }
 
 bool GhostButton(const char *label, const ImVec2 &size)
 {
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.0f, 1.0f, 1.0f, 0.04f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1.0f, 1.0f, 1.0f, 0.09f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(1.0f, 1.0f, 1.0f, 0.14f));
-    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(1.0f, 1.0f, 1.0f, 0.12f));
-    ImGui::PushStyleColor(ImGuiCol_Text, kTextPrimary);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
-    const bool clicked = ImGui::Button(label, size);
-    ImGui::PopStyleVar(2);
-    ImGui::PopStyleColor(5);
-    return clicked;
+    return StyledButton(label, size, {
+        ImVec4(1.0f, 1.0f, 1.0f, 0.04f),
+        ImVec4(1.0f, 1.0f, 1.0f, 0.09f),
+        ImVec4(1.0f, 1.0f, 1.0f, 0.14f),
+        kTextPrimary,
+        ImVec4(1.0f, 1.0f, 1.0f, 0.12f)
+    });
 }
 
 bool DangerButton(const char *label, const ImVec2 &size)
 {
-    ImGui::PushStyleColor(ImGuiCol_Button, WithAlpha(kDanger, 0.18f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, WithAlpha(kDanger, 0.30f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonActive, WithAlpha(kDanger, 0.42f));
-    ImGui::PushStyleColor(ImGuiCol_Border, WithAlpha(kDanger, 0.55f));
-    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.000f, 0.620f, 0.620f, 1.00f));
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 8.0f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, 1.0f);
-    const bool clicked = ImGui::Button(label, size);
-    ImGui::PopStyleVar(2);
-    ImGui::PopStyleColor(5);
-    return clicked;
+    return StyledButton(label, size, {
+        WithAlpha(kDanger, 0.18f),
+        WithAlpha(kDanger, 0.30f),
+        WithAlpha(kDanger, 0.42f),
+        ImVec4(1.000f, 0.620f, 0.620f, 1.00f),
+        WithAlpha(kDanger, 0.55f)
+    });
 }
 
 void StatCard(const char *label,

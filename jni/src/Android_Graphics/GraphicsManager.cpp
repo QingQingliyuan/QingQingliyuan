@@ -10,18 +10,12 @@
 
 std::unique_ptr<AndroidImgui> GraphicsManager::getGraphicsInterface(GraphicsAPI api) {
     switch (api) {
-        case OPENGL:{
-            std::unique_ptr<AndroidImgui> at = std::make_unique<OpenGLGraphics>();
-            return at;
-        };
-        case VULKAN:{
-            std::unique_ptr<AndroidImgui> at = std::make_unique<VulkanGraphics>();
-            return at;
-        };
-        case SOFTWARE:{
-            std::unique_ptr<AndroidImgui> at = std::make_unique<SoftwareGraphics>();
-            return at;
-        };
+        case OPENGL:
+            return std::make_unique<OpenGLGraphics>();
+        case VULKAN:
+            return std::make_unique<VulkanGraphics>();
+        case SOFTWARE:
+            return std::make_unique<SoftwareGraphics>();
     }
     return nullptr;
 }

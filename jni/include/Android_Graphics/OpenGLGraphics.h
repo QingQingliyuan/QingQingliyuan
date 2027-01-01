@@ -7,6 +7,7 @@
 
 #include <EGL/egl.h>
 #include "AndroidImgui.h"
+#include <cstdio>
 
 class OpenGLGraphics : public AndroidImgui {
 private:
@@ -18,7 +19,7 @@ private:
     EGLContext m_EglContext = EGL_NO_CONTEXT;
 public:
     OpenGLGraphics() {
-		snprintf(RenderName, sizeof(RenderName), "OpenGL");
+        std::snprintf(RenderName, sizeof(RenderName), "OpenGL");
     }
     bool Create() override;
 

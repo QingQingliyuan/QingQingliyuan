@@ -1,136 +1,116 @@
-#include <math.h>
-
 #ifndef GAMEHELPER_VECTORSTRUCT_H
 #define GAMEHELPER_VECTORSTRUCT_H
+
+#include <cassert>
+#include <cmath>
 
 struct My_Vector2 {
     float x;
     float y;
 
-    inline My_Vector2() : x(0), y(0) {};
+    My_Vector2() : x(0), y(0) {}
 
-    inline My_Vector2(const float x, const float y) : x(x), y(y) {};
+    My_Vector2(float x, float y) : x(x), y(y) {}
 
-
-    inline My_Vector2 operator+(const My_Vector2 &other) const {
+    My_Vector2 operator+(const My_Vector2 &other) const {
         return My_Vector2(x + other.x, y + other.y);
     }
 
-    inline My_Vector2 operator+(const float other) const {
+    My_Vector2 operator+(float other) const {
         return My_Vector2(x + other, y + other);
     }
 
-    inline My_Vector2 operator-(const My_Vector2 &other) const {
+    My_Vector2 operator-(const My_Vector2 &other) const {
         return My_Vector2(x - other.x, y - other.y);
     }
 
-    inline My_Vector2 operator-(const float other) const {
+    My_Vector2 operator-(float other) const {
         return My_Vector2(x - other, y - other);
     }
 
-    inline My_Vector2 operator*(const My_Vector2 &other) const {
+    My_Vector2 operator*(const My_Vector2 &other) const {
         return My_Vector2(x * other.x, y * other.y);
     }
 
-    inline My_Vector2 operator*(const float value) const {
+    My_Vector2 operator*(float value) const {
         return My_Vector2(x * value, y * value);
     }
 
-    inline My_Vector2 operator/(const My_Vector2 &other) const {
+    My_Vector2 operator/(const My_Vector2 &other) const {
         if (other.x != 0 && other.y != 0) {
             return My_Vector2(x / other.x, y / other.y);
         }
         return My_Vector2();
     }
 
-    inline My_Vector2 operator/(const float value) const {
+    My_Vector2 operator/(float value) const {
         if (value != 0) {
             return My_Vector2(x / value, y / value);
         }
         return My_Vector2();
     }
 
-    inline My_Vector2 operator-() const {
+    My_Vector2 operator-() const {
         return My_Vector2(-x, -y);
     }
 
-    inline My_Vector2 &operator+=(const My_Vector2 &other) {
-        x += other.x;
-        y += other.y;
-        return *this;
+    My_Vector2 &operator+=(const My_Vector2 &other) {
+        return *this = *this + other;
     }
 
-
-    inline My_Vector2 &operator-=(const My_Vector2 &other) {
-        x -= other.x;
-        y -= other.y;
-        return *this;
+    My_Vector2 &operator-=(const My_Vector2 &other) {
+        return *this = *this - other;
     }
 
-    inline My_Vector2 &operator+=(const float value) {
-        x += value;
-        y += value;
-        return *this;
+    My_Vector2 &operator+=(float value) {
+        return *this = *this + value;
     }
 
-    inline My_Vector2 &operator-=(const float value) {
-        x -= value;
-        y -= value;
-        return *this;
+    My_Vector2 &operator-=(float value) {
+        return *this = *this - value;
     }
 
-    inline My_Vector2 &operator*=(const float value) {
-        x *= value;
-        y *= value;
-        return *this;
+    My_Vector2 &operator*=(float value) {
+        return *this = *this * value;
     }
 
-    inline My_Vector2 &operator*=(const My_Vector2 &other) {
-        x *= other.x;
-        y *= other.y;
-        return *this;
+    My_Vector2 &operator*=(const My_Vector2 &other) {
+        return *this = *this * other;
     }
 
-    inline My_Vector2 &operator/=(const float &value) {
-        x /= value;
-        y /= value;
-        return *this;
+    My_Vector2 &operator/=(float value) {
+        return *this = *this / value;
     }
 
-    inline My_Vector2 &operator=(const My_Vector2 &other) {
-        x = other.x;
-        y = other.y;
-        return *this;
-    }
-
-    inline bool operator==(const My_Vector2 &other) const {
+    bool operator==(const My_Vector2 &other) const {
         return x == other.x && y == other.y;
     }
 
-    inline bool operator!=(const My_Vector2 &other) const {
-        return x != other.x || y != other.y;
+    bool operator!=(const My_Vector2 &other) const {
+        return !(*this == other);
     }
 
-    inline float operator[](int index) const {
-        return (&x)[index];
+    float operator[](int index) const {
+        assert(index >= 0 && index < 2);
+        return index == 0 ? x : y;
     }
 
-    inline float &operator[](int index) {
-        return (&x)[index];
+    float &operator[](int index) {
+        assert(index >= 0 && index < 2);
+        return index == 0 ? x : y;
     }
 
-    inline bool NotHaveZero() {
+    bool NotHaveZero() const {
         return x != 0 && y != 0;
     }
 
-    inline void zero() {
+    void zero() {
         x = y = 0;
     }
 
-    inline float length() {
-        return sqrt(x * x + y * y);
+    float length() const {
+        return std::sqrt(x * x + y * y);
     }
-
 };
 
 struct My_Vector3 {
@@ -138,136 +118,110 @@ struct My_Vector3 {
     float y;
     float z;
 
-    inline My_Vector3() : x(0), y(0), z(0) {}
+    My_Vector3() : x(0), y(0), z(0) {}
 
-    inline My_Vector3(float x, float y, float z) : x(x), y(y), z(z) {}
+    My_Vector3(float x, float y, float z) : x(x), y(y), z(z) {}
 
-    inline  explicit My_Vector3(float value) : x(value), y(value), z(value) {}
+    explicit My_Vector3(float value) : x(value), y(value), z(value) {}
 
-    inline My_Vector3 operator+(const My_Vector3 &other) const {
+    My_Vector3 operator+(const My_Vector3 &other) const {
         return My_Vector3(x + other.x, y + other.y, z + other.z);
     }
 
-    inline My_Vector3 operator+(const float other) const {
+    My_Vector3 operator+(float other) const {
         return My_Vector3(x + other, y + other, z + other);
     }
 
-    inline My_Vector3 operator-(const My_Vector3 &other) const {
+    My_Vector3 operator-(const My_Vector3 &other) const {
         return My_Vector3(x - other.x, y - other.y, z - other.z);
     }
 
-    inline My_Vector3 operator-(const float other) const {
+    My_Vector3 operator-(float other) const {
         return My_Vector3(x - other, y - other, z - other);
     }
 
-    inline My_Vector3 operator*(const My_Vector3 &other) const {
+    My_Vector3 operator*(const My_Vector3 &other) const {
         return My_Vector3(x * other.x, y * other.y, z * other.z);
     }
 
-    inline My_Vector3 operator*(const float value) const {
+    My_Vector3 operator*(float value) const {
         return My_Vector3(x * value, y * value, z * value);
     }
 
-    inline My_Vector3 operator/(const float value) const {
+    My_Vector3 operator/(float value) const {
         if (value != 0) {
             return My_Vector3(x / value, y / value, z / value);
         }
         return My_Vector3();
     }
 
-    inline My_Vector3 operator-() const {
+    My_Vector3 operator-() const {
         return My_Vector3(-x, -y, -z);
     }
 
-    inline My_Vector3 &operator+=(const My_Vector3 &other) {
-        x += other.x;
-        y += other.y;
-        z += other.z;
-        return *this;
+    My_Vector3 &operator+=(const My_Vector3 &other) {
+        return *this = *this + other;
     }
 
-    inline My_Vector3 &operator-=(const My_Vector3 &other) {
-        x -= other.x;
-        y -= other.y;
-        z -= other.z;
-        return *this;
+    My_Vector3 &operator-=(const My_Vector3 &other) {
+        return *this = *this - other;
     }
 
-    inline My_Vector3 &operator+=(const float value) {
-        x += value;
-        y += value;
-        z += value;
-        return *this;
+    My_Vector3 &operator+=(float value) {
+        return *this = *this + value;
     }
 
-    inline My_Vector3 &operator-=(const float value) {
-        x -= value;
-        y -= value;
-        z -= value;
-        return *this;
+    My_Vector3 &operator-=(float value) {
+        return *this = *this - value;
     }
 
-    inline My_Vector3 &operator*=(const float value) {
-        x *= value;
-        y *= value;
-        z *= value;
-        return *this;
+    My_Vector3 &operator*=(float value) {
+        return *this = *this * value;
     }
 
-    inline My_Vector3 &operator*=(const My_Vector3 &other) {
-        x *= other.x;
-        y *= other.y;
-        z *= other.z;
-        return *this;
+    My_Vector3 &operator*=(const My_Vector3 &other) {
+        return *this = *this * other;
     }
 
-    inline My_Vector3 &operator/=(const float &value) {
-        x /= value;
-        y /= value;
-        z /= value;
-        return *this;
+    My_Vector3 &operator/=(float value) {
+        return *this = *this / value;
     }
 
-    inline My_Vector3 &operator=(const My_Vector3 &other) {
-        x = other.x;
-        y = other.y;
-        z = other.z;
-        return *this;
-    }
-
-    inline bool operator==(const My_Vector3 &other) const {
+    bool operator==(const My_Vector3 &other) const {
         return x == other.x && y == other.y && z == other.z;
     }
 
-    inline bool operator!=(const My_Vector3 &other) const {
-        return x != other.x || y != other.y || z != other.z;
+    bool operator!=(const My_Vector3 &other) const {
+        return !(*this == other);
     }
 
-    inline float operator[](int index) const {
-        return (&x)[index];
+    float operator[](int index) const {
+        assert(index >= 0 && index < 3);
+        return index == 0 ? x : (index == 1 ? y : z);
     }
 
-    inline float &operator[](int index) {
-        return (&x)[index];
+    float &operator[](int index) {
+        assert(index >= 0 && index < 3);
+        return index == 0 ? x : (index == 1 ? y : z);
     }
 
-    inline void Zero() {
+    void Zero() {
         x = y = z = 0;
     }
 
-    inline float length() const {
-        return sqrt(x * x + y * y + z * z);
+    float length() const {
+        return std::sqrt(x * x + y * y + z * z);
     }
 
-    inline bool isValid() const {
-        return x != 0 && y != 0 && z != 0 && !isnan(x) && !isnan(y) && !isnan(z);
+    bool isValid() const {
+        return x != 0 && y != 0 && z != 0 && !std::isnan(x) && !std::isnan(y) && !std::isnan(z);
     }
 
-    static inline float dot(const My_Vector3 &a, const My_Vector3 &b) {
+    static float dot(const My_Vector3 &a, const My_Vector3 &b) {
         return a.x * b.x + a.y * b.y + a.z * b.z;
     }
 
-    static inline bool inRange(const My_Vector3 &target, const My_Vector3 &min, const My_Vector3 &max) {
+    static bool inRange(const My_Vector3 &target, const My_Vector3 &min, const My_Vector3 &max) {
         return target.x > min.x && target.x < max.x && target.y > min.y && target.y < max.y &&
                target.z > min.z && target.z < max.z;
     }
@@ -279,140 +233,104 @@ struct My_Vector4 {
     float z;
     float w;
 
-    inline My_Vector4() : x(0), y(0), z(0), w(0) {}
+    My_Vector4() : x(0), y(0), z(0), w(0) {}
 
-    inline My_Vector4(float x, float y, float z, float w) : x(x), y(y), z(z), w(w) {}
+    My_Vector4(float x, float y, float z, float w) : x(x), y(y), z(z), w(w) {}
 
-    inline explicit My_Vector4(float value) : x(value), y(value), z(value), w(value) {}
+    explicit My_Vector4(float value) : x(value), y(value), z(value), w(value) {}
 
-    inline My_Vector4 operator+(const My_Vector4 &other) const {
+    My_Vector4 operator+(const My_Vector4 &other) const {
         return My_Vector4(x + other.x, y + other.y, z + other.z, w + other.w);
     }
 
-    inline My_Vector4 operator+(const float other) const {
+    My_Vector4 operator+(float other) const {
         return My_Vector4(x + other, y + other, z + other, w + other);
     }
 
-    inline My_Vector4 operator-(const My_Vector4 &other) const {
+    My_Vector4 operator-(const My_Vector4 &other) const {
         return My_Vector4(x - other.x, y - other.y, z - other.z, w - other.w);
     }
 
-    inline My_Vector4 operator-(const float other) const {
+    My_Vector4 operator-(float other) const {
         return My_Vector4(x - other, y - other, z - other, w - other);
     }
 
-    inline My_Vector4 operator*(const float value) const {
+    My_Vector4 operator*(float value) const {
         return My_Vector4(x * value, y * value, z * value, w * value);
     }
 
-    inline My_Vector4 operator*(const My_Vector4 &other) const {
+    My_Vector4 operator*(const My_Vector4 &other) const {
         return My_Vector4(x * other.x, y * other.y, z * other.z, w * other.w);
     }
 
-    inline My_Vector4 operator/(const float value) const {
+    My_Vector4 operator/(float value) const {
         if (value != 0) {
             return My_Vector4(x / value, y / value, z / value, w / value);
         }
         return My_Vector4();
     }
 
-
-    inline My_Vector4 operator-() const {
+    My_Vector4 operator-() const {
         return My_Vector4(-x, -y, -z, -w);
     }
 
-    inline My_Vector4 &operator+=(const My_Vector4 &other) {
-        x += other.x;
-        y += other.y;
-        z += other.z;
-        w += other.w;
-        return *this;
+    My_Vector4 &operator+=(const My_Vector4 &other) {
+        return *this = *this + other;
     }
 
-    inline My_Vector4 &operator-=(const My_Vector4 &other) {
-        x -= other.x;
-        y -= other.y;
-        z -= other.z;
-        w -= other.w;
-        return *this;
+    My_Vector4 &operator-=(const My_Vector4 &other) {
+        return *this = *this - other;
     }
 
-    inline My_Vector4 &operator+=(const float value) {
-        x += value;
-        y += value;
-        z += value;
-        w += value;
-        return *this;
+    My_Vector4 &operator+=(float value) {
+        return *this = *this + value;
     }
 
-    inline My_Vector4 &operator-=(const float value) {
-        x -= value;
-        y -= value;
-        z -= value;
-        w -= value;
-        return *this;
+    My_Vector4 &operator-=(float value) {
+        return *this = *this - value;
     }
 
-    inline My_Vector4 &operator*=(const float value) {
-        x *= value;
-        y *= value;
-        z *= value;
-        w *= value;
-        return *this;
+    My_Vector4 &operator*=(float value) {
+        return *this = *this * value;
     }
 
-    inline My_Vector4 &operator*=(const My_Vector4 &other) {
-        x *= other.x;
-        y *= other.y;
-        z *= other.z;
-        w *= other.w;
-        return *this;
+    My_Vector4 &operator*=(const My_Vector4 &other) {
+        return *this = *this * other;
     }
 
-    inline My_Vector4 &operator/=(const float value) {
-        x /= value;
-        y /= value;
-        z /= value;
-        w /= value;
-        return *this;
+    My_Vector4 &operator/=(float value) {
+        return *this = *this / value;
     }
 
-    inline My_Vector4 &operator=(const My_Vector4 &other) {
-        x = other.x;
-        y = other.y;
-        z = other.z;
-        w = other.w;
-        return *this;
-    }
-
-    inline bool operator==(const My_Vector4 &other) const {
+    bool operator==(const My_Vector4 &other) const {
         return x == other.x && y == other.y && z == other.z && w == other.w;
     }
 
-    inline bool operator!=(const My_Vector4 &other) const {
-        return x != other.x || y != other.y || z != other.z || w != other.w;
+    bool operator!=(const My_Vector4 &other) const {
+        return !(*this == other);
     }
 
-    inline float operator[](int index) const {
-        return (&x)[index];
+    float operator[](int index) const {
+        assert(index >= 0 && index < 4);
+        return index < 2 ? (index == 0 ? x : y) : (index == 2 ? z : w);
     }
 
-    inline float &operator[](int index) {
-        return (&x)[index];
+    float &operator[](int index) {
+        assert(index >= 0 && index < 4);
+        return index < 2 ? (index == 0 ? x : y) : (index == 2 ? z : w);
     }
 
-    inline void Zero() {
+    void Zero() {
         x = y = z = w = 0;
     }
 
-    inline bool NotHaveZero() {
+    bool NotHaveZero() const {
         return x != 0 && y != 0 && z != 0 && w != 0;
     }
 
-    inline float length() {
-        return sqrt(x * x + y * y + z * z + w * w);
+    float length() const {
+        return std::sqrt(x * x + y * y + z * z + w * w);
     }
-
 };
 
 inline My_Vector4 vec4_mult(const My_Vector4 &vec, const My_Vector4 &vec2) {
@@ -440,8 +358,7 @@ inline bool isInRange(const My_Vector2 &target, const My_Vector2 &min, const My_
 }
 
 inline bool isInRange(const My_Vector3 &target, const My_Vector3 &min, const My_Vector3 &max) {
-    return target.x > min.x && target.x < max.x && target.y > min.y && target.y < max.y && target.z > min.z &&
-           target.z < max.z;
+    return My_Vector3::inRange(target, min, max);
 }
 
 struct _Int2 {
@@ -454,6 +371,5 @@ struct _Int3 {
     int y;
     int z;
 };
-
 
 #endif
