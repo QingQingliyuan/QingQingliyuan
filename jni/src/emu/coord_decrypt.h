@@ -80,6 +80,7 @@ struct DebugInfo
 
 void Tick(bool enabled, uint64_t libUE4);
 bool TryRead(uint64_t component, Coordinate &out);
+bool IsComponentOutOfRange(uint64_t component);
 // v24: 只读探针，不依赖解密链路是否就绪。
 bool ReadEncInfo(uint64_t component, EncInfo &info);
 bool ReadPipelineInfo(uint64_t libUE4, PipelineInfo &info);

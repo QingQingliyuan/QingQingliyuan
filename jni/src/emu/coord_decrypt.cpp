@@ -7,6 +7,7 @@
 #include "Assistinclude/Dec/FindDec.h"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -15,14 +16,19 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#include <dirent.h>
 #include <fstream>
 #include <iterator>
 #include <mutex>
 #include <new>
 #include <sstream>
 #include <string>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
+#include <unicorn/unicorn.h>
+#include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -96,6 +102,18 @@ constexpr PlainSite kPlainSites[] = {
 	{0x160, 0x16C},
 };
 constexpr uint16_t kEncIndexPlain = 0xFFFF;
+// v25 (2026-12-31 侧会话资料 + 22:28 实测): 合法 FEncHandler 只有
+//   bEncrypted ∈ {0,1}；Index==0xFFFF 表示无槽，此时 bEncrypted 必须为 0。
+// 22:28 局内实测 site=+0x160 读到 Index=0xF600 bEnc=59 / Index=0xE3E0 bEnc=-79，
+// 是取错字段的垃圾值，不能当作「密文组件」去驱动桥扫描。
+inline bool IsPlausibleEncHandler(uint16_t index, int8_t bEncrypted)
+{
+	if (bEncrypted != 0 && bEncrypted != 1)
+		return false;
+	if (index == kEncIndexPlain && bEncrypted != 0)
+		return false;
+	return true;
+}
 // v26: 密文日志去重必须按 component 分开记。
 // 旧实现是「一个全局槽 + 一个全局计数」：真机一局里有 11 个密文 component
 // 每帧轮转，每切一次 component 就判定为“新对象”打一行，再叠加每 256 次
@@ -146,12 +164,22 @@ bool ShouldLogCipherComponent(uint64_t component, uint64_t &hits)
 	return false;
 }
 constexpr float kPlainPosMinMagnitude = 1000.0f;
+constexpr float kMaxWorldCoordCm = 100000.0f;
 constexpr float kPlainPosToleranceRatio = 0.015f;
 constexpr float kPlainPosToleranceAbs = 64.0f;
+constexpr uint64_t kFailedComponentCooldownMs = 1000;
+constexpr size_t kFailedComponentMapLimit = 512;
 // 连续多少次“和明文对不上”就判定当前链路是假的并丢弃缓存。
 constexpr uint32_t kSelfCheckFailLimit = 12;
 uint32_t g_selfCheckFails = 0;
 uint64_t g_selfCheckRef = 0;
+
+struct FailedComponentStamp
+{
+	uint64_t lastFailMs = 0;
+	bool outOfRange = false;
+};
+std::unordered_map<uint64_t, FailedComponentStamp> g_failedComponents;
 
 using CoordDecrypt::Coordinate;
 
@@ -183,6 +211,7 @@ struct DecryptContext
 	// v23: 同帧同 component 只读一次明文，避免 50 个 actor × 2 次 pread/帧。
 	uint64_t cacheComponent = 0;
 	uint64_t cacheFrame = 0;
+	uint64_t cacheMs = 0;
 	Coordinate cacheCoord{};
 	bool cacheValid = false;
 };
@@ -244,30 +273,63 @@ bool IsFiniteCoordinate(const Coordinate &value)
 		   std::isfinite(value.z);
 }
 
+bool IsValidEmuCoordinate(const Coordinate &value)
+{
+	if (!IsFiniteCoordinate(value))
+		return false;
+	if (std::fabs(value.x) <= 1.0f &&
+		std::fabs(value.y) <= 1.0f &&
+		std::fabs(value.z) <= 1.0f)
+	{
+		return false;
+	}
+	if (std::fabs(value.x - 100.0f) < 2.0f &&
+		std::fabs(value.y - 100.0f) < 2.0f)
+	{
+		return false;
+	}
+	if (std::fabs(value.x) > 10.0f &&
+		std::fabs(value.x + value.y) < 0.05f)
+	{
+		return false;
+	}
+	return std::fabs(value.x) <= kMaxWorldCoordCm &&
+		   std::fabs(value.y) <= kMaxWorldCoordCm &&
+		   std::fabs(value.z) <= kMaxWorldCoordCm;
+}
+
 bool ReadMemory(uint64_t address, void *buffer, size_t size);
 
 // 读 component 里的明文世界坐标（ComponentToWorld.Translation）。
-// 只读，不写；读不到或不是有限值就返回 false。
-bool ReadPlainPosition(uint64_t component, Coordinate &out)
+// 只读，不写；读不到、加密态或越界/哨兵值就返回 false。
+bool ReadPlainPosition(uint64_t component, Coordinate &out, bool *outOfRange = nullptr)
 {
+	if (outOfRange)
+		*outOfRange = false;
 	if (!IsPointer(component))
 		return false;
 	for (const PlainSite &site : kPlainSites)
 	{
-		// v24: 先读 EncHandler.Index。!= 0xFFFF 说明这一份是密文，
-		// 那三个 float 不是世界坐标，直接跳过 —— 不能拿去投影。
-		uint16_t index = kEncIndexPlain;
-		if (!ReadMemory(component + site.handlerOffset, &index, sizeof(index)))
+		// v24: 读完整 4B FEncHandler（+0x0 uint16 Index, +0x2 int8 bEncrypted, +0x3 uint8 flags）。
+		// Index != 0xFFFF 或 bEncrypted != 0 说明这一份是密文，跳过，不能拿去投影。
+		uint32_t rawHandler = 0;
+		if (!ReadMemory(component + site.handlerOffset, &rawHandler, sizeof(rawHandler)))
 			continue;
-		if (index != kEncIndexPlain)
+		const uint16_t index = static_cast<uint16_t>(rawHandler & 0xFFFFU);
+		const int8_t bEncrypted = static_cast<int8_t>((rawHandler >> 16) & 0xFFU);
+		// v25: bEnc 非 0/1 或 Index==0xFFFF 却带 bEnc 的，是错误 site 的垃圾值，直接跳过不记密文。
+		if (!IsPlausibleEncHandler(index, bEncrypted))
+			continue;
+		if (index != kEncIndexPlain || bEncrypted != 0)
 		{
 			uint64_t hits = 0;
 			if (ShouldLogCipherComponent(component, hits))
 			{
-				std::printf("[enc] component=0x%llX site=+0x%llX Index=0x%04X 密文，跳过明文直读 (hits=%llu)\n",
+				std::printf("[enc] component=0x%llX site=+0x%llX Index=0x%04X bEnc=%d 密文，跳过明文直读 (hits=%llu)\n",
 							static_cast<unsigned long long>(component),
 							static_cast<unsigned long long>(site.posOffset),
 							static_cast<unsigned>(index),
+							static_cast<int>(bEncrypted),
 							static_cast<unsigned long long>(hits));
 			}
 			continue;
@@ -277,12 +339,18 @@ bool ReadPlainPosition(uint64_t component, Coordinate &out)
 			continue;
 		if (!IsFiniteCoordinate(value))
 			continue;
-		// 世界坐标量级：地图 800k 级。用最大分量而不是求和，
-		// 避免 (1,1,1) 这种缩放向量混进来。
+		// 世界坐标量级：地图有效区域 <= 100000 cm。用最大分量排除 (1,1,1) 缩放向量，
+		// 同时按 IsValidEmuCoordinate 拦截 (-357385, 769888, 16797) 这类越界/哨兵/共线值。
 		const float mag = std::max(std::fabs(value.x),
 								  std::max(std::fabs(value.y), std::fabs(value.z)));
 		if (mag < kPlainPosMinMagnitude)
 			continue;
+		if (!IsValidEmuCoordinate(value))
+		{
+			if (outOfRange)
+				*outOfRange = true;
+			continue;
+		}
 		out = value;
 		return true;
 	}
@@ -305,9 +373,9 @@ bool PositionMatches(const Coordinate &decoded, const Coordinate &plain)
 constexpr float kPlainJumpLimit = 200000.0f;
 uint64_t g_plainJumps = 0;
 
-bool ReadPlainPositionTracked(uint64_t component, Coordinate &out, uint64_t frame)
+bool ReadPlainPositionTracked(uint64_t component, Coordinate &out, uint64_t frame, bool *outOfRange = nullptr)
 {
-	if (!ReadPlainPosition(component, out))
+	if (!ReadPlainPosition(component, out, outOfRange))
 		return false;
 	if (g_context.plainComponent == component && g_context.lastPlainFrame != 0)
 	{
@@ -338,10 +406,13 @@ bool ReadMemory(uint64_t address, void *buffer, size_t size)
 	return CoordDriverBridge::Read(Untag(address), buffer, size);
 }
 
+void ResetAceSlotDecoder();
+
 void CloseDecryptLocked()
 {
 	if (g_context.unicornReady)
 		coord_dec::close_unicorn();
+	ResetAceSlotDecoder();
 	g_context = {};
 	g_findDec.~FindDec();
 	new (&g_findDec) coord_dec::FindDec();
@@ -351,6 +422,7 @@ void CloseDecryptLocked()
 	std::vector<uint8_t>().swap(g_cachedShellcode);
 	g_plainJumps = 0;
 	g_encCipherSeen.clear();
+	g_failedComponents.clear();
 }
 
 void DumpComponentOnce(uint64_t component)
@@ -1165,6 +1237,579 @@ bool PipelineAnchoredProbe(uint64_t libUE4, uint64_t component,
 	return true;
 }
 
+struct AceSlotState
+{
+	bool ready = false;
+	uint64_t ctx = 0;
+	uint64_t slotBase = 0;
+	uint64_t slotRegionEnd = 0;
+	uint64_t pacgaFull = 0;
+	uint32_t keyZ = 0;
+	uint32_t seed = 0;
+	int remoteKgslFd = -1;
+	int localKgslFd = -1;
+	uint64_t lastInitFailMs = 0;
+	uint64_t missCount = 0;
+	std::unordered_map<uint64_t, uint64_t> compToSlot;
+	std::unordered_map<uint64_t, uint32_t> kgslK32Cache;
+};
+
+AceSlotState g_aceSlot;
+
+constexpr uint64_t kAceSlotStride = 0x3a8;
+constexpr size_t kAceMaxSlots = 256;
+constexpr unsigned long kKgslIoctlGpuObjInfo = 0xc0300947UL;
+constexpr long kSysPidfdOpen = 434;
+constexpr long kSysPidfdGetfd = 438;
+
+struct KgslGpuObjInfo
+{
+	uint64_t gpuaddr;
+	uint64_t flags;
+	uint64_t size;
+	uint64_t va_len;
+	uint64_t va_addr;
+	uint32_t id;
+	uint32_t padding;
+};
+
+inline uint64_t Ror64(uint64_t v, unsigned n)
+{
+	n &= 63u;
+	return n == 0 ? v : ((v >> n) | (v << (64u - n)));
+}
+
+inline uint32_t Ror32(uint32_t v, unsigned n)
+{
+	n &= 31u;
+	return n == 0 ? v : ((v >> n) | (v << (32u - n)));
+}
+
+inline uint64_t ComputeAceTag(uint64_t hnd, uint32_t seed)
+{
+	const uint32_t w11 = (static_cast<uint32_t>(hnd) + seed) & 0xFFFFu;
+	const uint64_t x12 = Ror64(static_cast<uint64_t>(seed), 24);
+	const uint64_t x10 = hnd ^ (static_cast<uint64_t>(w11) << 32);
+	return x10 - x12;
+}
+
+inline void SipRound(uint64_t &v0, uint64_t &v1, uint64_t &v2, uint64_t &v3)
+{
+	v0 += v1;
+	v1 = Ror64(v1, 51) ^ v0;
+	v0 = Ror64(v0, 32);
+	v2 += v3;
+	v3 = Ror64(v3, 48) ^ v2;
+	v0 += v3;
+	v3 = Ror64(v3, 43) ^ v0;
+	v2 += v1;
+	v1 = Ror64(v1, 47) ^ v2;
+	v2 = Ror64(v2, 32);
+}
+
+inline uint64_t ComputeAceKeyXy(uint32_t k32, uint32_t keyZ, uint64_t slotCnt, uint64_t slotAddr)
+{
+	const uint64_t kz = static_cast<uint64_t>(keyZ);
+	uint64_t v0 = 0x736f6d6570736575ULL ^ kz;
+	uint64_t v1 = 0xfa580bd8112e1378ULL ^ kz;
+	uint64_t v2 = 0x6c7967656e657261ULL ^ kz;
+	uint64_t v3 = 0xea521ddb45705c20ULL ^ kz ^ (static_cast<uint64_t>(k32) << 32);
+	SipRound(v0, v1, v2, v3);
+	SipRound(v0, v1, v2, v3);
+	const uint64_t m0 = (static_cast<uint64_t>(k32) << 32) | 0x434e4546ULL;
+	v0 ^= m0;
+	v3 ^= slotCnt;
+	SipRound(v0, v1, v2, v3);
+	SipRound(v0, v1, v2, v3);
+	v0 ^= slotCnt;
+	v3 ^= slotAddr;
+	SipRound(v0, v1, v2, v3);
+	SipRound(v0, v1, v2, v3);
+	v0 ^= slotAddr;
+	v3 ^= 0x1800000000000000ULL;
+	SipRound(v0, v1, v2, v3);
+	SipRound(v0, v1, v2, v3);
+	v0 ^= 0x1800000000000000ULL;
+	v2 ^= 0xffULL;
+	for (int i = 0; i < 4; ++i)
+		SipRound(v0, v1, v2, v3);
+	return v0 ^ v1 ^ v2 ^ v3;
+}
+
+inline uint64_t DecodeAce64(uint64_t enc, uint64_t key)
+{
+	const uint64_t x13 = Ror64(key, 6);
+	const uint64_t x8 = x13 - enc;
+	const uint32_t w12 = Ror32(static_cast<uint32_t>(key), 29);
+	const uint32_t w11 = static_cast<uint32_t>(x8) + w12;
+	return x8 ^ (static_cast<uint64_t>(w11) << 32);
+}
+
+void ResetAceSlotDecoder()
+{
+	if (g_aceSlot.localKgslFd >= 0)
+	{
+		::close(g_aceSlot.localKgslFd);
+		g_aceSlot.localKgslFd = -1;
+	}
+	g_aceSlot.ready = false;
+	g_aceSlot.ctx = 0;
+	g_aceSlot.slotBase = 0;
+	g_aceSlot.slotRegionEnd = 0;
+	g_aceSlot.pacgaFull = 0;
+	g_aceSlot.keyZ = 0;
+	g_aceSlot.seed = 0;
+	g_aceSlot.remoteKgslFd = -1;
+	g_aceSlot.missCount = 0;
+	g_aceSlot.compToSlot.clear();
+	g_aceSlot.kgslK32Cache.clear();
+}
+
+std::unordered_set<int> CollectTargetKgslFds(pid_t pid)
+{
+	std::unordered_set<int> fds;
+	if (pid <= 0)
+		return fds;
+	char dirPath[64];
+	std::snprintf(dirPath, sizeof(dirPath), "/proc/%d/fd", static_cast<int>(pid));
+	DIR *dir = ::opendir(dirPath);
+	if (!dir)
+		return fds;
+	struct dirent *ent = nullptr;
+	while ((ent = ::readdir(dir)) != nullptr)
+	{
+		if (ent->d_name[0] < '0' || ent->d_name[0] > '9')
+			continue;
+		char linkPath[128];
+		char target[256];
+		std::snprintf(linkPath, sizeof(linkPath), "%s/%s", dirPath, ent->d_name);
+		const ssize_t n = ::readlink(linkPath, target, sizeof(target) - 1);
+		if (n > 0)
+		{
+			target[n] = '\0';
+			if (std::strstr(target, "kgsl-3d0") != nullptr)
+				fds.insert(std::atoi(ent->d_name));
+		}
+	}
+	::closedir(dir);
+	return fds;
+}
+
+int DupRemoteFd(pid_t pid, int remoteFd)
+{
+	if (pid <= 0 || remoteFd < 0)
+		return -1;
+	const int pidfd = static_cast<int>(::syscall(kSysPidfdOpen, pid, 0));
+	if (pidfd < 0)
+		return -1;
+	const int dupFd = static_cast<int>(::syscall(kSysPidfdGetfd, pidfd, remoteFd, 0));
+	::close(pidfd);
+	return dupFd;
+}
+
+struct ProbeUcState
+{
+	uint64_t tls = 0;
+	uint64_t pacga = 0;
+	uint64_t lr = 0;
+	std::unordered_set<uint64_t> mappedPages;
+	std::vector<uint64_t> visitedPages;
+};
+
+bool ProbeHookUnmapped(uc_engine *uc, uc_mem_type /*type*/, uint64_t address, int /*size*/,
+                       int64_t /*value*/, void *userData)
+{
+	auto *st = static_cast<ProbeUcState *>(userData);
+	const uint64_t pageTagged = address & ~0xFFFULL;
+	const uint64_t pageClean = Untag(address) & ~0xFFFULL;
+	if (st->mappedPages.count(pageTagged))
+		return false;
+	uint8_t buf[4096];
+	if (!ReadMemory(pageClean, buf, sizeof(buf)))
+		return false;
+	if (uc_mem_map(uc, pageTagged, 4096, UC_PROT_ALL) != UC_ERR_OK)
+		return false;
+	uc_mem_write(uc, pageTagged, buf, sizeof(buf));
+	st->mappedPages.insert(pageTagged);
+	st->visitedPages.push_back(pageClean);
+	if (pageTagged != pageClean && !st->mappedPages.count(pageClean))
+	{
+		if (uc_mem_map(uc, pageClean, 4096, UC_PROT_ALL) == UC_ERR_OK)
+		{
+			uc_mem_write(uc, pageClean, buf, sizeof(buf));
+			st->mappedPages.insert(pageClean);
+		}
+	}
+	return true;
+}
+
+void ProbeHookCode(uc_engine *uc, uint64_t address, uint32_t /*size*/, void *userData)
+{
+	auto *st = static_cast<ProbeUcState *>(userData);
+	if (address == st->lr)
+	{
+		uc_emu_stop(uc);
+		return;
+	}
+	uint32_t w = 0;
+	if (uc_mem_read(uc, address, &w, 4) != UC_ERR_OK)
+		return;
+	if ((w & 0xFFF00000u) == 0xD5300000u)
+	{
+		const int rt = static_cast<int>(w & 0x1Fu);
+		const uint64_t val = ((w & 0xFFFFFFE0u) == 0xD53BD040u) ? st->tls : 0xb444c004ULL;
+		if (rt < 31)
+			uc_reg_write(uc, UC_ARM64_REG_X0 + rt, &val);
+		const uint64_t nextPc = address + 4;
+		uc_reg_write(uc, UC_ARM64_REG_PC, &nextPc);
+	}
+	else if ((w & 0xFFE0FC00u) == 0x9AC03000u)
+	{
+		const int rd = static_cast<int>(w & 0x1Fu);
+		if (rd < 31)
+			uc_reg_write(uc, UC_ARM64_REG_X0 + rd, &st->pacga);
+		const uint64_t nextPc = address + 4;
+		uc_reg_write(uc, UC_ARM64_REG_PC, &nextPc);
+	}
+}
+
+void ProbeHookIntr(uc_engine *uc, uint32_t /*intno*/, void * /*userData*/)
+{
+	uint64_t x8 = 0;
+	uint64_t x1 = 0;
+	uc_reg_read(uc, UC_ARM64_REG_X8, &x8);
+	uc_reg_read(uc, UC_ARM64_REG_X1, &x1);
+	if (x8 == 29 && x1 == kKgslIoctlGpuObjInfo)
+	{
+		uint64_t zero = 0;
+		uc_reg_write(uc, UC_ARM64_REG_X0, &zero);
+		return;
+	}
+	uc_emu_stop(uc);
+}
+
+bool InitAceSlotDecoder(uint64_t component)
+{
+	if (g_aceSlot.ready)
+		return true;
+	const uint64_t nowMs = MonoMs();
+	if (g_aceSlot.lastInitFailMs != 0 && nowMs - g_aceSlot.lastInitFailMs < 2000)
+		return false;
+	if (!IsPointer(component) || !IsPointer(g_context.libUE4))
+		return false;
+
+	CoordDecrypt::PipelineInfo pi{};
+	if (!CoordDecrypt::ReadPipelineInfo(g_context.libUE4, pi) || !IsPointer(pi.decryptFn))
+	{
+		g_aceSlot.lastInitFailMs = nowMs;
+		return false;
+	}
+
+	uint64_t pacga = 0;
+	if (!CoordDriverBridge::ComputePacga(0x6c0fff71ULL, 0xd16e1610ULL, pacga) ||
+		(pacga >> 32) == 0)
+	{
+		std::printf("[ace-slot] init FAIL: ComputePacga unavailable\n");
+		g_aceSlot.lastInitFailMs = nowMs;
+		return false;
+	}
+
+	CoordDriverBridge::Environment env{};
+	CoordDriverBridge::GetGameThreadEnvironment(env);
+	if (env.tls == 0)
+	{
+		std::printf("[ace-slot] init FAIL: tls=0\n");
+		g_aceSlot.lastInitFailMs = nowMs;
+		return false;
+	}
+
+	const auto kgslFds = CollectTargetKgslFds(game_pid);
+	if (kgslFds.empty())
+	{
+		std::printf("[ace-slot] init FAIL: no /dev/kgsl-3d0 fd in pid=%d\n", static_cast<int>(game_pid));
+		g_aceSlot.lastInitFailMs = nowMs;
+		return false;
+	}
+
+	uc_engine *uc = nullptr;
+	if (uc_open(UC_ARCH_ARM64, UC_MODE_ARM, &uc) != UC_ERR_OK || !uc)
+	{
+		g_aceSlot.lastInitFailMs = nowMs;
+		return false;
+	}
+	uint64_t cpacr = 0;
+	uc_reg_read(uc, UC_ARM64_REG_CPACR_EL1, &cpacr);
+	cpacr |= (3ULL << 20);
+	uc_reg_write(uc, UC_ARM64_REG_CPACR_EL1, &cpacr);
+
+	constexpr uint64_t kProbeStack = 0x7000000000ULL;
+	constexpr uint64_t kProbeStackSize = 0x100000ULL;
+	constexpr uint64_t kProbeSp = kProbeStack + 0x80000ULL;
+	constexpr uint64_t kProbeLr = 0x6df78c2b1cULL;
+	if (uc_mem_map(uc, kProbeStack, kProbeStackSize, UC_PROT_ALL) != UC_ERR_OK)
+	{
+		uc_close(uc);
+		g_aceSlot.lastInitFailMs = nowMs;
+		return false;
+	}
+
+	ProbeUcState st;
+	st.tls = env.tls;
+	st.pacga = pacga;
+	st.lr = g_context.libUE4 + 0x884ab1cULL;
+	(void)kProbeLr;
+
+	uc_hook hUnmap = 0, hCode = 0, hIntr = 0;
+	uc_hook_add(uc, &hUnmap,
+	            UC_HOOK_MEM_READ_UNMAPPED | UC_HOOK_MEM_WRITE_UNMAPPED | UC_HOOK_MEM_FETCH_UNMAPPED,
+	            reinterpret_cast<void *>(&ProbeHookUnmapped), &st, 1, 0);
+	uc_hook_add(uc, &hCode, UC_HOOK_CODE,
+	            reinterpret_cast<void *>(&ProbeHookCode), &st, 1, 0);
+	uc_hook_add(uc, &hIntr, UC_HOOK_INTR,
+	            reinterpret_cast<void *>(&ProbeHookIntr), &st, 1, 0);
+
+	uint8_t q0[16] = {};
+	ReadMemory(component + 0x220, q0, 12);
+	uint64_t x0 = component + 0x238;
+	uint64_t sp = kProbeSp;
+	uint64_t fp = kProbeSp + 0x100;
+	uc_reg_write(uc, UC_ARM64_REG_SP, &sp);
+	uc_reg_write(uc, UC_ARM64_REG_FP, &fp);
+	uc_reg_write(uc, UC_ARM64_REG_LR, &st.lr);
+	uc_reg_write(uc, UC_ARM64_REG_X0, &x0);
+	uc_reg_write(uc, UC_ARM64_REG_Q0, q0);
+	uc_emu_start(uc, pi.decryptFn, st.lr, 2000000, 200000);
+	uc_close(uc);
+
+	uint64_t foundCtx = 0;
+	uint32_t foundSeed = 0;
+	int foundRemoteFd = -1;
+	for (uint64_t p : st.visitedPages)
+	{
+		uint32_t s = 0;
+		int fdVal = -1;
+		if (ReadMemory(p + 0x1030, &s, sizeof(s)) && s != 0 &&
+			ReadMemory(p + 0x1670, &fdVal, sizeof(fdVal)) && kgslFds.count(fdVal))
+		{
+			foundCtx = p;
+			foundSeed = s;
+			foundRemoteFd = fdVal;
+			break;
+		}
+	}
+	if (foundCtx == 0)
+	{
+		std::printf("[ace-slot] init FAIL: ctx not found in %zu visited pages\n",
+		            st.visitedPages.size());
+		g_aceSlot.lastInitFailMs = nowMs;
+		return false;
+	}
+
+	const int localFd = DupRemoteFd(game_pid, foundRemoteFd);
+	if (localFd < 0)
+	{
+		std::printf("[ace-slot] init FAIL: pidfd_getfd(pid=%d, fd=%d) errno=%d\n",
+		            static_cast<int>(game_pid), foundRemoteFd, errno);
+		g_aceSlot.lastInitFailMs = nowMs;
+		return false;
+	}
+
+	const uint64_t targetTag = ComputeAceTag(component + 0x238, foundSeed);
+	auto regions = CoordDriverBridge::GetScanRegions();
+	std::sort(regions.begin(), regions.end(), [&](const auto &a, const auto &b) {
+		const uint64_t da = (a.first > pi.decryptFn) ? (a.first - pi.decryptFn) : (pi.decryptFn - a.first);
+		const uint64_t db = (b.first > pi.decryptFn) ? (b.first - pi.decryptFn) : (pi.decryptFn - b.first);
+		return da < db;
+	});
+
+	uint64_t foundSlotBase = 0;
+	uint64_t foundRegionEnd = 0;
+	std::vector<uint8_t> chunk(65536);
+	for (const auto &reg : regions)
+	{
+		if (reg.second <= reg.first)
+			continue;
+		const uint64_t rSize = reg.second - reg.first;
+		if (rSize > 32ULL * 1024ULL * 1024ULL)
+			continue;
+		const uint64_t dist = (reg.first > pi.decryptFn) ? (reg.first - pi.decryptFn) : (pi.decryptFn - reg.first);
+		if (dist > 64ULL * 1024ULL * 1024ULL)
+			break;
+		for (uint64_t addr = reg.first; addr < reg.second; addr += chunk.size())
+		{
+			const size_t toRead = static_cast<size_t>(std::min<uint64_t>(chunk.size(), reg.second - addr));
+			if (!ReadMemory(addr, chunk.data(), toRead))
+				continue;
+			for (size_t off = 0; off + 8 <= toRead; off += 8)
+			{
+				uint64_t val = 0;
+				std::memcpy(&val, chunk.data() + off, 8);
+				if (val == targetTag)
+				{
+					const uint64_t hit = addr + off;
+					if (hit >= reg.first + 0x390)
+					{
+						const uint64_t rem = (hit - 0x390 - reg.first) % kAceSlotStride;
+						foundSlotBase = reg.first + rem;
+						foundRegionEnd = reg.second;
+						break;
+					}
+				}
+			}
+			if (foundSlotBase != 0)
+				break;
+		}
+		if (foundSlotBase != 0)
+			break;
+	}
+
+	if (foundSlotBase == 0)
+	{
+		std::printf("[ace-slot] init FAIL: slotBase not found for tag=0x%llX ctx=0x%llX seed=0x%X\n",
+		            static_cast<unsigned long long>(targetTag),
+		            static_cast<unsigned long long>(foundCtx),
+		            foundSeed);
+		::close(localFd);
+		g_aceSlot.lastInitFailMs = nowMs;
+		return false;
+	}
+
+	ResetAceSlotDecoder();
+	g_aceSlot.ready = true;
+	g_aceSlot.ctx = foundCtx;
+	g_aceSlot.slotBase = foundSlotBase;
+	g_aceSlot.slotRegionEnd = foundRegionEnd;
+	g_aceSlot.pacgaFull = pacga;
+	g_aceSlot.keyZ = static_cast<uint32_t>(pacga >> 32);
+	g_aceSlot.seed = foundSeed;
+	g_aceSlot.remoteKgslFd = foundRemoteFd;
+	g_aceSlot.localKgslFd = localFd;
+	std::printf("[ace-slot] init OK: ctx=0x%llX seed=0x%X kgslFd=%d->%d keyZ=0x%X slotBase=0x%llX\n",
+	            static_cast<unsigned long long>(foundCtx),
+	            foundSeed,
+	            foundRemoteFd,
+	            localFd,
+	            g_aceSlot.keyZ,
+	            static_cast<unsigned long long>(foundSlotBase));
+	return true;
+}
+
+bool AceSlotDecode(uint64_t component, Coordinate &out)
+{
+	if (!g_aceSlot.ready || !IsPointer(component))
+		return false;
+
+	const uint64_t targetTag = ComputeAceTag(component + 0x238, g_aceSlot.seed);
+	uint64_t slotAddr = 0;
+
+	auto it = g_aceSlot.compToSlot.find(component);
+	if (it != g_aceSlot.compToSlot.end())
+	{
+		uint64_t checkTag = 0;
+		if (ReadMemory(it->second + 0x390, &checkTag, sizeof(checkTag)) && checkTag == targetTag)
+		{
+			slotAddr = it->second;
+		}
+		else
+		{
+			g_aceSlot.compToSlot.erase(it);
+		}
+	}
+
+	if (slotAddr == 0)
+	{
+		const uint64_t maxBytes = std::min<uint64_t>(
+			kAceMaxSlots * kAceSlotStride,
+			g_aceSlot.slotRegionEnd > g_aceSlot.slotBase ? (g_aceSlot.slotRegionEnd - g_aceSlot.slotBase) : 0);
+		std::vector<uint8_t> table(static_cast<size_t>(maxBytes), 0);
+		for (size_t off = 0; off < table.size(); off += 61440)
+		{
+			const size_t n = std::min<size_t>(61440, table.size() - off);
+			ReadMemory(g_aceSlot.slotBase + off, table.data() + off, n);
+		}
+		for (size_t idx = 0; (idx + 1) * kAceSlotStride <= table.size(); ++idx)
+		{
+			const size_t baseOff = idx * kAceSlotStride;
+			uint64_t tag = 0;
+			std::memcpy(&tag, table.data() + baseOff + 0x390, 8);
+			if (tag == targetTag)
+			{
+				slotAddr = g_aceSlot.slotBase + baseOff;
+				if (g_aceSlot.compToSlot.size() >= 1024)
+					g_aceSlot.compToSlot.clear();
+				g_aceSlot.compToSlot[component] = slotAddr;
+				break;
+			}
+		}
+	}
+
+	if (slotAddr == 0)
+	{
+		++g_aceSlot.missCount;
+		if ((g_aceSlot.missCount % 32) == 0)
+		{
+			uint32_t newSeed = 0;
+			if (ReadMemory(g_aceSlot.ctx + 0x1030, &newSeed, sizeof(newSeed)) && newSeed != 0)
+				g_aceSlot.seed = newSeed;
+		}
+		return false;
+	}
+	g_aceSlot.missCount = 0;
+
+	uint8_t slotData[0x370] = {};
+	if (!ReadMemory(slotAddr, slotData, sizeof(slotData)))
+		return false;
+
+	uint64_t cnt = 0;
+	uint64_t encXy = 0;
+	uint64_t encZ = 0;
+	uint32_t ids[4] = {};
+	std::memcpy(&cnt, slotData + 0x000, 8);
+	std::memcpy(&encXy, slotData + 0x010, 8);
+	std::memcpy(&encZ, slotData + 0x018, 8);
+	std::memcpy(&ids[0], slotData + 0x350, 4);
+	std::memcpy(&ids[1], slotData + 0x360, 12);
+
+	const uint64_t idCacheKey = (static_cast<uint64_t>(ids[0]) << 48) ^
+	                            (static_cast<uint64_t>(ids[1]) << 32) ^
+	                            (static_cast<uint64_t>(ids[2]) << 16) ^
+	                            static_cast<uint64_t>(ids[3]);
+	uint32_t k32 = 0;
+	auto kIt = g_aceSlot.kgslK32Cache.find(idCacheKey);
+	if (kIt != g_aceSlot.kgslK32Cache.end())
+	{
+		k32 = kIt->second;
+	}
+	else
+	{
+		for (int j = 0; j < 4; ++j)
+		{
+			KgslGpuObjInfo info{};
+			info.id = ids[j];
+			if (::ioctl(g_aceSlot.localKgslFd, kKgslIoctlGpuObjInfo, &info) != 0)
+				return false;
+			k32 |= (static_cast<uint32_t>((info.flags >> 8) & 0xFFu) << (j * 8));
+		}
+		if (g_aceSlot.kgslK32Cache.size() >= 1024)
+			g_aceSlot.kgslK32Cache.clear();
+		g_aceSlot.kgslK32Cache[idCacheKey] = k32;
+	}
+
+	const uint64_t keyXy = ComputeAceKeyXy(k32, g_aceSlot.keyZ, cnt, slotAddr);
+	const uint64_t rawXy = DecodeAce64(encXy, keyXy);
+	const uint64_t rawZ = DecodeAce64(encZ, static_cast<uint64_t>(g_aceSlot.keyZ));
+
+	Coordinate decoded{};
+	std::memcpy(&decoded.x, &rawXy, 4);
+	std::memcpy(&decoded.y, reinterpret_cast<const uint8_t *>(&rawXy) + 4, 4);
+	std::memcpy(&decoded.z, &rawZ, 4);
+	if (!IsValidEmuCoordinate(decoded))
+		return false;
+
+	out = decoded;
+	return true;
+}
+
 bool EnsureInitialized(uint64_t component)
 {
 	// v20: 明文直读优先。component 可读就直接就绪，完全不进桥扫描。
@@ -1211,6 +1856,13 @@ bool EnsureInitialized(uint64_t component)
 
 	const uint64_t libUE4 = g_context.libUE4;
 	const uint64_t frame = g_context.frame;
+
+	if (component != 0 && InitAceSlotDecoder(component))
+	{
+		g_context.paramsReady = true;
+		g_context.unicornReady = true;
+		return true;
+	}
 
 	// v27: 先走 pipeline 锚点（1 次反查，成本可忽略）。
 	// auxFn 落在模块内就直接用它反查桥对象；成功即返回，失败才落回全段扫描。
@@ -1329,11 +1981,32 @@ bool TryRead(uint64_t component, Coordinate &out)
 	std::lock_guard<std::mutex> lock(g_mutex);
 	if (!g_context.enabled || !IsPointer(component))
 		return false;
+	const uint64_t nowMs = MonoMs();
+	auto recordFailure = [&](bool outOfRange) {
+		if (!g_context.plainReady && !g_context.paramsReady)
+			return;
+		if (g_failedComponents.size() >= kFailedComponentMapLimit &&
+			g_failedComponents.find(component) == g_failedComponents.end())
+		{
+			g_failedComponents.clear();
+		}
+		g_failedComponents[component] = {nowMs, outOfRange};
+	};
+	if ((g_context.plainReady || g_context.paramsReady))
+	{
+		auto failIt = g_failedComponents.find(component);
+		if (failIt != g_failedComponents.end() &&
+			nowMs - failIt->second.lastFailMs < kFailedComponentCooldownMs)
+		{
+			return false;
+		}
+	}
 	// v23: 同帧同 component 的明文读结果直接复用。50 个 actor 每帧各读 2 次
 	// pread64 在 1 FPS 时是 100 次/秒，叠上桥扫描就是压死渲染线程的最后一根。
 	if (g_context.cacheValid &&
 		g_context.cacheComponent == component &&
-		g_context.cacheFrame == g_context.frame)
+		g_context.cacheFrame == g_context.frame &&
+		nowMs - g_context.cacheMs < 8)
 	{
 		out = g_context.cacheCoord;
 		return true;
@@ -1341,18 +2014,40 @@ bool TryRead(uint64_t component, Coordinate &out)
 	// v20: 明文快路径。v17/v18/v19 三轮里桥路径 0 命中（新版 libUE4 没有
 	// 「+0xA0 存解密入口」的桥对象），而 component 的 +0x220/+0x148 本来就是
 	// 明文世界坐标。先直读，读不到才退回仿真。
-	if (ReadPlainPositionTracked(component, out, g_context.frame))
+	bool plainOutOfRange = false;
+	if (ReadPlainPositionTracked(component, out, g_context.frame, &plainOutOfRange))
 	{
+		g_failedComponents.erase(component);
 		g_context.plainReady = true;
 		g_context.cacheComponent = component;
 		g_context.cacheFrame = g_context.frame;
+		g_context.cacheMs = nowMs;
 		g_context.cacheCoord = out;
 		g_context.cacheValid = true;
 		return true;
 	}
 	g_context.cacheValid = false;
 	if (!g_context.paramsReady && !EnsureInitialized(component))
+	{
+		recordFailure(plainOutOfRange);
 		return false;
+	}
+
+	if (g_aceSlot.ready)
+	{
+		if (AceSlotDecode(component, out))
+		{
+			g_failedComponents.erase(component);
+			g_context.cacheComponent = component;
+			g_context.cacheFrame = g_context.frame;
+			g_context.cacheMs = nowMs;
+			g_context.cacheCoord = out;
+			g_context.cacheValid = true;
+			return true;
+		}
+		recordFailure(plainOutOfRange);
+		return false;
+	}
 
 	RefreshPoolPointer();
 	DecryptSlot *slot = nullptr;
@@ -1378,6 +2073,7 @@ bool TryRead(uint64_t component, Coordinate &out)
 		}
 		else
 		{
+			recordFailure(plainOutOfRange);
 			return false;
 		}
 	}
@@ -1408,8 +2104,13 @@ bool TryRead(uint64_t component, Coordinate &out)
 		}
 	}
 
-	if (!stable || !IsFiniteCoordinate(decoded))
+	if (!stable || !IsValidEmuCoordinate(decoded))
+	{
+		const bool decodedOutOfRange =
+			stable && IsFiniteCoordinate(decoded) && !IsValidEmuCoordinate(decoded);
+		recordFailure(plainOutOfRange || decodedOutOfRange);
 		return false;
+	}
 
 	// v19 闭环自证：解密结果必须和 component 里的明文世界坐标对得上。
 	// 对不上说明这条链路（桥对象/key offset/ring/index 表达式）是假的，
@@ -1442,13 +2143,22 @@ bool TryRead(uint64_t component, Coordinate &out)
 				g_slots.clear();
 				CloseDecryptLocked();
 			}
+			recordFailure(plainOutOfRange);
 			return false;
 		}
 		g_selfCheckFails = 0;
 	}
 
+	g_failedComponents.erase(component);
 	out = decoded;
 	return true;
+}
+
+bool IsComponentOutOfRange(uint64_t component)
+{
+	std::lock_guard<std::mutex> lock(g_mutex);
+	auto it = g_failedComponents.find(component);
+	return it != g_failedComponents.end() && it->second.outOfRange;
 }
 
 bool GetActor(uint64_t libUE4, uint64_t component, Coordinate &out)
@@ -1702,7 +2412,10 @@ bool Probe(uint64_t libUE4, uint64_t component)
 		}
 	}
 	const bool ready = EnsureInitialized(component);
-	// 扫描结束立刻收回权限：之后的 TryRead 永远只读明文/缓存。
+	// 扫描结束立刻收回权限：即使 EnsureInitialized 内部重置了上下文，也要保持 enabled=true，
+	// 避免把后续其它明文组件的 TryRead 一并关掉。
+	g_context.enabled = true;
+	g_context.libUE4 = libUE4;
 	g_context.heavyScanAllowed = false;
 	return ready;
 }
@@ -1727,6 +2440,10 @@ bool ReadEncInfo(uint64_t component, EncInfo &info)
 		if (!ReadMemory(component + site.handlerOffset + 3, &probe.flags,
 						sizeof(probe.flags)))
 			probe.flags = 0;
+		// v25: 只接受合法的 FEncHandler（bEnc ∈ {0,1}；Index==0xFFFF 时 bEnc 必须为 0）。
+		// 该 site 读到垃圾就继续试下一个 site；全部不合法则返回 false（组件按无效处理、等重捕）。
+		if (!IsPlausibleEncHandler(probe.index, probe.bEncrypted))
+			continue;
 		info = probe;
 		return true;
 	}

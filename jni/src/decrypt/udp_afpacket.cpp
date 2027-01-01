@@ -4,6 +4,7 @@
 
 #include <android/log.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdio>
@@ -84,6 +85,7 @@ void AfPacketCapture::Close()
     }
     fds_.clear();
     port_ = 0;
+    ports_.clear();
     stats_.opened = false;
     stats_.bound_port = false;
     stats_.interfaces = 0;
@@ -146,8 +148,16 @@ bool AfPacketCapture::Open(std::int32_t pid)
     //    但把原因写进 LastError，面板能看见。
     const std::vector<SocketCandidate> sockets = FindUdpSockets(pid);
     port_ = 0;
+    ports_.clear();
     if (!sockets.empty())
         port_ = sockets.front().local_port;
+    for (const SocketCandidate &candidate : sockets)
+    {
+        if (candidate.local_port == 0)
+            continue;
+        if (std::find(ports_.begin(), ports_.end(), candidate.local_port) == ports_.end())
+            ports_.push_back(candidate.local_port);
+    }
 
     // 2) v22：每块网卡各开一个 socket，全部挂上。
     //    老实现只绑「第一个非 lo 网卡」，游戏走 VPN/tun（GameViewer 串流）或
@@ -189,9 +199,20 @@ bool AfPacketCapture::Open(std::int32_t pid)
     stats_.bound_port = port_ != 0;
     stats_.game_port = port_;
     error_.clear();
-    AF_LOGI("AF_PACKET opened: sockets=%zu ifaces=%d[%s] game_port=%u candidates=%zu",
-            fds_.size(), ifCount, ifNames, static_cast<unsigned>(port_),
-            sockets.size());
+    {
+        char portList[192] = {};
+        for (std::size_t i = 0; i < ports_.size() && i < 16; ++i)
+        {
+            char one[16]{};
+            std::snprintf(one, sizeof(one), "%s%u", i ? "," : "",
+                          static_cast<unsigned>(ports_[i]));
+            if (std::strlen(portList) + std::strlen(one) + 1 < sizeof(portList))
+                std::strcat(portList, one);
+        }
+        AF_LOGI("AF_PACKET opened: sockets=%zu ifaces=%d[%s] game_port=%u candidates=%zu ports=[%s]",
+                fds_.size(), ifCount, ifNames, static_cast<unsigned>(port_),
+                sockets.size(), portList);
+    }
     if (port_ == 0)
     {
         SetError("已开 AF_PACKET，但没在 /proc/%d/net/udp 里找到游戏 UDP socket（暂不过滤端口）",
@@ -285,13 +306,24 @@ std::size_t AfPacketCapture::Read(std::vector<qingqingliyuan::twt::UdpCapPacket>
             }
             ++stats_.udp_packets;
 
-            const bool portHit =
-                port_ == 0 || src_port == port_ || dst_port == port_;
+            bool portHit = port_ == 0 || src_port == port_ || dst_port == port_;
+            if (!portHit && !ports_.empty())
+            {
+                for (std::uint16_t candidate : ports_)
+                {
+                    if (src_port == candidate || dst_port == candidate)
+                    {
+                        portHit = true;
+                        break;
+                    }
+                }
+            }
             if (!portHit)
             {
                 ++stats_.port_mismatch;
-                // 端口过滤连续 4096 个包全不匹配 → 判定端口找错了，放开过滤。
-                if (port_ != 0 && stats_.port_mismatch >= 4096 &&
+                // v45: 阈值 4096 → 512。设备上非游戏 UDP 约 30 包/秒，4096 要等 2 分多钟
+                // 才放开过滤，真机实测表现为「一直等待 UDP 包」；512 包约 15~20 秒。
+                if (port_ != 0 && stats_.port_mismatch >= 512 &&
                     stats_.matched == 0)
                 {
                     AF_LOGW("端口过滤 %u 连续 %llu 个包不匹配 → 关闭端口过滤",

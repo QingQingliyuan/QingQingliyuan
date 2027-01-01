@@ -38,6 +38,8 @@ struct Config {
     int radar_center_y = 400;
 
     bool teammate = false;
+    // v85: 显式「屏蔽队友」开关（默认开）。旧 teammate 字段语义是"显示队友"，保留兼容。
+    bool block_teammate = true;
     bool ignore_bot = false;
     bool shooting_range_mode = false;
     bool large_battlefield_mode = false;
@@ -98,7 +100,7 @@ struct Config {
     bool frame_unlock = false;          // 脱框时打开
 
     // ---- 解密方式（0=关闭 1=内存直读 2=UDP 3=外部模拟 4=断点解密 5=断点解密2） ----
-    int decrypt_method = 0;             // 0 关闭 / 1 内存直读+候选校验 / 2 UDP / 3 外部模拟 / 4 断点解密 / 5 断点解密2（全量复刻）
+    int decrypt_method = 0;             // 0 关闭 / 1 内存直读+候选校验 / 2 UDP / 3 外部模拟 / 4 断点解密 / 5 断点解密2（全量复刻） / 6 断点解密3（明文向量）
     // UDP 优先：开启时先用 UDP 坐标，命中不到再回落内存直读；
     // 关闭时反过来，只用内存坐标并顺便把 UDP 样本与 actor 就近绑定。
     bool udp_priority = true;
@@ -111,6 +113,10 @@ struct Config {
     bool breakpoint_decrypt = false;
     // v41: 断点解密2（decrypt_method == 5）—— 全量复刻 libUE4+0x200beb60 decryptFn 入口/RET + 热探针
     bool breakpoint_decrypt_v2 = false;
+    // v48: 断点解密3（decrypt_method == 6）—— A 方案：TwT 硬件执行断点挂在 libUE4+0x10451B58
+    // （函数入口第一条 ldr q0,[x1]），入口处 x1 指向明文 FVector 源、x0 指向写入目标组件
+    // （明文写 x0+0x168、handler 在 x0+0x174）；命中即采 x1 的三浮点，读失败/不可信时回退 sp+0xE0。
+    bool breakpoint_vec = false;
 
     // ---- v11 类名过滤 / 类名日志（追加在末尾，保证旧 ini 偏移不变）----
     bool class_filter_enable = false;   // 自定义类名过滤开关（默认关 = 全画）
@@ -220,6 +226,7 @@ private:
         BIND_INT(radar_center_y);
 
         BIND_BOOL(teammate);
+        BIND_BOOL(block_teammate);
         BIND_BOOL(ignore_bot);
         BIND_BOOL(shooting_range_mode);
         BIND_BOOL(large_battlefield_mode);
@@ -267,6 +274,7 @@ private:
         BIND_BOOL(emu_dump_shellcode);
         BIND_BOOL(breakpoint_decrypt);
         BIND_BOOL(breakpoint_decrypt_v2);
+        BIND_BOOL(breakpoint_vec);
         BIND_INT(config_revision);
         BIND_BOOL(class_filter_enable);
         BIND_STRING(class_filter);
@@ -404,6 +412,8 @@ public:
         std::string line;
         bool methodInFile = false;
         bool emuInFile = false;
+        bool blockTeammateInFile = false;
+        bool teammateInFile = false;
         while (std::getline(in, line)) {
             if (line.empty() || line[0] == '[' || line[0] == '#') continue;
             size_t eq = line.find('=');
@@ -420,6 +430,8 @@ public:
             // decrypt_method 强制清 0（断点解密选 4 后重启不保持）。
             if (key == "decrypt_method") methodInFile = true;
             if (key == "emu_decrypt") emuInFile = true;
+            if (key == "block_teammate") blockTeammateInFile = true;
+            if (key == "teammate") teammateInFile = true;
 
             auto bit = bools.find(key);
             if (bit != bools.end()) {
@@ -506,7 +518,7 @@ public:
             config.touch_mode = 2;
         if (config.decrypt_method < 0)
             config.decrypt_method = 0;
-        else if (config.decrypt_method > 5)
+        else if (config.decrypt_method > 6)
             config.decrypt_method = 0;
         // 旧 ini 没有 decrypt_method 时，从两个旧开关反推单选值，避免丢配置
         if (!methodInFile) {
@@ -530,6 +542,7 @@ public:
         config.emu_decrypt = (config.decrypt_method == 3);
         config.breakpoint_decrypt = (config.decrypt_method == 4);
         config.breakpoint_decrypt_v2 = (config.decrypt_method == 5);
+        config.breakpoint_vec = (config.decrypt_method == 6);
 
         // QingQingliyuan DFM 移植字段 clamp
         if (config.dfm_run_mode < 0 || config.dfm_run_mode > 2)
@@ -578,6 +591,9 @@ public:
             config.dfm_fire_btn_y = 0;
         if (config.dfm_log_filter < 0 || config.dfm_log_filter > 3)
             config.dfm_log_filter = 0;
+        // v85: 旧配置只有"显示队友"开关。若它被显式打开而新键还不存在，迁移为不屏蔽队友。
+        if (!blockTeammateInFile && teammateInFile && config.teammate)
+            config.block_teammate = false;
     }
 
     bool Delete(const std::string& file) {
