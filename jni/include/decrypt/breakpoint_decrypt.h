@@ -301,7 +301,7 @@ struct SampleStats
     uint64_t encrypted_skips = 0;
     uint64_t jump_rejects = 0;
     uint64_t idle_hold_hits = 0; // v104: 采集停摆（坐标表 500ms 无新写入）期间靠 Last-Good Hold 维持的次数
-    uint64_t plain_mismatch = 0;  // v104: 实体自身 Mesh/Root 明文平移相差 >30m 的次数（诊断）
+    uint64_t plain_mismatch = 0;  // v104: 实体自身 Mesh/Root 明文平移相差 >30m 的次数（有新鲜表记录时改用表值）
 };
 
 // 可隔离的采样上下文（内含 8192 槽哈希表 + 实体 Last-Good 历史 + 统计）。
