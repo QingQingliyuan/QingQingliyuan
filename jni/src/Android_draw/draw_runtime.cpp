@@ -570,9 +570,9 @@ void DrawTabDecrypt()
     if (qqly::ui::BeginCard("##card_dec_method", "解密方式"))
     {
         static const char *const kMethods[] = {
-            "解密关", "坐标解密", "UDP解密", "外部模拟解密", "断点解密", "断点解密2（全量复刻）", "断点解密3（明文向量）", "内存断点解密（SIGTRAP 实验）"};
+            "解密关", "坐标解密", "UDP解密", "外部模拟解密", "断点解密", "断点解密2（全量复刻）", "断点解密3（明文向量）"};
         ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x * 0.62f, 160.0f));
-        if (ImGui::Combo("解密方式##method", &config.decrypt_method, kMethods, 8))
+        if (ImGui::Combo("解密方式##method", &config.decrypt_method, kMethods, 7))
         {
             config.coordinate_decrypt = (config.decrypt_method == 1);
             config.udp_decrypt = (config.decrypt_method == 2);
@@ -580,7 +580,6 @@ void DrawTabDecrypt()
             config.breakpoint_decrypt = (config.decrypt_method == 4);
             config.breakpoint_decrypt_v2 = (config.decrypt_method == 5);
             config.breakpoint_vec = (config.decrypt_method == 6);
-            config.breakpoint_sigtrap = (config.decrypt_method == 7);
         }
 
         qqly::ui::ToggleRow("UDP 优先", &config.udp_priority);
@@ -601,10 +600,8 @@ void DrawTabDecrypt()
             ImGui::TextWrapped("断点解密：TwT 硬件执行断点（call-site 优先）+ 0xc220f8 数据流");
         else if (config.decrypt_method == 5)
             ImGui::TextWrapped("断点解密2（全量复刻）：解析 libUE4 +0x200beb60 decryptFn 入口/RET + GetComponentTransform 热探针");
-        else if (config.decrypt_method == 6)
-            ImGui::TextWrapped("断点解密3（明文向量 · A 方案）：TwT 硬件执行断点挂 libUE4+0x10451B58（ldr q0,[x1]），入口采 x1=明文 FVector 源（回退 sp+0xE0），x0=目标组件");
         else
-            ImGui::TextWrapped("内存断点解密（实验）：PTRACE 在 libUE4 向量入口写入内存 BRK，SIGTRAP 取 x20/Q0 并按原 B 指令跳转；不复用 TwT 硬件断点槽");
+            ImGui::TextWrapped("断点解密3（明文向量 · A 方案）：TwT 硬件执行断点挂 libUE4+0x10451B58（ldr q0,[x1]），入口采 x1=明文 FVector 源（回退 sp+0xE0），x0=目标组件");
         ImGui::PopStyleColor();
     }
     qqly::ui::EndCard();
