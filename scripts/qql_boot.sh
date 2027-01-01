@@ -1,13 +1,27 @@
 #!/system/bin/sh
 # QingQingliyuan overlay bootstrap: sh /data/adb/AXIOM/qql_boot.sh [bp3|bp4]  (default bp4)
-# bp3 = 主之路最新 main@0650b39 断点解密3(method 6)   bp4 = 新支路最新 v99 断点解密4(method 7)
+# bp3 = 主之路最新 main 断点解密3(method 6)   bp4 = 新支路最新 QingQingliyuan.tf.v* 断点解密4(method 7)
 Q=/data/adb/AXIOM/qql
 D=/data/local/tmp/qql-logfix
 INI=/data/adb/AXIOM/config/dfm.ini
 V=${1:-bp4}
 mkdir -p "$D" "$Q"
 [ -f "$INI.bak-lcs-20270101-pre-bpswitch" ] || cp "$INI" "$INI.bak-lcs-20270101-pre-bpswitch"
-if [ "$V" = "bp3" ]; then M=6; BIN="$Q/QingQingliyuan.tf.main-v86"; else V=bp4; M=7; BIN="$Q/QingQingliyuan.tf.v99"; fi
+if [ "$V" = "bp3" ]; then
+  M=6; BIN="$Q/QingQingliyuan.tf.main-v86"
+else
+  V=bp4; M=7
+  # 新支路取目录里版本号最高的 QingQingliyuan.tf.v<数字>（CI 产物按此命名放入）
+  BIN=""
+  best=-1
+  for f in "$Q"/QingQingliyuan.tf.v[0-9]*; do
+    [ -f "$f" ] || continue
+    n=${f##*/QingQingliyuan.tf.v}
+    case "$n" in *[!0-9]*) continue;; esac
+    if [ "$n" -gt "$best" ]; then best=$n; BIN=$f; fi
+  done
+  [ -n "$BIN" ] || BIN="$Q/QingQingliyuan.tf.v99"
+fi
 [ -f "$BIN" ] || { echo "missing $BIN"; exit 3; }
 sed -i "s/^decrypt_method=.*/decrypt_method=$M/" "$INI"
 if grep -q "^breakpoint_vec=" "$INI"; then sed -i "s/^breakpoint_vec=.*/breakpoint_vec=1/" "$INI"; else echo "breakpoint_vec=1" >> "$INI"; fi
