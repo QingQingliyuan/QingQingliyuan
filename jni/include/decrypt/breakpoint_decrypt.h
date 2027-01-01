@@ -300,6 +300,8 @@ struct SampleStats
     uint64_t hold_hits = 0;
     uint64_t encrypted_skips = 0;
     uint64_t jump_rejects = 0;
+    uint64_t idle_hold_hits = 0; // v104: 采集停摆（坐标表 500ms 无新写入）期间靠 Last-Good Hold 维持的次数
+    uint64_t plain_mismatch = 0;  // v104: 实体自身 Mesh/Root 明文平移相差 >30m 的次数（诊断）
 };
 
 // 可隔离的采样上下文（内含 8192 槽哈希表 + 实体 Last-Good 历史 + 统计）。
@@ -348,26 +350,26 @@ const char *KeyKindName(KeyKind kind) noexcept;
 // 解密页状态快照（UI 卡用）
 struct Status
 {
-    bool wanted = false;       // config.breakpoint_decrypt || config.breakpoint_decrypt_v2
-    int mode = 0;              // 0=关闭, 1=断点解密(call-site), 2=断点解密2(decryptFn+RET+探针)
+    bool wanted = false;       // config.breakpoint_vec（断点解密3）
+    int mode = 0;              // 0=关闭, 3=断点解密3（TwT 硬件断点 · 明文向量）
     bool inited = false;       // twt_bp_init() 成功
     bool installed = false;    // 硬件断点已安装
-    bool scanned = false;      // 已完成 libUE4 签名扫描
+    bool scanned = false;      // 旧版签名扫描标志；断点解密3 不做签名扫描，恒为 false
     uint64_t handle = 0;
-    uint64_t entry_pc = 0;
-    uint64_t target_pc = 0;
+    uint64_t entry_pc = 0;     // 断点解密3：明文向量采集点 pc（libUE4+0x10451E40）
+    uint64_t target_pc = 0;    // 以下三项仅旧版断点解密1/2 使用，恒为 0（保留字段以维持布局）
     uint64_t probe_pc = 0;
     int32_t bp_tid = 0;
     int num_brps = -1;
     uint64_t total_hits = 0;   // 驱动总命中次数
-    uint64_t entry_hits = 0;
-    uint64_t ret_hits = 0;
+    uint64_t entry_hits = 0;   // 断点解密3：所有句柄的累计命中数
+    uint64_t ret_hits = 0;     // 以下三项仅旧版断点解密1/2 使用，恒为 0
     uint64_t probe_hits = 0;
     uint64_t probe_ret_hits = 0;
     uint64_t pending = 0;      // 上次查询时 ring buffer 可读条数
     uint64_t stored = 0;       // 成功入库的记录数
     uint64_t dropped = 0;      // 校验失败丢弃数
-    uint64_t queued = 0;       // 等待配对的入口记录数
+    uint64_t queued = 0;       // 仅旧版断点解密1/2 的配对队列使用，恒为 0
     uint64_t table_hits = 0;   // 坐标表命中次数
     uint64_t table_misses = 0; // 坐标表未命中次数
     uint64_t fallback_hits = 0;// FEnc 校验回退命中次数
@@ -382,7 +384,7 @@ struct Status
     char last_error[160] = {};
 };
 
-// 由 main loop 每帧调用（内部限速）；在 config.breakpoint_decrypt 或 config.breakpoint_decrypt_v2 为真时工作。
+// 由 main loop 每帧调用（内部限速）；在 config.breakpoint_vec（断点解密3）为真时工作。
 void Tick(int32_t pid, uint64_t libUE4);
 void Reset();
 Status GetStatus();
