@@ -1,13 +1,19 @@
 name: Android Native CI
 
+# Builds BOTH breakpoint-decrypt lines on GitHub in one run:
+#   bp4       = the ref that triggered the run (new branch feat/breakpoint-decrypt-run / tag)
+#   bp3-main  = main (主之路, 断点解密3)
+# Artifacts: QingQingliyuan-<version>-<bp4|bp3-main>-<run>-<sha7>-arm64-v8a-ci (+ .sh, .sha256)
+# plus scripts/qql_boot.sh (device switch/bootstrap script).
+
 on:
   push:
-    branches: [ main ]
+    branches: [ main, feat/breakpoint-decrypt-run ]
     tags: [ "v*" ]
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Existing tag for a new Release; leave empty for a build-only verification"
+        description: "Tag of the Release to (re)publish both CI builds into; empty = build-only verification"
         required: false
         default: ""
         type: string
@@ -23,9 +29,23 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: current
+            label: bp4
+            ref: ""
+            desc: "断点解密4（新支路，decrypt_method=7）"
+          - id: main
+            label: bp3-main
+            ref: refs/heads/main
+            desc: "断点解密3（主之路 main，decrypt_method=6）"
     steps:
-      - name: Checkout
+      - name: Checkout ${{ matrix.desc }}
         uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.ref }}
 
       - name: Cache Android NDK r27d
         id: ndk-cache
@@ -57,16 +77,22 @@ jobs:
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             VERSION="${GITHUB_REF_NAME}"
           else
-            VERSION="v31-$(date -u +%Y%m%d)"
+            VERSION="$(git rev-parse --short=7 HEAD)-$(date -u +%Y%m%d)"
           fi
-          NAME="QingQingliyuan-${VERSION}-${GITHUB_RUN_ID}-${GITHUB_SHA::7}-arm64-v8a-ci"
+          SHA7="$(git rev-parse --short=7 HEAD)"
+          NAME="QingQingliyuan-${VERSION}-${{ matrix.label }}-${GITHUB_RUN_ID}-${SHA7}-arm64-v8a-ci"
           cp libs/arm64-v8a/QingQingliyuan "dist/${NAME}"
           cp libs/arm64-v8a/QingQingliyuan.sh "dist/${NAME}.sh"
+          if [[ -f scripts/qql_boot.sh ]]; then cp scripts/qql_boot.sh "dist/qql_boot.sh"; fi
           (cd dist && sha256sum "${NAME}" "${NAME}.sh" > "${NAME}.sha256")
-          echo "ASSET_NAME=${NAME}" >> "$GITHUB_ENV"
+          {
+            echo "ASSET_NAME=${NAME}"
+            echo "ASSET_SHA7=${SHA7}"
+            echo "ASSET_DESC=${{ matrix.desc }}"
+          } >> "$GITHUB_ENV"
           cat "dist/${NAME}.sha256"
 
-      - name: Upload CI artifact
+      - name: Upload CI artifact (${{ matrix.label }})
         uses: actions/upload-artifact@v4
         with:
           name: ${{ env.ASSET_NAME }}
@@ -74,30 +100,47 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Publish new version tag to GitHub Release
-        if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+      - name: Summary
+        shell: bash
+        run: |
+          {
+            echo "### ${{ matrix.desc }}"
+            echo "- commit: \`${{ env.ASSET_SHA7 }}\`"
+            echo "- asset: \`${{ env.ASSET_NAME }}\`"
+            echo '```'
+            cat "dist/${{ env.ASSET_NAME }}.sha256"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  publish:
+    needs: build
+    if: (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) || (github.event_name == 'workflow_dispatch' && inputs.release_tag != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Download both CI builds
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish to GitHub Release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
+          TARGET: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || github.ref_name }}
         run: |
           set -euo pipefail
-          TAG="${GITHUB_REF_NAME}"
+          ls -la dist
           if gh release view "$TAG" >/dev/null 2>&1; then
+            # CI builds replace locally built assets with the same role
+            for old in QingQingliyuan.tf.v99 QingQingliyuan.tf.main-v86 QingQingliyuan.sh QingQingliyuan.main-v86.sh \
+                       QingQingliyuan-v99-20270101-arm64-v8a-release.sha256; do
+              gh release delete-asset "$TAG" "$old" -y >/dev/null 2>&1 || true
+            done
             gh release upload "$TAG" dist/* --clobber
           else
-            gh release create "$TAG" dist/* --title "QingQingliyuan ${TAG}" --generate-notes --verify-tag
+            gh release create "$TAG" dist/* --target "$TARGET" --title "QingQingliyuan ${TAG}（bp4 新支路 + bp3-main 主之路）" --generate-notes
           fi
-
-      - name: Publish manual dispatch for a new tag
-        if: github.event_name == 'workflow_dispatch' && inputs.release_tag != ''
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ inputs.release_tag }}
-        run: |
-          set -euo pipefail
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo "::error::Release $RELEASE_TAG already exists; dispatch publishing will not overwrite published assets."
-            exit 1
-          fi
-          gh release create "$RELEASE_TAG" dist/* --target main --title "QingQingliyuan ${RELEASE_TAG}" --generate-notes
+          gh release view "$TAG" --json assets --jq '.assets[].name'
