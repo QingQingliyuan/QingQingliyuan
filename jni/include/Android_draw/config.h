@@ -526,6 +526,8 @@ public:
             config.decrypt_method = 0;
         else if (config.decrypt_method == 4 || config.decrypt_method == 5)
             config.decrypt_method = 0; // v98: 断点解密1/2 已从主路删除，旧 ini 自动迁回“解密关”
+        else if (config.decrypt_method == 7)
+            config.decrypt_method = 6; // v103: 断点解密4 已移除，旧 ini 的 7 迁到断点解密3
         if (config.decrypt_method != 6 && config.decrypt_method != 7 && methodInFile &&
             config.decrypt_method >= 4 && config.decrypt_method <= 5)
             config.decrypt_method = 0;
@@ -545,14 +547,13 @@ public:
             config.decrypt_method = 0;
             config.config_revision = 1;
         }
-        // 单选组 → 开关（v98: 只保留 0 关 / 1 坐标 / 2 UDP / 3 外部模拟 / 6 断点解密3 / 7 断点解密4）
+        // 单选组 → 开关（v103: 只保留 0 关 / 1 坐标 / 2 UDP / 3 外部模拟 / 6 断点解密3）
         config.coordinate_decrypt = (config.decrypt_method == 1);
         config.udp_decrypt = (config.decrypt_method == 2);
         config.emu_decrypt = (config.decrypt_method == 3);
         config.breakpoint_decrypt = false;
         config.breakpoint_decrypt_v2 = false;
-        // method 7 走 TwT 硬件执行断点稳定通道（与 method 6 同一套 vecbp 管线）。
-        config.breakpoint_vec = (config.decrypt_method == 6 || config.decrypt_method == 7);
+        config.breakpoint_vec = (config.decrypt_method == 6);
 
         // QingQingliyuan DFM 移植字段 clamp
         if (config.dfm_run_mode < 0 || config.dfm_run_mode > 2)

@@ -1,6 +1,6 @@
 #!/system/bin/sh
 # QingQingliyuan overlay bootstrap: sh /data/adb/AXIOM/qql_boot.sh [bp3|bp4]  (default bp4)
-# bp3 = 主之路最新 main 断点解密3(method 6)   bp4 = 新支路最新 QingQingliyuan.tf.v* 断点解密4(method 7)
+# bp3 = 主之路最新 main 断点解密3(method 6)   bp4 = 新支路最新 QingQingliyuan.tf.v*（同为断点解密3，method 6）
 Q=/data/adb/AXIOM/qql
 D=/data/local/tmp/qql-logfix
 INI=/data/adb/AXIOM/config/dfm.ini
@@ -10,7 +10,7 @@ mkdir -p "$D" "$Q"
 if [ "$V" = "bp3" ]; then
   M=6; BIN="$Q/QingQingliyuan.tf.main-v86"
 else
-  V=bp4; M=7
+  V=bp4; M=6
   # 新支路取目录里版本号最高的 QingQingliyuan.tf.v<数字>（CI 产物按此命名放入）
   BIN=""
   best=-1
@@ -33,7 +33,11 @@ if ! dmesg 2>/dev/null | grep -q "TwT\]: module init success"; then
   dmesg | grep -E "TwT\]: (module init success|success)" | tail -2
 fi
 cp -f "$Q/QingQingliyuan.sh" "$D/QingQingliyuan.sh"; chmod 755 "$D/QingQingliyuan.sh"
-pkill -f QingQingliyuan.tf; sleep 1
+# 先 TERM 让旧实例走正常退出路径卸载 TwT 硬件断点（否则驱动 BRP 槽位泄漏 → ENOSPC），等它退出再启动
+pkill -TERM -f QingQingliyuan.tf 2>/dev/null
+i=0
+while pgrep -f QingQingliyuan.tf >/dev/null 2>&1 && [ $i -lt 24 ]; do sleep 0.25; i=$((i+1)); done
+pgrep -f QingQingliyuan.tf >/dev/null 2>&1 && { echo "qql_boot: old instance still alive, SIGKILL"; pkill -9 -f QingQingliyuan.tf; sleep 1; }
 cd "$D" || exit 1
 export QQLY_DRIVER_MODE=twt
 export QQLY_ELF="$BIN"

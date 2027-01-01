@@ -568,17 +568,17 @@ void DrawTabDecrypt()
     // 0 = 解密关 / 1 = 坐标解密（内存直读+候选校验） / 2 = UDP 解密
     // 3 = 外部模拟解密（Unicorn 仿真，实验） / 4 = 断点解密（TwT 硬件断点）
     // 5 = 断点解密2（全量复刻：libUE4+0x200beb60 decryptFn 入口/RET + 热探针）
-    // 6 = 断点解密3（明文向量：libUE4+0x10451B58 入口 ldr q0,[x1]，x1=明文 FVector 源）
+    // 6 = 断点解密3（明文向量：libUE4+0x10451E40 B decryptFn 返回点，x20/Q0）
     if (qqly::ui::BeginCard("##card_dec_method", "解密方式"))
     {
-        // v98: 删除没用的断点解密（method 4）与断点解密2（method 5），只保留最新的两个
-        // 断点方案：断点解密3（method 6）与断点解密4（method 7）。内部数值保持 6/7 不变，
-        // 老 ini 里的 decrypt_method=6/7 继续有效；下拉索引通过 kMethodValues 映射。
+        // v98: 删除没用的断点解密（method 4）与断点解密2（method 5）。
+        // v103: 断点解密4（method 7）与断点解密3 共用同一条 TwT vecbp 管线，按要求移除；
+        // 下拉只剩断点解密3（method 6）。老 ini 的 decrypt_method=7 加载时自动迁到 6。
         static const char *const kMethods[] = {
-            "解密关", "坐标解密", "UDP解密", "外部模拟解密", "断点解密3（明文向量）", "断点解密4（TwT 硬件断点 · 稳定）"};
-        static const int kMethodValues[] = {0, 1, 2, 3, 6, 7};
+            "解密关", "坐标解密", "UDP解密", "外部模拟解密", "断点解密3（TwT 硬件断点 · 明文向量）"};
+        static const int kMethodValues[] = {0, 1, 2, 3, 6};
         int methodIdx = 0;
-        for (int mi = 0; mi < 6; ++mi)
+        for (int mi = 0; mi < 5; ++mi)
         {
             if (kMethodValues[mi] == config.decrypt_method)
             {
@@ -586,8 +586,10 @@ void DrawTabDecrypt()
                 break;
             }
         }
+        if (config.decrypt_method == 7)
+            methodIdx = 4; // 旧 ini 的 7 等价于断点解密3
         ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x * 0.62f, 160.0f));
-        if (ImGui::Combo("解密方式##method", &methodIdx, kMethods, 6))
+        if (ImGui::Combo("解密方式##method", &methodIdx, kMethods, 5))
         {
             config.decrypt_method = kMethodValues[methodIdx];
             config.coordinate_decrypt = (config.decrypt_method == 1);
@@ -595,7 +597,7 @@ void DrawTabDecrypt()
             config.emu_decrypt = (config.decrypt_method == 3);
             config.breakpoint_decrypt = false;
             config.breakpoint_decrypt_v2 = false;
-            config.breakpoint_vec = (config.decrypt_method == 6 || config.decrypt_method == 7);
+            config.breakpoint_vec = (config.decrypt_method == 6);
         }
 
         qqly::ui::ToggleRow("UDP 优先", &config.udp_priority);
@@ -614,8 +616,6 @@ void DrawTabDecrypt()
             ImGui::TextWrapped("外部模拟解密：Unicorn 仿真，失败看状态行");
         else if (config.decrypt_method == 6)
             ImGui::TextWrapped("断点解密3（明文向量）：TwT 硬件执行断点挂 libUE4+0x10451E40（B decryptFn 返回点），命中时取 x20=目标组件、Q0 解密向量，写入 root/mesh 组件坐标表供绘制查询");
-        else if (config.decrypt_method == 7)
-            ImGui::TextWrapped("断点解密4（TwT 硬件断点 · 稳定）：与断点解密3 共用同一套已验证的解密向量采集链路（libUE4+0x10451E40），全程由 TwT 内核 BP_* 子系统挂载/回传；不改游戏代码页");
         else
             ImGui::TextWrapped("解密方式未识别");
         ImGui::PopStyleColor();
@@ -931,12 +931,10 @@ void DrawTabDecrypt()
     }
     else if (config.decrypt_method == 6 || config.decrypt_method == 7)
     {
-        // v98: 只保留最新的两套断点方案（3=method 6、4=method 7），二者共用同一条 vecbp 管线。
+        // v103: 只剩断点解密3（method 6；旧 ini 的 7 加载时已迁到 6），走 TwT vecbp 管线。
         const bool isBp2 = false;
         const bool isVecBp = true;
-        if (qqly::ui::BeginCard("##card_dec_bp",
-                                config.decrypt_method == 7 ? "断点解密4（TwT 硬件断点 · vecbp）"
-                                                           : "断点解密3（明文向量 · vecbp）"))
+        if (qqly::ui::BeginCard("##card_dec_bp", "断点解密3（TwT 硬件断点 · 明文向量 · vecbp）"))
         {
             const QingQingliyuanBreakpointDecrypt::Status bs =
                 QingQingliyuanBreakpointDecrypt::GetStatus();

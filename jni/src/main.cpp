@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <csignal>
 #include <cstring>
 #include <cxxabi.h>
 #include <dirent.h>
@@ -439,6 +440,17 @@ int main()
          static_cast<float>(abs_ScreenY)},
         true);
     Touch::setOrientation(static_cast<int>(displayInfo.orientation));
+
+    // v103: 收到 TERM/INT/HUP 时走正常退出路径（Reset() 卸载 TwT 硬件断点）。
+    // 之前被 pkill 直接杀死不会执行卸载，驱动里的 BRP 槽位被死进程占住，
+    // 之后每次 twt_bp_inst 都返回 ENOSPC，断点解密再也装不上（真机 17:07 正常 →
+    // 17:10 起 ENOSPC 即此原因）。
+    {
+        const auto requestStop = [](int) { running_flag = false; };
+        std::signal(SIGTERM, requestStop);
+        std::signal(SIGINT, requestStop);
+        std::signal(SIGHUP, requestStop);
+    }
 
     init_My_drawdata();
     FramePacer pacer;
