@@ -51,6 +51,14 @@ bool IsZeroOrOriginSentinel(const Vec3 &v) noexcept
     return false;
 }
 
+float DistanceSqCm(const Vec3 &a, const Vec3 &b) noexcept
+{
+    const float dx = a.x - b.x;
+    const float dy = a.y - b.y;
+    const float dz = a.z - b.z;
+    return dx * dx + dy * dy + dz * dz;
+}
+
 float DistanceCm(const Vec3 &a, const Vec3 &b) noexcept
 {
     const float dx = a.x - b.x;
@@ -152,11 +160,25 @@ struct ActorHistory
     CoordinateSource lastRawSampleSource = CoordinateSource::None;
 };
 
+struct LastDiagMeta
+{
+    bool hasRecord = false;
+    bool dirty = false;
+    std::uintptr_t actor = 0;
+    std::uintptr_t root = 0;
+    std::uintptr_t mesh = 0;
+    int regionCode = 0;
+    MappingResult result{};
+    bool hasBeginFrameDefault = false;
+    int beginFrameRegionCode = 0;
+};
+
 struct EngineStorage
 {
     mutable std::mutex mutex;
     std::unordered_map<std::uintptr_t, ActorHistory> history;
     MappingDiagnostics diag{};
+    LastDiagMeta diagMeta{};
     CoordinateSource lastLoggedSource = CoordinateSource::None;
     CoordinateStatus lastLoggedStatus = CoordinateStatus::Ok;
     RejectReason lastLoggedReject = RejectReason::None;
@@ -190,7 +212,7 @@ GateVerdict EvaluateVelocityGate(ActorHistory &hist,
 
     const bool hadRaw = hist.hasLastRawSample;
     const bool newSample =
-        !hadRaw || DistanceCm(position, hist.lastRawSamplePos) > 0.05f;
+        !hadRaw || DistanceSqCm(position, hist.lastRawSamplePos) > (0.05f * 0.05f);
     std::uint64_t sampleDtFrames = 1;
     if (newSample)
     {
@@ -220,8 +242,7 @@ GateVerdict EvaluateVelocityGate(ActorHistory &hist,
         }
 
         // 回到上一有效坐标：立即解除疑似态。
-        if (hist.hasLastGood &&
-            DistanceCm(position, hist.lastGoodPos) <= 0.05f)
+        if (hist.hasLastGood && outRefErr <= 0.05f)
         {
             hist.pendingJumpCount = 0;
             outRefErr = 0.0f;
@@ -259,7 +280,7 @@ GateVerdict EvaluateVelocityGate(ActorHistory &hist,
         return GateVerdict::Accept;
 
     const double speedCmPerSec =
-        static_cast<double>(DistanceCm(position, hist.lastGoodPos)) /
+        static_cast<double>(outRefErr) /
         (static_cast<double>(sampleDtFrames) / 120.0);
     if (speedCmPerSec <= maxSpeed)
         return GateVerdict::Accept;
@@ -271,61 +292,94 @@ GateVerdict EvaluateVelocityGate(ActorHistory &hist,
     return GateVerdict::Hold;
 }
 
+void PopulateDiagStringsLocked(const EngineStorage &st, MappingDiagnostics &out)
+{
+    if (st.diagMeta.hasRecord)
+    {
+        const MappingResult &res = st.diagMeta.result;
+        const char *srcSlug = SourceSlug(res.source);
+        const char *decision = DecisionName(res);
+        const char *rejectSlug = RejectReasonName(res.rejectReason);
+
+        std::snprintf(
+            out.sessionField,
+            sizeof(out.sessionField),
+            "session=%llu frame=%llu api=%d",
+            static_cast<unsigned long long>(out.sessionId),
+            static_cast<unsigned long long>(out.frameIndex),
+            out.androidApiLevel);
+        std::snprintf(
+            out.entryField,
+            sizeof(out.entryField),
+            "actor=0x%llX source=%s decision=%s",
+            static_cast<unsigned long long>(st.diagMeta.actor),
+            srcSlug,
+            decision);
+        std::snprintf(
+            out.executionField,
+            sizeof(out.executionField),
+            "execution=%s reject=%s jump_sup=%d hold=%d",
+            StatusName(res.status),
+            rejectSlug,
+            res.jumpSuppressed ? 1 : 0,
+            res.heldLastGood ? 1 : 0);
+        std::snprintf(
+            out.outputField,
+            sizeof(out.outputField),
+            "candidate_xyz=(%.1f,%.1f,%.1f) final_xyz=(%.1f,%.1f,%.1f) ref_err=%.1fcm ref_age=%u",
+            res.candidatePosition.x,
+            res.candidatePosition.y,
+            res.candidatePosition.z,
+            res.position.x,
+            res.position.y,
+            res.position.z,
+            res.reference_error,
+            static_cast<unsigned int>(res.reference_age));
+        std::snprintf(
+            out.contextField,
+            sizeof(out.contextField),
+            "context=root:0x%llX,mesh:0x%llX,region:%s,udp:%s,coord:%s",
+            static_cast<unsigned long long>(st.diagMeta.root),
+            static_cast<unsigned long long>(st.diagMeta.mesh),
+            RegionSlug(st.diagMeta.regionCode),
+            InterpreterStateName(out.udpInterpreterState),
+            InterpreterStateName(out.coordInterpreterState));
+    }
+    else if (st.diagMeta.hasBeginFrameDefault)
+    {
+        std::snprintf(
+            out.sessionField,
+            sizeof(out.sessionField),
+            "session=%llu frame=%llu api=%d",
+            static_cast<unsigned long long>(out.sessionId),
+            static_cast<unsigned long long>(out.frameIndex),
+            out.androidApiLevel);
+        std::snprintf(
+            out.contextField,
+            sizeof(out.contextField),
+            "context=region:%s,udp:%s,coord:%s",
+            RegionSlug(st.diagMeta.beginFrameRegionCode),
+            InterpreterStateName(out.udpInterpreterState),
+            InterpreterStateName(out.coordInterpreterState));
+    }
+}
+
 void FormatAndMaybeLog(EngineStorage &st,
                        std::uintptr_t actor,
                        std::uintptr_t root,
                        std::uintptr_t mesh,
                        const MappingResult &res,
                        int regionCode,
-                       bool enableCoordLog)
+                       bool enableCoordLog,
+                       ActorHistory *knownHist = nullptr)
 {
-    const char *srcSlug = SourceSlug(res.source);
-    const char *decision = DecisionName(res);
-    const char *rejectSlug = RejectReasonName(res.rejectReason);
-
-    std::snprintf(
-        st.diag.sessionField,
-        sizeof(st.diag.sessionField),
-        "session=%llu frame=%llu api=%d",
-        static_cast<unsigned long long>(st.diag.sessionId),
-        static_cast<unsigned long long>(st.diag.frameIndex),
-        st.diag.androidApiLevel);
-    std::snprintf(
-        st.diag.entryField,
-        sizeof(st.diag.entryField),
-        "actor=0x%llX source=%s decision=%s",
-        static_cast<unsigned long long>(actor),
-        srcSlug,
-        decision);
-    std::snprintf(
-        st.diag.executionField,
-        sizeof(st.diag.executionField),
-        "execution=%s reject=%s jump_sup=%d hold=%d",
-        StatusName(res.status),
-        rejectSlug,
-        res.jumpSuppressed ? 1 : 0,
-        res.heldLastGood ? 1 : 0);
-    std::snprintf(
-        st.diag.outputField,
-        sizeof(st.diag.outputField),
-        "candidate_xyz=(%.1f,%.1f,%.1f) final_xyz=(%.1f,%.1f,%.1f) ref_err=%.1fcm ref_age=%u",
-        res.candidatePosition.x,
-        res.candidatePosition.y,
-        res.candidatePosition.z,
-        res.position.x,
-        res.position.y,
-        res.position.z,
-        res.reference_error,
-        static_cast<unsigned int>(res.reference_age));
-    std::snprintf(
-        st.diag.contextField,
-        sizeof(st.diag.contextField),
-        "context=root:0x%llX,mesh:0x%llX,region:%s,udp:%s,coord:%s",
-        static_cast<unsigned long long>(root),
-        static_cast<unsigned long long>(mesh),
-        RegionSlug(regionCode),
-        InterpreterStateName(st.diag.udpInterpreterState),
-        InterpreterStateName(st.diag.coordInterpreterState));
+    st.diagMeta.hasRecord = true;
+    st.diagMeta.dirty = true;
+    st.diagMeta.actor = actor;
+    st.diagMeta.root = root;
+    st.diagMeta.mesh = mesh;
+    st.diagMeta.regionCode = regionCode;
+    st.diagMeta.result = res;
 
     if (!enableCoordLog)
         return;
@@ -334,7 +388,27 @@ void FormatAndMaybeLog(EngineStorage &st,
     bool periodic = false;
     if (actor != 0)
     {
-        if (st.history.size() > 512 && st.history.find(actor) == st.history.end())
+        ActorHistory *logHistPtr = knownHist;
+        if (logHistPtr != nullptr)
+        {
+            logHistPtr->lastSeenFrame = st.diag.frameIndex;
+            changed = !logHistPtr->hasLogged ||
+                      res.source != logHistPtr->lastLoggedSource ||
+                      res.status != logHistPtr->lastLoggedStatus ||
+                      res.rejectReason != logHistPtr->lastLoggedReject;
+            const std::uint64_t periodicInterval = res.valid ? 120ULL : 600ULL;
+            periodic = logHistPtr->lastLogFrame == 0 ||
+                       (st.diag.frameIndex > logHistPtr->lastLogFrame &&
+                        st.diag.frameIndex - logHistPtr->lastLogFrame >= periodicInterval);
+            if (!changed && !periodic)
+                return;
+            logHistPtr->hasLogged = true;
+            logHistPtr->lastLoggedSource = res.source;
+            logHistPtr->lastLoggedStatus = res.status;
+            logHistPtr->lastLoggedReject = res.rejectReason;
+            logHistPtr->lastLogFrame = st.diag.frameIndex;
+        }
+        else if (st.history.size() > 512 && st.history.find(actor) == st.history.end())
         {
             for (auto it = st.history.begin(); it != st.history.end();)
             {
@@ -349,7 +423,7 @@ void FormatAndMaybeLog(EngineStorage &st,
                 }
             }
         }
-        if (st.history.size() < 1024 || st.history.find(actor) != st.history.end())
+        if (logHistPtr == nullptr && (st.history.size() < 1024 || st.history.find(actor) != st.history.end()))
         {
             ActorHistory &logHist = st.history[actor];
             logHist.lastSeenFrame = st.diag.frameIndex;
@@ -369,7 +443,7 @@ void FormatAndMaybeLog(EngineStorage &st,
             logHist.lastLoggedReject = res.rejectReason;
             logHist.lastLogFrame = st.diag.frameIndex;
         }
-        else
+        else if (logHistPtr == nullptr)
         {
             changed =
                 res.source != st.lastLoggedSource ||
@@ -401,6 +475,12 @@ void FormatAndMaybeLog(EngineStorage &st,
     st.lastLoggedStatus = res.status;
     st.lastLoggedReject = res.rejectReason;
     st.lastLogFrame = st.diag.frameIndex;
+
+    PopulateDiagStringsLocked(st, st.diag);
+    st.diagMeta.dirty = false;
+    const char *srcSlug = SourceSlug(res.source);
+    const char *decision = DecisionName(res);
+    const char *rejectSlug = RejectReasonName(res.rejectReason);
 
     EMU_LOGI("dfm-coordinate source=%s decision=%s candidate_xyz=(%.1f,%.1f,%.1f) "
              "final_xyz=(%.1f,%.1f,%.1f) reject=%s | %s | actor=0x%llX | "
@@ -502,22 +582,11 @@ void BeginFrameImpl(EngineStorage &st,
         }
     }
 
-    if (st.diag.sessionField[0] == '\0')
+    if (!st.diagMeta.hasRecord && !st.diagMeta.hasBeginFrameDefault)
     {
-        std::snprintf(
-            st.diag.sessionField,
-            sizeof(st.diag.sessionField),
-            "session=%llu frame=%llu api=%d",
-            static_cast<unsigned long long>(sessionId),
-            static_cast<unsigned long long>(frameIndex),
-            apiLevel);
-        std::snprintf(
-            st.diag.contextField,
-            sizeof(st.diag.contextField),
-            "context=region:%s,udp:%s,coord:%s",
-            RegionSlug(regionCode),
-            InterpreterStateName(st.diag.udpInterpreterState),
-            InterpreterStateName(st.diag.coordInterpreterState));
+        st.diagMeta.hasBeginFrameDefault = true;
+        st.diagMeta.beginFrameRegionCode = regionCode;
+        st.diagMeta.dirty = true;
     }
 }
 
@@ -934,7 +1003,7 @@ MappingResult MappingEngine::Resolve(const MappingInput &input)
     }
 
     FormatAndMaybeLog(st, input.actor, input.root, input.mesh, result,
-                      input.regionCode, input.enableCoordLog);
+                      input.regionCode, input.enableCoordLog, &hist);
     return result;
 }
 
@@ -989,7 +1058,7 @@ MappingResult MappingEngine::RecordExternalResult(std::uintptr_t actor,
         gate.maxSpeedCmPerSec > 0.0f &&
         hist.hasLastGood &&
         IsReasonableCoordinate(hist.lastGoodPos);
-    float refErr = hist.hasLastGood ? DistanceCm(position, hist.lastGoodPos) : 0.0f;
+    float refErr = 0.0f;
     bool jumpRejected = false;
     if (gateActive)
     {
@@ -997,6 +1066,10 @@ MappingResult MappingEngine::RecordExternalResult(std::uintptr_t actor,
             hist, source, position, frameIndex,
             gate.maxSpeedCmPerSec, gate.reanchorFrames, refErr);
         jumpRejected = verdict == GateVerdict::Hold;
+    }
+    else if (hist.hasLastGood)
+    {
+        refErr = DistanceCm(position, hist.lastGoodPos);
     }
 
     if (jumpRejected)
@@ -1035,7 +1108,7 @@ MappingResult MappingEngine::RecordExternalResult(std::uintptr_t actor,
             st.diag.lastReferenceAge = held.reference_age;
             st.diag.lastCandidate = position;
             st.diag.lastOutput = held.position;
-            FormatAndMaybeLog(st, actor, root, mesh, held, regionCode, enableCoordLog);
+            FormatAndMaybeLog(st, actor, root, mesh, held, regionCode, enableCoordLog, &hist);
             return held;
         }
 
@@ -1054,7 +1127,7 @@ MappingResult MappingEngine::RecordExternalResult(std::uintptr_t actor,
         dropped.rejectReason = RejectReason::Jump;
         dropped.jumpSuppressed = true;
         dropped.reference_error = refErr;
-        FormatAndMaybeLog(st, actor, root, mesh, dropped, regionCode, enableCoordLog);
+        FormatAndMaybeLog(st, actor, root, mesh, dropped, regionCode, enableCoordLog, &hist);
         return dropped;
     }
 
@@ -1089,7 +1162,7 @@ MappingResult MappingEngine::RecordExternalResult(std::uintptr_t actor,
     else if (source == CoordinateSource::EmuDecrypt)
         ++st.diag.countEmu;
 
-    FormatAndMaybeLog(st, actor, root, mesh, res, regionCode, enableCoordLog);
+    FormatAndMaybeLog(st, actor, root, mesh, res, regionCode, enableCoordLog, &hist);
     return res;
 }
 
@@ -1099,6 +1172,7 @@ void MappingEngine::Reset()
     std::lock_guard<std::mutex> lock(st.mutex);
     st.history.clear();
     st.diag = {};
+    st.diagMeta = {};
     st.diag.androidApiLevel = QueryAndroidApiLevel();
     st.lastLoggedSource = CoordinateSource::None;
     st.lastLoggedStatus = CoordinateStatus::Ok;
@@ -1110,7 +1184,10 @@ MappingDiagnostics MappingEngine::GetDiagnostics() const
 {
     EngineStorage &st = impl_->storage;
     std::lock_guard<std::mutex> lock(st.mutex);
-    return st.diag;
+    MappingDiagnostics out = st.diag;
+    if (st.diagMeta.dirty)
+        PopulateDiagStringsLocked(st, out);
+    return out;
 }
 
 void SimulationCoordinateRuntime::Configure(const SimulationConfig &cfg) noexcept

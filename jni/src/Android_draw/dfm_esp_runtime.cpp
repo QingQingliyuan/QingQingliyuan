@@ -181,6 +181,18 @@ namespace
     char g_runtimeStatus[128] = "尚未建立Frame";
     float g_fov_scale = 1.0f;
     char g_projectionDiag[160] = "未构建投影";
+    struct ProjectionDiagData
+    {
+        bool valid = false;
+        bool dirty = false;
+        float fov = 0.0f;
+        float aspect = 0.0f;
+        float tanX = 0.0f;
+        float tanY = 0.0f;
+        float focalX = 0.0f;
+        float focalY = 0.0f;
+        float scale = 1.0f;
+    } g_projectionDiagData;
     std::mutex g_hudProbeMutex;
     DFMEspRuntime::HudButtonProbeStatus g_hudProbeStatus;
     int g_hudProbeLastFrame = -100;
@@ -311,17 +323,15 @@ namespace
             return false;
         }
 
-        std::snprintf(
-            g_projectionDiag,
-            sizeof(g_projectionDiag),
-            "fov=%.1f aspect=%.2f tanX=%.3f tanY=%.3f focalX=%.1f focalY=%.1f scale=%.2f",
-            view.FOV,
-            aspect,
-            tanHalfXView,
-            tanHalfYView,
-            projection.focalX,
-            projection.focalY,
-            scale);
+        g_projectionDiagData.valid = true;
+        g_projectionDiagData.dirty = true;
+        g_projectionDiagData.fov = view.FOV;
+        g_projectionDiagData.aspect = aspect;
+        g_projectionDiagData.tanX = tanHalfXView;
+        g_projectionDiagData.tanY = tanHalfYView;
+        g_projectionDiagData.focalX = projection.focalX;
+        g_projectionDiagData.focalY = projection.focalY;
+        g_projectionDiagData.scale = scale;
 
         return true;
     }
@@ -1716,13 +1726,23 @@ namespace
             worldLevels.count <= 512 &&
             worldLevels.max >= worldLevels.count)
         {
-            for (int i = 0; i < worldLevels.count; ++i)
+            uintptr_t levelPtrs[512]{};
+            if (driver->read(
+                    worldLevels.address,
+                    levelPtrs,
+                    static_cast<size_t>(worldLevels.count) * sizeof(uintptr_t)))
             {
-                AddLevel(
-                    levels,
-                    driver->read<uintptr_t>(
-                        worldLevels.address +
-                        static_cast<uintptr_t>(i) * sizeof(uintptr_t)));
+                for (int i = 0; i < worldLevels.count; ++i)
+                    AddLevel(levels, levelPtrs[i]);
+            }
+            else
+            {
+                for (int i = 0; i < worldLevels.count; ++i)
+                    AddLevel(
+                        levels,
+                        driver->read<uintptr_t>(
+                            worldLevels.address +
+                            static_cast<uintptr_t>(i) * sizeof(uintptr_t)));
             }
         }
 
@@ -1761,7 +1781,8 @@ namespace
                 return;
             // v28: mesh/state/health 诊断需要每个 actor 额外三次驱动读取且
             // 生产路径从不消费，只保留便宜且有用的类名计数。
-            ++classStats[className].count;
+            if (classLogDump)
+                ++classStats[className].count;
             // 场景/系统类直接丢弃；未知类名默认也丢，想全画可在「过滤」页
             // 打开「未知类名也画」。
             // v30: 修复 v14 起勾选「未知类名也画」(filterUnknown=true) 但未将未知非噪声类
@@ -1853,16 +1874,34 @@ namespace
                              kLevelActorModeNames[actorMode], actorCount);
                 }
                 activeActorCount += actorCount;
-                for (int i = 0;
-                     i < actorCount &&
+                constexpr int kActorChunk = 256;
+                uintptr_t actorPtrChunk[kActorChunk]{};
+                for (int base = 0;
+                     base < actorCount &&
                      scannedActorPointers < kMaxScannedActorPointers &&
                      actors.size() < kMaxCachedActorRecords;
-                     ++i, ++scannedActorPointers) {
+                     base += kActorChunk) {
                     if (cancelled())
                         return false;
-                    appendActor(driver->read<uintptr_t>(
-                        actorAddress + static_cast<uintptr_t>(i) * 8),
-                        static_cast<uint32_t>(i));
+                    const int batchCount = std::min(actorCount - base, kActorChunk);
+                    const bool bulkOk = driver->read(
+                        actorAddress + static_cast<uintptr_t>(base) * sizeof(uintptr_t),
+                        actorPtrChunk,
+                        static_cast<size_t>(batchCount) * sizeof(uintptr_t));
+                    for (int j = 0;
+                         j < batchCount &&
+                         scannedActorPointers < kMaxScannedActorPointers &&
+                         actors.size() < kMaxCachedActorRecords;
+                         ++j, ++scannedActorPointers) {
+                        if (cancelled())
+                            return false;
+                        const int idx = base + j;
+                        const uintptr_t actorPtr = bulkOk
+                            ? actorPtrChunk[j]
+                            : driver->read<uintptr_t>(
+                                  actorAddress + static_cast<uintptr_t>(idx) * sizeof(uintptr_t));
+                        appendActor(actorPtr, static_cast<uint32_t>(idx));
+                    }
                 }
             }
         if (cancelled())
@@ -2052,11 +2091,11 @@ namespace DFMEspRuntime
         if (!IsPointer(address) || count <= 0 || count > 64)
             return {};
 
-        std::vector<uint16_t> utf16(static_cast<size_t>(count));
+        uint16_t utf16[64]{};
         if (!driver->read(
                 address,
-                utf16.data(),
-                utf16.size() * sizeof(uint16_t)))
+                utf16,
+                static_cast<size_t>(count) * sizeof(uint16_t)))
         {
             return {};
         }
@@ -2089,10 +2128,14 @@ namespace DFMEspRuntime
 
     std::string ReadFString(uintptr_t address)
     {
-        uintptr_t data = driver->read<uintptr_t>(address);
-        int count =
-            driver->read<int>(address + sizeof(uintptr_t));
-        return ReadUtf16(data, count);
+        struct RawFStringHeader
+        {
+            uintptr_t data;
+            int count;
+        } header{};
+        if (!driver->read(address, &header, sizeof(header)))
+            return {};
+        return ReadUtf16(header.data, header.count);
     }
 
     bool GetFrame(FrameContext &frame)
@@ -2278,29 +2321,28 @@ namespace DFMEspRuntime
         if (!draw || text.empty())
             return;
 
+        const char *cstr = text.c_str();
         ImU32 outline = color & 0xFF000000u;
+        ImFont *font = fontSize > 0.0f ? ImGui::GetFont() : nullptr;
         for (int y = -1; y <= 1; ++y)
         {
             for (int x = -1; x <= 1; ++x)
             {
                 if (x == 0 && y == 0)
                     continue;
-                AddSizedText(
-                    draw,
-                    ImVec2(
-                        position.x + static_cast<float>(x),
-                        position.y + static_cast<float>(y)),
-                    outline,
-                    text.c_str(),
-                    fontSize);
+                const ImVec2 offsetPos(
+                    position.x + static_cast<float>(x),
+                    position.y + static_cast<float>(y));
+                if (font)
+                    draw->AddText(font, fontSize, offsetPos, outline, cstr);
+                else
+                    draw->AddText(offsetPos, outline, cstr);
             }
         }
-        AddSizedText(
-            draw,
-            position,
-            color,
-            text.c_str(),
-            fontSize);
+        if (font)
+            draw->AddText(font, fontSize, position, color, cstr);
+        else
+            draw->AddText(position, color, cstr);
     }
 
     void DrawCenteredText(
@@ -2521,6 +2563,21 @@ namespace DFMEspRuntime
 
     const char *ProjectionDiag()
     {
+        if (g_projectionDiagData.valid && g_projectionDiagData.dirty)
+        {
+            g_projectionDiagData.dirty = false;
+            std::snprintf(
+                g_projectionDiag,
+                sizeof(g_projectionDiag),
+                "fov=%.1f aspect=%.2f tanX=%.3f tanY=%.3f focalX=%.1f focalY=%.1f scale=%.2f",
+                g_projectionDiagData.fov,
+                g_projectionDiagData.aspect,
+                g_projectionDiagData.tanX,
+                g_projectionDiagData.tanY,
+                g_projectionDiagData.focalX,
+                g_projectionDiagData.focalY,
+                g_projectionDiagData.scale);
+        }
         return g_projectionDiag;
     }
 

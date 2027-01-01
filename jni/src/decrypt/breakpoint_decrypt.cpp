@@ -1160,15 +1160,55 @@ void ProcessVecHit(const twt_bp_hit_item &it, uint64_t expected_pc)
         kCompTransformOff,        // 0x210 transform base
         0ULL,                     // component base
     };
+    const uint64_t ts = NowMs();
     bool storedAny = false;
-    for (size_t i = 0; i < sizeof(storeOffsets) / sizeof(storeOffsets[0]); ++i)
+    if (SampleContext::Impl *impl = GlobalSampleContext().RawImpl())
     {
-        HitDecoded one = d;
-        one.ptr = comp + storeOffsets[i];
-        one.src_base = comp;
-        one.src_store_off = static_cast<uint32_t>(storeOffsets[i]);
-        if (StoreHitRecordIn(GlobalSampleContext(), one, 0))
+        std::lock_guard<std::mutex> lock(impl->table_mu);
+        for (size_t i = 0; i < sizeof(storeOffsets) / sizeof(storeOffsets[0]); ++i)
+        {
+            const uint64_t normKey = ClearPointerTag(comp + storeOffsets[i]);
+            if (!IsValidUserPtr(normKey))
+            {
+                impl->dropped.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            const uint32_t idx = HashSlot(normKey);
+            uint32_t chosen = 0;
+            bool found = false;
+            uint32_t victimSlot = 0;
+            uint64_t victimSeq = UINT64_MAX;
+            for (uint32_t probe = 0; probe < 64; ++probe)
+            {
+                const uint32_t slotIndex = (idx + probe) & (kHashSlots - 1);
+                const Slot &candidate = impl->slots[slotIndex];
+                if (!candidate.used || candidate.key == normKey)
+                {
+                    chosen = slotIndex;
+                    found = true;
+                    break;
+                }
+                if (candidate.seq < victimSeq)
+                {
+                    victimSeq = candidate.seq;
+                    victimSlot = slotIndex;
+                }
+            }
+            if (!found)
+                chosen = victimSlot;
+            Slot &s = impl->slots[chosen];
+            s.used = true;
+            s.key = normKey;
+            s.tag = d.tag;
+            std::memcpy(s.a, d.vec3_a, sizeof(s.a));
+            std::memcpy(s.b, d.vec3_b, sizeof(s.b));
+            s.seq = ++impl->seq;
+            s.ts_ms = ts;
+            s.src_base = comp;
+            s.store_off = static_cast<uint32_t>(storeOffsets[i]);
+            impl->stored.fetch_add(1, std::memory_order_relaxed);
             storedAny = true;
+        }
     }
     if (!storedAny)
         ++g_vec_dropped;
@@ -1884,22 +1924,36 @@ bool SampleCoordinateIn(SampleContext &ctx, const SampleRequest &req, SampleResu
     // 不能再被断点表记录覆盖。真机日志证明表记录存在键错配：多个 actor 的 root 键上出现
     // 同一个定值（如 (0,0,21034.3)），覆盖后人机框被钉在 85~130 米外，即“框不跟人”。
     // 只有 Root/Mesh 变换加密或不可读时才允许使用表值。
-    bool bpAnyUsable = bpAny;
+    bool cachedMeshTfRead = false;
+    bool cachedMeshTfOk = false;
+    FEncTransformData cachedMeshTf{};
+    bool cachedRootTfRead = false;
+    bool cachedRootTfOk = false;
+    FEncTransformData cachedRootTf{};
     if (bpAny && req.prefer_plain_source)
     {
-        FEncTransformData plainTf{};
         bool plainOk = false;
-        if (IsValidUserPtr(cleanMesh) &&
-            ReadFEncTransform(cleanMesh + kCompTransformOff, plainTf, req.read_mem, req.read_ctx) &&
-            !plainTf.handler.IsEncrypted() && IsValidWorldCoord(plainTf.translation))
+        if (IsValidUserPtr(cleanMesh))
         {
-            plainOk = true;
+            cachedMeshTfRead = true;
+            cachedMeshTfOk = ReadFEncTransform(
+                cleanMesh + kCompTransformOff, cachedMeshTf, req.read_mem, req.read_ctx);
+            if (cachedMeshTfOk && !cachedMeshTf.handler.IsEncrypted() &&
+                IsValidWorldCoord(cachedMeshTf.translation))
+            {
+                plainOk = true;
+            }
         }
-        if (!plainOk && IsValidUserPtr(cleanRoot) &&
-            ReadFEncTransform(cleanRoot + kCompTransformOff, plainTf, req.read_mem, req.read_ctx) &&
-            !plainTf.handler.IsEncrypted() && IsValidWorldCoord(plainTf.translation))
+        if (!plainOk && IsValidUserPtr(cleanRoot))
         {
-            plainOk = true;
+            cachedRootTfRead = true;
+            cachedRootTfOk = ReadFEncTransform(
+                cleanRoot + kCompTransformOff, cachedRootTf, req.read_mem, req.read_ctx);
+            if (cachedRootTfOk && !cachedRootTf.handler.IsEncrypted() &&
+                IsValidWorldCoord(cachedRootTf.translation))
+            {
+                plainOk = true;
+            }
         }
         if (plainOk)
         {
@@ -1964,8 +2018,12 @@ bool SampleCoordinateIn(SampleContext &ctx, const SampleRequest &req, SampleResu
         // 2b. RootComponent (FEncTransform @ +0x210, FEncVector @ +0x148, Copy @ +0x160)
         if (!haveCandidate && IsValidUserPtr(cleanRoot))
         {
-            FEncTransformData rootTf{};
-            if (ReadFEncTransform(cleanRoot + kCompTransformOff, rootTf, req.read_mem, req.read_ctx))
+            FEncTransformData rootTf = cachedRootTf;
+            const bool rootTfOk = cachedRootTfRead
+                ? cachedRootTfOk
+                : ReadFEncTransform(
+                      cleanRoot + kCompTransformOff, rootTf, req.read_mem, req.read_ctx);
+            if (rootTfOk)
             {
                 out.root_handler = rootTf.handler;
                 if (rootTf.handler.IsEncrypted())
@@ -2036,8 +2094,12 @@ bool SampleCoordinateIn(SampleContext &ctx, const SampleRequest &req, SampleResu
         // 2c. MeshComponent (FEncTransform @ +0x210)
         if (!haveCandidate && IsValidUserPtr(cleanMesh))
         {
-            FEncTransformData meshTf{};
-            if (ReadFEncTransform(cleanMesh + kCompTransformOff, meshTf, req.read_mem, req.read_ctx))
+            FEncTransformData meshTf = cachedMeshTf;
+            const bool meshTfOk = cachedMeshTfRead
+                ? cachedMeshTfOk
+                : ReadFEncTransform(
+                      cleanMesh + kCompTransformOff, meshTf, req.read_mem, req.read_ctx);
+            if (meshTfOk)
             {
                 out.mesh_handler = meshTf.handler;
                 if (meshTf.handler.IsEncrypted())
@@ -2163,8 +2225,10 @@ bool SampleCoordinateIn(SampleContext &ctx, const SampleRequest &req, SampleResu
                 out.output_jump_cm = jumpCm;
                 out.reference_error_cm = jumpCm;
                 out.reference_age_ms = fromBpTable ? bpMatch.age_ms : 0;
-                std::snprintf(out.decision, sizeof(out.decision), "%s",
-                              fallbackUsed ? "fallback" : "accept");
+                if (fallbackUsed)
+                    std::memcpy(out.decision, "fallback", 9);
+                else
+                    std::memcpy(out.decision, "accept", 7);
                 if (fallbackUsed)
                     impl->fallback_hits.fetch_add(1, std::memory_order_relaxed);
                 return true;
@@ -2188,7 +2252,7 @@ bool SampleCoordinateIn(SampleContext &ctx, const SampleRequest &req, SampleResu
                 ? (nowMs - hist.last_good_ms)
                 : 0;
             out.reference_error_cm = out.jump_suppressed ? out.raw_jump_cm : 0.0f;
-            std::snprintf(out.decision, sizeof(out.decision), "hold_last_good");
+            std::memcpy(out.decision, "hold_last_good", 15);
             impl->hold_hits.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
@@ -2201,7 +2265,7 @@ bool SampleCoordinateIn(SampleContext &ctx, const SampleRequest &req, SampleResu
         hist.has_last_good = false;
     }
 
-    std::snprintf(out.decision, sizeof(out.decision), "reject");
+    std::memcpy(out.decision, "reject", 7);
     return false;
 }
 
@@ -2396,6 +2460,7 @@ void Tick(int32_t pid, uint64_t libUE4)
     {
         g_last_stats_log_ms = now;
         size_t queued = 0;
+        if (wantMode != 3)
         {
             std::lock_guard<std::mutex> lock(g_pending_mu);
             for (const auto &kv : g_pending_by_tid)
@@ -2646,18 +2711,6 @@ void Tick(int32_t pid, uint64_t libUE4)
         }
     };
 
-    poll(g_handle_entry, g_entry_pc, total_entry, pending_entry);
-    poll(g_handle_ret, g_target_pc, total_ret, pending_ret);
-    poll(g_handle_probe, g_probe_pc, total_probe, pending_probe);
-    poll(g_handle_probe_ret, g_probe_ret_pc, total_probe_ret, pending_probe_ret);
-
-    g_entry_hits = total_entry;
-    g_probe_ret_hits = total_probe_ret;
-    g_ret_hits = IsMode2() ? (total_ret + total_probe_ret) : total_ret;
-    g_probe_hits = total_probe;
-    g_total_hits = total_entry + g_ret_hits;
-    g_pending = pending_entry + pending_ret + pending_probe_ret;
-
     if (wantMode == 3 && g_vec_handle != 0 && driver != nullptr)
     {
         // v48：明文向量断点的命中队列单独轮询，复用 entry/total 统计位供界面与心跳显示。
@@ -2700,7 +2753,27 @@ void Tick(int32_t pid, uint64_t libUE4)
         g_probe_ret_hits = 0;
         g_total_hits = total_vec;
         g_pending = pending_vec;
+        if (total_entry > g_prev_total_entry)
+        {
+            g_prev_total_entry = total_entry;
+            g_last_entry_hit_ms = NowMs();
+        }
+        return;
     }
+    if (wantMode == 3)
+        return;
+
+    poll(g_handle_entry, g_entry_pc, total_entry, pending_entry);
+    poll(g_handle_ret, g_target_pc, total_ret, pending_ret);
+    poll(g_handle_probe, g_probe_pc, total_probe, pending_probe);
+    poll(g_handle_probe_ret, g_probe_ret_pc, total_probe_ret, pending_probe_ret);
+
+    g_entry_hits = total_entry;
+    g_probe_ret_hits = total_probe_ret;
+    g_ret_hits = IsMode2() ? (total_ret + total_probe_ret) : total_ret;
+    g_probe_hits = total_probe;
+    g_total_hits = total_entry + g_ret_hits;
+    g_pending = pending_entry + pending_ret + pending_probe_ret;
 
     const uint64_t curNow = NowMs();
     if (total_entry > g_prev_total_entry)

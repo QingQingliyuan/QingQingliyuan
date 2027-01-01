@@ -26,6 +26,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -159,9 +160,139 @@ namespace
 
     struct ColoredTextSegment
     {
-        std::string text;
+        char text[48]{};
         ImU32 color = IM_COL32(255, 255, 255, 255);
     };
+
+    // ---- v102: 渲染代理明文变换探测（诊断） ----
+    // 游戏把加密变换解密后交给渲染代理（Mesh 组件持有的一个堆对象），代理内部保存着逐帧
+    // 更新的明文世界变换。这里在 Mesh 组件 [0, 0xA00) 的指针对齐字段里找这样的对象：
+    // 对 Mesh 明文实体，用已知坐标校准出 (meshOff, objOff)；对加密实体记录候选对象坐标。
+    // 每帧只处理有限个候选，避免阻塞绘制；每个 actor 只探测一次。
+    struct ProxyProbeState
+    {
+        uintptr_t actor = 0;
+        uintptr_t mesh = 0;
+        Vector3 ref{};
+        int encrypted = 0;
+        std::vector<std::pair<uint32_t, uint64_t>> candidates; // (meshOff, ptr)
+        size_t next = 0;
+        uint32_t hits = 0;
+        float bestDist = 1e30f;
+        uint32_t bestMeshOff = 0;
+        uint32_t bestObjOff = 0;
+        Vector3 bestPos{};
+        std::vector<std::string> hitLines;
+    };
+
+    void ProbeSceneProxyTransform(uintptr_t actor, uintptr_t mesh, const Vector3 &ref, int encrypted)
+    {
+        static std::vector<std::unique_ptr<ProxyProbeState>> queue;
+        static std::unordered_set<uintptr_t> finished;
+        if (finished.find(actor) != finished.end() || !IsPointer(mesh))
+            return;
+        if (queue.empty() || queue.back()->actor != actor)
+        {
+            for (const auto &st : queue)
+                if (st->actor == actor)
+                    return;
+            if (queue.size() >= 12)
+                return;
+            auto st = std::make_unique<ProxyProbeState>();
+            st->actor = actor;
+            st->mesh = mesh;
+            st->ref = ref;
+            st->encrypted = encrypted;
+            uint8_t comp[0xA00]{};
+            if (!driver->read(mesh, comp, sizeof(comp)))
+            {
+                finished.insert(actor);
+                return;
+            }
+            uint32_t inRange = 0;
+            for (uint32_t off = 0x40; off + 8 <= sizeof(comp); off += 8)
+            {
+                uint64_t v = 0;
+                std::memcpy(&v, comp + off, sizeof(v));
+                // 本机堆指针为 40 位量级（如 0x69D7278BC0 / 0x71A20549C0）
+                if (v < 0x1000000000ULL || v >= 0x100000000000ULL)
+                    continue;
+                ++inRange;
+                if ((v & 0xFULL) != 0)
+                    continue;
+                if (v == mesh || v == actor)
+                    continue;
+                st->candidates.emplace_back(off, v);
+            }
+            EMU_LOGI("proxy-probe-scan: actor=0x%llX mesh=0x%llX bytes=%u inRange=%u aligned=%u words: %016llX %016llX %016llX %016llX %016llX %016llX",
+                     static_cast<unsigned long long>(actor), static_cast<unsigned long long>(mesh),
+                     static_cast<unsigned>(sizeof(comp)), inRange,
+                     static_cast<unsigned>(st->candidates.size()),
+                     [&]{ uint64_t w = 0; std::memcpy(&w, comp + 0x1D8, 8); return static_cast<unsigned long long>(w); }(),
+                     [&]{ uint64_t w = 0; std::memcpy(&w, comp + 0x210, 8); return static_cast<unsigned long long>(w); }(),
+                     [&]{ uint64_t w = 0; std::memcpy(&w, comp + 0x240, 8); return static_cast<unsigned long long>(w); }(),
+                     [&]{ uint64_t w = 0; std::memcpy(&w, comp + 0x300, 8); return static_cast<unsigned long long>(w); }(),
+                     [&]{ uint64_t w = 0; std::memcpy(&w, comp + 0x480, 8); return static_cast<unsigned long long>(w); }(),
+                     [&]{ uint64_t w = 0; std::memcpy(&w, comp + 0x600, 8); return static_cast<unsigned long long>(w); }());
+            queue.push_back(std::move(st));
+            return;
+        }
+
+        ProxyProbeState &st = *queue.back();
+        if (st.next >= st.candidates.size())
+        {
+            EMU_LOGI("proxy-probe: actor=0x%llX mesh=0x%llX enc=%d ref=(%.1f,%.1f,%.1f) cands=%u hits=%u "
+                     "best: meshOff=0x%X objOff=0x%X d=%.0f xyz=(%.1f,%.1f,%.1f)",
+                     static_cast<unsigned long long>(actor), static_cast<unsigned long long>(mesh),
+                     encrypted, ref.x, ref.y, ref.z,
+                     static_cast<unsigned>(st.candidates.size()), st.hits,
+                     st.bestMeshOff, st.bestObjOff, st.bestDist,
+                     st.bestPos.x, st.bestPos.y, st.bestPos.z);
+            for (const std::string &line : st.hitLines)
+                EMU_LOGI("%s", line.c_str());
+            finished.insert(actor);
+            queue.pop_back();
+            return;
+        }
+
+        size_t budget = 24;
+        uint8_t obj[0x300]{};
+        while (budget-- > 0 && st.next < st.candidates.size())
+        {
+            const auto cand = st.candidates[st.next++];
+            if (!driver->read(cand.second, obj, sizeof(obj)))
+                continue;
+            for (uint32_t o = 0; o + 12 <= sizeof(obj); o += 4)
+            {
+                float xyz[3];
+                std::memcpy(xyz, obj + o, sizeof(xyz));
+                if (!std::isfinite(xyz[0]) || !std::isfinite(xyz[1]) || !std::isfinite(xyz[2]))
+                    continue;
+                const float dx = xyz[0] - ref.x, dy = xyz[1] - ref.y, dz = xyz[2] - ref.z;
+                const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (d < st.bestDist)
+                {
+                    st.bestDist = d;
+                    st.bestMeshOff = cand.first;
+                    st.bestObjOff = o;
+                    st.bestPos = Vector3{xyz[0], xyz[1], xyz[2]};
+                }
+                if (d <= 200.0f)
+                {
+                    ++st.hits;
+                    if (st.hitLines.size() < 8)
+                    {
+                        char buf[160];
+                        std::snprintf(buf, sizeof(buf),
+                                      "proxy-probe-hit: actor=0x%llX meshOff=0x%X obj=0x%llX objOff=0x%X d=%.1f xyz=(%.1f,%.1f,%.1f)",
+                                      static_cast<unsigned long long>(actor), cand.first,
+                                      static_cast<unsigned long long>(cand.second), o, d, xyz[0], xyz[1], xyz[2]);
+                        st.hitLines.emplace_back(buf);
+                    }
+                }
+            }
+        }
+    }
 
     bool g_radarDragging = false;
     int g_radarDragOffsetX = 0;
@@ -478,44 +609,59 @@ namespace
         };
         static_assert(sizeof(EquipmentEntry) == 48);
 
-        for (int i = 0; i < items.count; ++i)
+        constexpr int kEquipChunk = 64;
+        EquipmentEntry chunk[kEquipChunk]{};
+        for (int base = 0; base < items.count; base += kEquipChunk)
         {
-            EquipmentEntry entry{};
-            if (!driver->read(
-                    items.address +
-                        static_cast<uintptr_t>(i) * sizeof(EquipmentEntry),
-                    &entry,
-                    sizeof(entry)))
+            const int batchCount = std::min(items.count - base, kEquipChunk);
+            const bool bulkOk = driver->read(
+                items.address +
+                    static_cast<uintptr_t>(base) * sizeof(EquipmentEntry),
+                chunk,
+                static_cast<size_t>(batchCount) * sizeof(EquipmentEntry));
+            for (int j = 0; j < batchCount; ++j)
             {
-                continue;
-            }
+                EquipmentEntry entry{};
+                if (bulkOk)
+                {
+                    entry = chunk[j];
+                }
+                else if (!driver->read(
+                             items.address +
+                                 static_cast<uintptr_t>(base + j) * sizeof(EquipmentEntry),
+                             &entry,
+                             sizeof(entry)))
+                {
+                    continue;
+                }
 
-            uint64_t category = entry.id / 10000000ULL;
-            int value =
-                static_cast<int>((entry.id / 1000ULL) % 10000ULL);
-            if (category == 1101)
-            {
-                result.helmet = value;
-                result.helmetCurrent =
-                    static_cast<int>(entry.current);
-                result.helmetMaximum =
-                    static_cast<int>(entry.maximum);
-            }
-            else if (category == 1105)
-            {
-                result.armor = value;
-                result.armorCurrent =
-                    static_cast<int>(entry.current);
-                result.armorMaximum =
-                    static_cast<int>(entry.maximum);
-            }
-            else if (category == 1107)
-            {
-                result.attachment = value;
-            }
-            else if (category == 1108)
-            {
-                result.backpack = value;
+                uint64_t category = entry.id / 10000000ULL;
+                int value =
+                    static_cast<int>((entry.id / 1000ULL) % 10000ULL);
+                if (category == 1101)
+                {
+                    result.helmet = value;
+                    result.helmetCurrent =
+                        static_cast<int>(entry.current);
+                    result.helmetMaximum =
+                        static_cast<int>(entry.maximum);
+                }
+                else if (category == 1105)
+                {
+                    result.armor = value;
+                    result.armorCurrent =
+                        static_cast<int>(entry.current);
+                    result.armorMaximum =
+                        static_cast<int>(entry.maximum);
+                }
+                else if (category == 1107)
+                {
+                    result.attachment = value;
+                }
+                else if (category == 1108)
+                {
+                    result.backpack = value;
+                }
             }
         }
         return result;
@@ -531,15 +677,16 @@ namespace
         if (tier <= 0 || count >= segments.size())
             return;
 
-        std::string text;
-        if (count != 0)
-            text.push_back(' ');
-        text += label;
-        text += std::to_string(tier);
-        segments[count++] = {
-            std::move(text),
-            DFMLootEsp::ItemTierColor(
-                static_cast<uint32_t>(tier))};
+        ColoredTextSegment &seg = segments[count++];
+        std::snprintf(
+            seg.text,
+            sizeof(seg.text),
+            "%s%s%d",
+            count > 1 ? " " : "",
+            label,
+            tier);
+        seg.color = DFMLootEsp::ItemTierColor(
+            static_cast<uint32_t>(tier));
     }
 
     template <size_t Size>
@@ -554,22 +701,17 @@ namespace
         if (tier <= 0 || count >= segments.size())
             return;
 
-        char value[48]{};
+        ColoredTextSegment &seg = segments[count++];
         std::snprintf(
-            value,
-            sizeof(value),
-            "%s(%d/%d)",
+            seg.text,
+            sizeof(seg.text),
+            "%s%s(%d/%d)",
+            count > 1 ? " " : "",
             label,
             current,
             maximum);
-        std::string text;
-        if (count != 0)
-            text.push_back(' ');
-        text += value;
-        segments[count++] = {
-            std::move(text),
-            DFMLootEsp::ItemTierColor(
-                static_cast<uint32_t>(tier))};
+        seg.color = DFMLootEsp::ItemTierColor(
+            static_cast<uint32_t>(tier));
     }
 
     template <size_t Size>
@@ -588,19 +730,32 @@ namespace
         for (size_t index = 0; index < count; ++index)
         {
             widths[index] =
-                ImGui::CalcTextSize(
-                    segments[index].text.c_str()).x;
+                ImGui::CalcTextSize(segments[index].text).x;
             totalWidth += widths[index];
         }
 
         float x = anchor.x - totalWidth * 0.5f;
         for (size_t index = 0; index < count; ++index)
         {
-            DrawOutlinedText(
-                draw,
-                ImVec2(x, anchor.y),
-                segments[index].text,
-                segments[index].color);
+            const char *txt = segments[index].text;
+            if (txt[0] != '\0')
+            {
+                const ImU32 color = segments[index].color;
+                const ImU32 outline = color & 0xFF000000u;
+                for (int oy = -1; oy <= 1; ++oy)
+                {
+                    for (int ox = -1; ox <= 1; ++ox)
+                    {
+                        if (ox == 0 && oy == 0)
+                            continue;
+                        draw->AddText(
+                            ImVec2(x + static_cast<float>(ox), anchor.y + static_cast<float>(oy)),
+                            outline,
+                            txt);
+                    }
+                }
+                draw->AddText(ImVec2(x, anchor.y), color, txt);
+            }
             x += widths[index];
         }
     }
@@ -1862,29 +2017,29 @@ namespace
         if (config.class_filter_enable && !config.class_filter.empty())
         {
             bool matched = false;
-            const std::string &filter = config.class_filter;
+            const std::string_view filter(config.class_filter);
             size_t begin = 0;
             while (begin <= filter.size())
             {
                 const size_t comma = filter.find(',', begin);
-                std::string token = filter.substr(
+                std::string_view token = filter.substr(
                     begin,
-                    comma == std::string::npos
-                        ? std::string::npos
+                    comma == std::string_view::npos
+                        ? std::string_view::npos
                         : comma - begin);
                 const size_t first = token.find_first_not_of(" \t\r\n");
                 const size_t last = token.find_last_not_of(" \t\r\n");
-                if (first != std::string::npos)
+                if (first != std::string_view::npos)
                     token = token.substr(first, last - first + 1);
                 else
-                    token.clear();
+                    token = {};
                 if (!token.empty() &&
                     actorRecord.className.find(token) != std::string::npos)
                 {
                     matched = true;
                     break;
                 }
-                if (comma == std::string::npos)
+                if (comma == std::string_view::npos)
                     break;
                 begin = comma + 1;
             }
@@ -1949,17 +2104,17 @@ namespace
         player.playerState =
             driver->read<uintptr_t>(
                 actor + Offset::Actor::PlayerState);
-        const uint8_t stateDead =
-            IsPointer(player.playerState)
-                ? driver->read<uint8_t>(
-                    player.playerState + Offset::PlayerState::DeathState)
-                : 0;
         // v80: 真机取证 PlayerState::DeathState 对这些 health=100/max=100 的活人角色
         // 同样读到 1（所有真人整队被 v67 的 (stateDead&1) 条件误杀，prep 只剩 AI/垃圾
         // 对象，画面上近身真人完全没有框）。该字节不能单独判死；只信 HealthComponent。
         player.down = player.health <= 0.0f;
         if (player.down)
         {
+            const uint8_t stateDead =
+                IsPointer(player.playerState)
+                    ? driver->read<uint8_t>(
+                        player.playerState + Offset::PlayerState::DeathState)
+                    : 0;
             static std::unordered_map<uintptr_t, long long> s_downDetailLog;
             const long long sec = static_cast<long long>(std::time(nullptr));
             auto dit = s_downDetailLog.find(actor);
@@ -1972,40 +2127,6 @@ namespace
                          static_cast<unsigned long long>(player.playerState));
             }
             return false;
-        }
-        // v67: 每帧廉价死亡复检（1 秒准备缓存期间也能立刻停画）：
-        // PlayerState+DeathState bit0（与死亡盒识别同源）或 CurrentHealth<=0。
-        {
-            bool deadNow = false;
-            if (!deadNow)
-            {
-                const uintptr_t hm = driver->read<uintptr_t>(
-                    actor + Offset::Actor::HealthMgrComponent);
-                const uintptr_t hb = IsPointer(hm)
-                    ? driver->read<uintptr_t>(hm + Offset::HealthComponent::HealthBase)
-                    : 0;
-                if (IsPointer(hb))
-                {
-                    const float cur = driver->read<float>(
-                        hb + Offset::HealthComponent::CurrentHealth);
-                    if (std::isfinite(cur) && cur <= 0.0f)
-                        deadNow = true;
-                }
-            }
-            static std::unordered_map<uintptr_t, bool> s_deadLogged;
-            if (deadNow)
-            {
-                if (s_deadLogged.size() < 64 && s_deadLogged.find(actor) == s_deadLogged.end())
-                {
-                    s_deadLogged[actor] = true;
-                    EMU_LOGI("player-dead-skip: actor=0x%llX ps=0x%llX cls=%s",
-                             static_cast<unsigned long long>(actor),
-                             static_cast<unsigned long long>(player.playerState),
-                             actorRecord.className.c_str());
-                }
-                rejectLog("dead-now");
-                return false;
-            }
         }
         const std::string actorClassName =
             !actorRecord.className.empty()
@@ -2292,18 +2413,24 @@ namespace
         const bool hasFacing = ReadCharacterFacingYaw(player.actor, player.mesh, facingYaw, facingSrc,
                                                       &meshComponentYaw, &meshComponentOk);
         {
-            static std::unordered_map<uintptr_t, std::string> s_faceLogged;
+            struct FacingLogKey
+            {
+                const char *src = nullptr;
+                int yawDeciDeg = 0;
+            };
+            static std::unordered_map<uintptr_t, FacingLogKey> s_faceLogged;
             if (s_faceLogged.size() < 96)
             {
-                char sig[64]{};
-                std::snprintf(sig, sizeof(sig), "%s:%.1f", facingSrc, hasFacing ? facingYaw * 57.29578f : 0.0f);
+                const float yawDeg = hasFacing ? facingYaw * 57.29578f : 0.0f;
+                const int yawDeciDeg = static_cast<int>(std::lround(yawDeg * 10.0f));
                 auto it = s_faceLogged.find(player.actor);
-                if (it == s_faceLogged.end() || it->second != sig)
+                if (it == s_faceLogged.end() || it->second.src != facingSrc ||
+                    it->second.yawDeciDeg != yawDeciDeg)
                 {
-                    s_faceLogged[player.actor] = sig;
+                    s_faceLogged[player.actor] = {facingSrc, yawDeciDeg};
                     EMU_LOGI("player-facing: actor=0x%llX yaw=%.1f src=%s ok=%d udp=%d isBot=%d",
                              static_cast<unsigned long long>(player.actor),
-                             hasFacing ? facingYaw * 57.29578f : 0.0f,
+                             yawDeg,
                              facingSrc, hasFacing ? 1 : 0, player.udpPosition ? 1 : 0, player.isBot ? 1 : 0);
                 }
             }
@@ -2469,8 +2596,8 @@ namespace
 
         player.bones.blocked.fill(true);
 
-        player.positionScreen =
-            Project(player.position, frame.projection);
+        player.positionScreen.screen = player.bones.screen[Head];
+        player.positionScreen.depth = player.bones.depth[Head];
         player.distance =
             getDistance3d(
                 frame.view.Location,
@@ -2499,29 +2626,34 @@ namespace
 
         if (!player.isBot)
         {
-            const uintptr_t weaponRoot =
-                driver->read<uintptr_t>(player.actor + 0x1020);
-            const uintptr_t weaponData = IsPointer(weaponRoot)
-                ? driver->read<uintptr_t>(weaponRoot + 0x588)
-                : 0;
-            const uintptr_t weapon = IsPointer(weaponData)
-                ? weaponData
-                : driver->read<uintptr_t>(
-                    player.actor + Offset::Actor::WeaponPtr);
-            if (IsPointer(weapon))
+            if (config.weapon || config.dfm_web_radar)
             {
-                uint64_t weaponId = IsPointer(weaponData)
-                    ? driver->read<uint64_t>(weapon + 0x838)
-                    : driver->read<uint64_t>(
-                        weapon + Offset::Weapon::WeaponID);
-                const char *weaponName =
-                    DFMLootEsp::FindItemName(weaponId);
-                if (weaponName)
-                    player.weapon = weaponName;
+                const uintptr_t weaponRoot =
+                    driver->read<uintptr_t>(player.actor + 0x1020);
+                const uintptr_t weaponData = IsPointer(weaponRoot)
+                    ? driver->read<uintptr_t>(weaponRoot + 0x588)
+                    : 0;
+                const uintptr_t weapon = IsPointer(weaponData)
+                    ? weaponData
+                    : driver->read<uintptr_t>(
+                        player.actor + Offset::Actor::WeaponPtr);
+                if (IsPointer(weapon))
+                {
+                    uint64_t weaponId = IsPointer(weaponData)
+                        ? driver->read<uint64_t>(weapon + 0x838)
+                        : driver->read<uint64_t>(
+                            weapon + Offset::Weapon::WeaponID);
+                    const char *weaponName =
+                        DFMLootEsp::FindItemName(weaponId);
+                    if (weaponName)
+                        player.weapon = weaponName;
+                }
             }
 
-            player.equipment = ReadEquipment(player.actor);
-            player.weight = ReadWeight(player.actor);
+            if (config.equipment)
+                player.equipment = ReadEquipment(player.actor);
+            if (config.weight)
+                player.weight = ReadWeight(player.actor);
         }
         player.aimReady = true;
         return true;
@@ -3550,24 +3682,32 @@ namespace DFMPlayerEsp
             }),
             players.end());
 
-        for (PlayerData &player : players)
+    for (PlayerData &player : players)
+    {
+        FTransform component{};
+        PlayerTransformResult transformResult{};
+        const bool playerTfOk = ReadPlayerTransform(
+            player.actor,
+            player.mesh,
+            frame.view.Location,
+            component,
+            transformResult);
+        if (playerTfOk && config.dfm_proxy_probe)
         {
-            FTransform component{};
-            PlayerTransformResult transformResult{};
-            if (!ReadPlayerTransform(
-                    player.actor,
-                    player.mesh,
-                    frame.view.Location,
-                    component,
-                    transformResult))
-            {
+            // v102 诊断：扫描 Mesh 组件的指针字段，寻找持有逐帧明文世界变换的渲染代理对象。
+            ProbeSceneProxyTransform(player.actor, player.mesh, component.Translation,
+                                     player.udpPosition ? 1 : 0);
+        }
+        if (!playerTfOk)
+        {
                 ++g_espStats.transformFailure;
                 static std::unordered_map<uintptr_t, long long> s_tfFailLog;
-                const long long sec = static_cast<long long>(std::time(nullptr));
+                if (s_tfFailLog.size() > 512)
+                    s_tfFailLog.clear();
                 auto fit = s_tfFailLog.find(player.actor);
-                if (fit == s_tfFailLog.end() || fit->second != sec)
+                if (fit == s_tfFailLog.end() || fit->second != prepareNow)
                 {
-                    s_tfFailLog[player.actor] = sec;
+                    s_tfFailLog[player.actor] = prepareNow;
                     EMU_LOGI("player-tf-fail: actor=0x%llX mesh=0x%llX isBot=%d udp=%d team=%d name=%s",
                              static_cast<unsigned long long>(player.actor),
                              static_cast<unsigned long long>(player.mesh),
@@ -3621,11 +3761,12 @@ namespace DFMPlayerEsp
             else
             {
                 static std::unordered_map<uintptr_t, long long> s_finishFailLog;
-                const long long sec = static_cast<long long>(std::time(nullptr));
+                if (s_finishFailLog.size() > 512)
+                    s_finishFailLog.clear();
                 auto fit = s_finishFailLog.find(player.actor);
-                if (fit == s_finishFailLog.end() || fit->second != sec)
+                if (fit == s_finishFailLog.end() || fit->second != prepareNow)
                 {
-                    s_finishFailLog[player.actor] = sec;
+                    s_finishFailLog[player.actor] = prepareNow;
                     EMU_LOGI("player-finish-fail: actor=0x%llX isBot=%d pos=(%.1f,%.1f,%.1f) name=%s",
                              static_cast<unsigned long long>(player.actor),
                              player.isBot ? 1 : 0,
@@ -3638,7 +3779,8 @@ namespace DFMPlayerEsp
 
 
 
-        std::vector<DFMAimbot::Candidate> aimCandidates;
+        static std::vector<DFMAimbot::Candidate> aimCandidates;
+        aimCandidates.clear();
         const bool aimEnabled = config.aimbot || config.dfm_coord_assist;
         if (aimEnabled)
         {
@@ -3844,11 +3986,12 @@ namespace DFMPlayerEsp
             ++g_espStats.readyPlayers;
             if (player.positionScreen.depth >= 1.0f)
                 ++g_espStats.frontPlayers;
-            if (IsPlayerOnScreen(player))
+            const bool onScreen = IsPlayerOnScreen(player);
+            if (onScreen)
                 ++g_espStats.screenPlayers;
             DrawRadarPlayer(draw, frame, player);
             DrawPlayerRecord(draw, player);
-            if (IsPlayerOnScreen(player) || config.outofscreen)
+            if (onScreen || config.outofscreen)
                 ++g_espStats.drawnPlayers;
         }
 
@@ -3877,7 +4020,9 @@ namespace DFMPlayerEsp
 
         if (config.dfm_web_radar)
         {
-            DFMWebRadar::FrameSnapshot webSnap{};
+            static DFMWebRadar::FrameSnapshot webSnap;
+            webSnap.players.clear();
+            webSnap.loot.clear();
             webSnap.ready = true;
             webSnap.frameIndex = g_coordinateFrame;
             webSnap.region = active_region_slug();

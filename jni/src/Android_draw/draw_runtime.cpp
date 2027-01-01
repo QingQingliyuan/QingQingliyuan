@@ -615,7 +615,7 @@ void DrawTabDecrypt()
         else if (config.decrypt_method == 6)
             ImGui::TextWrapped("断点解密3（明文向量）：TwT 硬件执行断点挂 libUE4+0x10451E40（B decryptFn 返回点），命中时取 x20=目标组件、Q0 解密向量，写入 root/mesh 组件坐标表供绘制查询");
         else if (config.decrypt_method == 7)
-            ImGui::TextWrapped("断点解密4（TwT 硬件断点 · 稳定）：与断点解密3 共用同一套已验证的解密向量采集链路（libUE4+0x10451E40），全程由 TwT 内核 BP_* 子系统挂载/回传；不改游戏代码页，不走 PTRACE/SIGTRAP");
+            ImGui::TextWrapped("断点解密4（TwT 硬件断点 · 稳定）：与断点解密3 共用同一套已验证的解密向量采集链路（libUE4+0x10451E40），全程由 TwT 内核 BP_* 子系统挂载/回传；不改游戏代码页");
         else
             ImGui::TextWrapped("解密方式未识别");
         ImGui::PopStyleColor();
@@ -1855,6 +1855,7 @@ void DrawWatermark(ImDrawList *draw)
         return;
 
     static char text[128]{};
+    static ImVec2 szTime(0.0f, 0.0f);
     static std::time_t lastSecond = 0;
     const std::time_t now = std::time(nullptr);
     if (now != lastSecond)
@@ -1872,58 +1873,118 @@ void DrawWatermark(ImDrawList *draw)
             local.tm_hour,
             local.tm_min,
             local.tm_sec);
+        szTime = ImGui::CalcTextSize(text);
     }
 
     const DFMPlayerEsp::Stats stats = DFMPlayerEsp::GetStats();
-    char counts[192]{};
-    std::snprintf(
-        counts,
-        sizeof(counts),
-        "人物 绘制 %d / 屏内 %d / 缓存 %d / 骨骼 %d ｜ %s",
-        stats.drawnPlayers,
-        stats.screenPlayers,
-        stats.actorRecords,
-        stats.boneSuccess,
-        DFMEspRuntime::Status());
-
+    const char *runtimeStatus = DFMEspRuntime::Status();
     const dfm::coord::MappingDiagnostics mapDiag =
         dfm::coord::SharedMapping().GetDiagnostics();
-    char coord[256]{};
-    std::snprintf(
-        coord,
-        sizeof(coord),
-        "坐标 ok %d / fail %d ｜ 来源:%s ｜ 网格 %d 根 %d UDP %d 外部 %d 断点 %d",
-        stats.coordOk,
-        stats.coordFail,
-        dfm::coord::SourceName(mapDiag.currentSource),
-        stats.coordMesh,
-        stats.coordRoot,
-        stats.coordUdp,
-        stats.coordEmu,
-        stats.coordBp);
 
-    char fourthLine[160]{};
-    ImU32 fourthColor = 0;
-    bool hasFourthLine = false;
-    if (stats.coordSuspect > 0)
+    static char counts[192]{};
+    static ImVec2 szCounts(0.0f, 0.0f);
+    static int lastDrawn = -1, lastScreen = -1, lastRecords = -1, lastBone = -1;
+    static char lastStatus[128]{};
+    if (stats.drawnPlayers != lastDrawn ||
+        stats.screenPlayers != lastScreen ||
+        stats.actorRecords != lastRecords ||
+        stats.boneSuccess != lastBone ||
+        std::strcmp(lastStatus, runtimeStatus) != 0)
     {
+        lastDrawn = stats.drawnPlayers;
+        lastScreen = stats.screenPlayers;
+        lastRecords = stats.actorRecords;
+        lastBone = stats.boneSuccess;
+        std::snprintf(lastStatus, sizeof(lastStatus), "%s", runtimeStatus);
         std::snprintf(
-            fourthLine,
-            sizeof(fourthLine),
-            "坐标疑似加密：%d 个实体候选被拒 → 解密页开坐标/UDP/外部模拟",
-            stats.coordSuspect);
-        fourthColor = IM_COL32(255, 120, 120, 235);
-        hasFourthLine = true;
+            counts,
+            sizeof(counts),
+            "人物 绘制 %d / 屏内 %d / 缓存 %d / 骨骼 %d ｜ %s",
+            stats.drawnPlayers,
+            stats.screenPlayers,
+            stats.actorRecords,
+            stats.boneSuccess,
+            runtimeStatus);
+        szCounts = ImGui::CalcTextSize(counts);
     }
-    else if (stats.actorRecords == 0)
+
+    static char coord[256]{};
+    static ImVec2 szCoord(0.0f, 0.0f);
+    static int lastCoordOk = -1, lastCoordFail = -1;
+    static int lastCoordMesh = -1, lastCoordRoot = -1, lastCoordUdp = -1, lastCoordEmu = -1, lastCoordBp = -1;
+    static dfm::coord::CoordinateSource lastCoordSrc = dfm::coord::CoordinateSource::None;
+    static bool coordCached = false;
+    if (!coordCached ||
+        stats.coordOk != lastCoordOk ||
+        stats.coordFail != lastCoordFail ||
+        stats.coordMesh != lastCoordMesh ||
+        stats.coordRoot != lastCoordRoot ||
+        stats.coordUdp != lastCoordUdp ||
+        stats.coordEmu != lastCoordEmu ||
+        stats.coordBp != lastCoordBp ||
+        mapDiag.currentSource != lastCoordSrc)
     {
+        coordCached = true;
+        lastCoordOk = stats.coordOk;
+        lastCoordFail = stats.coordFail;
+        lastCoordMesh = stats.coordMesh;
+        lastCoordRoot = stats.coordRoot;
+        lastCoordUdp = stats.coordUdp;
+        lastCoordEmu = stats.coordEmu;
+        lastCoordBp = stats.coordBp;
+        lastCoordSrc = mapDiag.currentSource;
         std::snprintf(
-            fourthLine,
-            sizeof(fourthLine),
-            "%s",
-            "缓存 0：迷雾/服务器只同步视野内实体（不是绘制故障）");
-        fourthColor = IM_COL32(200, 200, 200, 190);
-        hasFourthLine = true;
+            coord,
+            sizeof(coord),
+            "坐标 ok %d / fail %d ｜ 来源:%s ｜ 网格 %d 根 %d UDP %d 外部 %d 断点 %d",
+            stats.coordOk,
+            stats.coordFail,
+            dfm::coord::SourceName(mapDiag.currentSource),
+            stats.coordMesh,
+            stats.coordRoot,
+            stats.coordUdp,
+            stats.coordEmu,
+            stats.coordBp);
+        szCoord = ImGui::CalcTextSize(coord);
+    }
+
+    static char fourthLine[160]{};
+    static ImVec2 szFourth(0.0f, 0.0f);
+    static ImU32 fourthColor = 0;
+    static bool hasFourthLine = false;
+    static int lastSuspect = -1;
+    static bool lastZeroRecords = false;
+    static bool fourthCached = false;
+    const bool zeroRecords = (stats.actorRecords == 0);
+    if (!fourthCached || stats.coordSuspect != lastSuspect || zeroRecords != lastZeroRecords)
+    {
+        fourthCached = true;
+        lastSuspect = stats.coordSuspect;
+        lastZeroRecords = zeroRecords;
+        hasFourthLine = false;
+        szFourth = ImVec2(0.0f, 0.0f);
+        if (stats.coordSuspect > 0)
+        {
+            std::snprintf(
+                fourthLine,
+                sizeof(fourthLine),
+                "坐标疑似加密：%d 个实体候选被拒 → 解密页开坐标/UDP/外部模拟",
+                stats.coordSuspect);
+            fourthColor = IM_COL32(255, 120, 120, 235);
+            hasFourthLine = true;
+            szFourth = ImGui::CalcTextSize(fourthLine);
+        }
+        else if (zeroRecords)
+        {
+            std::snprintf(
+                fourthLine,
+                sizeof(fourthLine),
+                "%s",
+                "缓存 0：迷雾/服务器只同步视野内实体（不是绘制故障）");
+            fourthColor = IM_COL32(200, 200, 200, 190);
+            hasFourthLine = true;
+            szFourth = ImGui::CalcTextSize(fourthLine);
+        }
     }
 
     // 计算文本块外接框，先绘制圆角半透明底板与 1px 描边
@@ -1935,11 +1996,6 @@ void DrawWatermark(ImDrawList *draw)
     const float yCounts = yTime - lineStep;
     const float yCoord = yCounts - lineStep;
     const float yFourth = yCoord - lineStep;
-
-    const ImVec2 szTime = ImGui::CalcTextSize(text);
-    const ImVec2 szCounts = ImGui::CalcTextSize(counts);
-    const ImVec2 szCoord = ImGui::CalcTextSize(coord);
-    const ImVec2 szFourth = hasFourthLine ? ImGui::CalcTextSize(fourthLine) : ImVec2(0.0f, 0.0f);
 
     const float maxW = std::max(
         std::max(szTime.x, szCounts.x),

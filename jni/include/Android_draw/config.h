@@ -153,6 +153,9 @@ struct Config {
     bool dfm_last_good_hold = true;     // 失真/断帧时保持最后有效坐标
     int dfm_hold_max_frames = 12;       // last-good hold 最大帧数
     bool dfm_coord_log = true;          // 输出 dfm-coordinate session/entry/execution/output/context 日志
+    // v102: 渲染代理明文变换探测（诊断开关，默认关）。开启后在 Mesh 组件指针字段里扫描
+    // 保存逐帧明文世界变换的代理对象，输出 proxy-probe 日志，用于校准加密实体的逐帧坐标来源。
+    bool dfm_proxy_probe = false;
 
     // DFM 人物 / AI / 武器外观扩展
     bool dfm_boss_ai_highlight = true;  // Boss / 特殊兵种 AI 识别高亮
@@ -310,6 +313,7 @@ private:
         BIND_BOOL(dfm_last_good_hold);
         BIND_INT(dfm_hold_max_frames);
         BIND_BOOL(dfm_coord_log);
+        BIND_BOOL(dfm_proxy_probe);
 
         BIND_BOOL(dfm_boss_ai_highlight);
         BIND_BOOL(dfm_weapon_appearance);
