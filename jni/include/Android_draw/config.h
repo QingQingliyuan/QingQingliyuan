@@ -117,8 +117,6 @@ struct Config {
     // （函数入口第一条 ldr q0,[x1]），入口处 x1 指向明文 FVector 源、x0 指向写入目标组件
     // （明文写 x0+0x168、handler 在 x0+0x174）；命中即采 x1 的三浮点，读失败/不可信时回退 sp+0xE0。
     bool breakpoint_vec = false;
-    // experiment: decrypt_method==7 -> external PTRACE software (in-memory BRK) breakpoint.
-    bool breakpoint_sigtrap = false;
 
     // ---- v11 类名过滤 / 类名日志（追加在末尾，保证旧 ini 偏移不变）----
     bool class_filter_enable = false;   // 自定义类名过滤开关（默认关 = 全画）
@@ -520,7 +518,7 @@ public:
             config.touch_mode = 2;
         if (config.decrypt_method < 0)
             config.decrypt_method = 0;
-        else if (config.decrypt_method > 7)
+        else if (config.decrypt_method > 6)
             config.decrypt_method = 0;
         // 旧 ini 没有 decrypt_method 时，从两个旧开关反推单选值，避免丢配置
         if (!methodInFile) {
@@ -545,7 +543,6 @@ public:
         config.breakpoint_decrypt = (config.decrypt_method == 4);
         config.breakpoint_decrypt_v2 = (config.decrypt_method == 5);
         config.breakpoint_vec = (config.decrypt_method == 6);
-        config.breakpoint_sigtrap = (config.decrypt_method == 7);
 
         // QingQingliyuan DFM 移植字段 clamp
         if (config.dfm_run_mode < 0 || config.dfm_run_mode > 2)
