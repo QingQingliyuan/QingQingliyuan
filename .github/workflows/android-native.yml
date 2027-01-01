@@ -128,19 +128,23 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
           TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.release_tag || github.ref_name }}
           TARGET: ${{ github.event_name == 'workflow_dispatch' && github.ref_name || github.ref_name }}
         run: |
           set -euo pipefail
           ls -la dist
-          if gh release view "$TAG" >/dev/null 2>&1; then
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
             # CI builds replace locally built assets with the same role
             for old in QingQingliyuan.tf.v99 QingQingliyuan.tf.main-v86 QingQingliyuan.sh QingQingliyuan.main-v86.sh \
-                       QingQingliyuan-v99-20270101-arm64-v8a-release.sha256; do
-              gh release delete-asset "$TAG" "$old" -y >/dev/null 2>&1 || true
+                       QingQingliyuan-v99-20270101-arm64-v8a-release.sha256 \
+                       QingQingliyuan-v99-20270101-53098789271-61925c8-arm64-v8a-ci \
+                       QingQingliyuan-v99-20270101-53098789271-61925c8-arm64-v8a-ci.sh \
+                       QingQingliyuan-v99-20270101-53098789271-61925c8-arm64-v8a-ci.sha256; do
+              gh release delete-asset "$TAG" "$old" -y --repo "$REPO" >/dev/null 2>&1 || true
             done
-            gh release upload "$TAG" dist/* --clobber
+            gh release upload "$TAG" dist/* --clobber --repo "$REPO"
           else
-            gh release create "$TAG" dist/* --target "$TARGET" --title "QingQingliyuan ${TAG}（bp4 新支路 + bp3-main 主之路）" --generate-notes
+            gh release create "$TAG" dist/* --target "$TARGET" --repo "$REPO" --title "QingQingliyuan ${TAG}（bp4 新支路 + bp3-main 主之路）" --generate-notes
           fi
-          gh release view "$TAG" --json assets --jq '.assets[].name'
+          gh release view "$TAG" --repo "$REPO" --json assets --jq '.assets[].name'
