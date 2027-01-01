@@ -73,6 +73,9 @@ private:
     mutable std::mutex mutex_;
     std::vector<int> fds_;
     std::uint16_t port_ = 0;
+    // v45: 游戏在 /proc/<pid>/net/udp{,6} 里可能有多个 UDP socket（大厅/语音/战斗各一个），
+    // 真正承载协议流的未必是排序第一的那个。过滤时命中任意候选端口即放行。
+    std::vector<std::uint16_t> ports_;
     AfPacketStats stats_{};
     std::string error_;
     std::vector<std::uint8_t> buffer_;

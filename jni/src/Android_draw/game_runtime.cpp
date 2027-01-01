@@ -215,6 +215,19 @@ std::atomic<long long> g_worldValidateMs{0};
 std::atomic<bool> g_worldValidating{false};
 std::atomic<uint64_t> g_gameSessionGen{1};
 std::atomic<int> g_worldSlotFailStreak{0};
+// v60: GWorld 自愈。v59 现场：对局结算时旧 world 的 Actor 链被清空，校验线程
+// 一次失败就作废 g_worldDirect 并触发 GObjects 枚举；枚举里只剩这个已死的
+// world（structural=1 live=0 dead=1），回退的槽扫描也全部校验失败。此后
+// game_world() 看到 world==0 直接 return 0，再没有任何路径重新发起定位，
+// 于是一直停在 world=0x0 不绘制（loop 里的 actors/drawn 还是上一帧的陈旧统计）。
+// 这里补两件事：① 校验连续失败 kWorldFailDebounce 次才作废（去抖）；
+// ② world==0 期间由 game_world() 驱动后台周期重试，直到重新拿到活 world。
+std::atomic<int> g_worldFailStreak{0};
+std::atomic<unsigned> g_recoverAttempt{0};
+std::atomic<long long> g_lastRecoverScheduleMs{0};
+constexpr long long kWorldRecoverIntervalMs = 3000;
+constexpr int kWorldFailDebounce = 2;
+constexpr unsigned kWorldScanEscalateEvery = 5;
 
 long long SteadyNowMs()
 {
@@ -338,6 +351,9 @@ void StartWorldScan(pid_t pid, uintptr_t ue4)
                          check);
                 g_worldDirect.store(hits[i].world);
                 g_worldValidateMs.store(SteadyNowMs());
+                g_worldFailStreak.store(0);
+                g_recoverAttempt.store(0);
+                g_lastRecoverScheduleMs.store(SteadyNowMs());
                 ++applied;
                 break;
             }
@@ -361,12 +377,14 @@ bool StartObjectsScan(pid_t pid, uintptr_t ue4)
 
     const uintptr_t arrayOffset = Offset::Module::GUObject;
     const uint64_t sessionGen = g_gameSessionGen.load(std::memory_order_acquire);
-    EMU_LOGI("GObjects 枚举启动: pid=%d libUE4=0x%llX UObjectArray=0x%llX（后台线程）",
+    const unsigned attempt = g_recoverAttempt.fetch_add(1) + 1;
+    EMU_LOGI("GObjects 枚举启动(第 %u 轮): pid=%d libUE4=0x%llX UObjectArray=0x%llX（后台线程）",
+             attempt,
              static_cast<int>(pid),
              static_cast<unsigned long long>(ue4),
              static_cast<unsigned long long>(arrayOffset));
 
-    std::thread worker([pid, ue4, arrayOffset, sessionGen]() {
+    std::thread worker([pid, ue4, arrayOffset, sessionGen, attempt]() {
         char detail[512]{};
         uintptr_t world = 0;
         if (arrayOffset != 0)
@@ -396,6 +414,11 @@ bool StartObjectsScan(pid_t pid, uintptr_t ue4)
             {
                 g_worldDirect.store(world);
                 g_worldValidateMs.store(SteadyNowMs());
+                g_worldFailStreak.store(0);
+                g_recoverAttempt.store(0);
+                g_lastRecoverScheduleMs.store(SteadyNowMs());
+                EMU_LOGI("world 重新定位成功: world=0x%llX（第 %u 轮 GObjects 枚举）",
+                         static_cast<unsigned long long>(world), attempt);
             }
         }
         else
@@ -429,9 +452,12 @@ bool StartObjectsScan(pid_t pid, uintptr_t ue4)
             }
             else
             {
-                EMU_LOGW("objects-scan recover MISS: %s", recoverDetail);
-                // GObjects 失败 -> 退到模块全局槽扫描（不依赖任何静态偏移）
-                StartWorldScan(pid, ue4);
+                EMU_LOGW("objects-scan recover MISS（第 %u 轮）: %s", attempt, recoverDetail);
+                // GObjects 失败 -> 退到模块全局槽扫描（不依赖任何静态偏移）。
+                // v60: 槽扫描要扫 libUE4 全部 rw 页，只在第 1/6/11… 轮升级执行；
+                // 其余轮次只做 GObjects 枚举，由 game_world() 每 3s 驱动重试。
+                if ((attempt % kWorldScanEscalateEvery) == 1)
+                    StartWorldScan(pid, ue4);
             }
         }
         g_objectsScanLastMs.store(SteadyNowMs());
@@ -457,6 +483,25 @@ bool request_objects_rescan()
     return StartObjectsScan(game_pid, libUE4);
 }
 
+// v60: world==0 时的周期重试（后台扫描在途时跳过；成功后 game_world() 不再调用）。
+// 首次由校验失败路径立即触发，之后每 kWorldRecoverIntervalMs 重试一轮 GObjects 枚举；
+// 槽扫描只在特定轮次升级执行（见 StartObjectsScan）。
+void MaybeScheduleWorldRecovery()
+{
+    if (game_pid <= 0 || libUE4 == 0 || Offset::Module::GUObject == 0)
+        return;
+    if (g_objectsScanRunning.load() || g_worldScanRunning.load())
+        return;
+    const long long now = SteadyNowMs();
+    const long long last = g_lastRecoverScheduleMs.load();
+    if (last > 0 && now - last < kWorldRecoverIntervalMs)
+        return;
+    g_lastRecoverScheduleMs.store(now);
+    EMU_LOGI("world 重试定位: 第 %u 轮（world=0，重新发起 GObjects 枚举）",
+             g_recoverAttempt.load() + 1);
+    StartObjectsScan(game_pid, libUE4);
+}
+
 uintptr_t game_world()
 {
     if (game_pid <= 0)
@@ -464,7 +509,16 @@ uintptr_t game_world()
 
     const uintptr_t world = g_worldDirect.load();
     if (world == 0)
+    {
+        // v60: 作废后必须自己重新发起定位，不能只依赖一次性触发。
+        MaybeScheduleWorldRecovery();
         return 0;
+    }
+    // 有活 world：把重试计数清零，下次失效重新从第 1 轮开始。
+    if (g_recoverAttempt.load(std::memory_order_relaxed) != 0)
+        g_recoverAttempt.store(0, std::memory_order_relaxed);
+    if (g_lastRecoverScheduleMs.load(std::memory_order_relaxed) != 0)
+        g_lastRecoverScheduleMs.store(0, std::memory_order_relaxed);
 
     const long long now = SteadyNowMs();
     if (now - g_worldValidateMs.load() < 1000)
@@ -485,20 +539,36 @@ uintptr_t game_world()
             {
                 if (ok)
                 {
+                    g_worldFailStreak.store(0);
                     if (g_worldDirect.load() == world)
                         g_worldValidateMs.store(doneMs);
                 }
-                else
+                else if (g_worldDirect.load() == world)
                 {
-                    uintptr_t expected = world;
-                    if (g_worldDirect.compare_exchange_strong(expected, 0))
+                    // v60: 切图/结算瞬间 Actor 链可能短暂为空，先连续失败
+                    // kWorldFailDebounce 次再作废，避免一次瞬时抖动扔掉可用 world。
+                    const int streak = g_worldFailStreak.fetch_add(1) + 1;
+                    g_worldValidateMs.store(doneMs); // 节流：下次校验至少 1s 后
+                    if (streak < kWorldFailDebounce)
                     {
-                        EMU_LOGW("game_world(后台) 校验失败，作废指针: %s", detail);
-                        if (!g_objectsScanRunning.load() &&
-                            doneMs - g_objectsScanLastMs.load() >= 4000)
+                        EMU_LOGW("game_world(后台) 校验失败(第 %d/%d 次)，暂保留: %s",
+                                 streak, kWorldFailDebounce, detail);
+                    }
+                    else
+                    {
+                        uintptr_t expected = world;
+                        if (g_worldDirect.compare_exchange_strong(expected, 0))
                         {
-                            EMU_LOGW("game_world 失效，触发后台重扫");
-                            StartObjectsScan(pid, ue4);
+                            g_worldFailStreak.store(0);
+                            g_recoverAttempt.store(0);
+                            g_lastRecoverScheduleMs.store(doneMs);
+                            EMU_LOGW("game_world(后台) 连续 %d 次校验失败，作废指针: %s",
+                                     streak, detail);
+                            if (!g_objectsScanRunning.load() && !g_worldScanRunning.load())
+                            {
+                                EMU_LOGI("game_world 失效，触发后台重扫");
+                                StartObjectsScan(pid, ue4);
+                            }
                         }
                     }
                 }
@@ -517,6 +587,9 @@ void set_game_world(uintptr_t world)
     g_worldValidateMs.store(SteadyNowMs());
     g_objectsScanLastMs.store(SteadyNowMs());
     g_worldSlotFailStreak.store(0);
+    g_worldFailStreak.store(0);
+    g_recoverAttempt.store(0);
+    g_lastRecoverScheduleMs.store(0);
 }
 
 void init_game()

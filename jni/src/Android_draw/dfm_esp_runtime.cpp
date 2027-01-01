@@ -1083,26 +1083,31 @@ namespace
                 frame.pawn + Offset::Actor::PlayerState);
         frame.team = 0;
         frame.camp = 0;
+        int psTeam = 0;
+        int psCamp = 0;
         if (IsPointer(frame.playerState))
         {
-            const uintptr_t teamComponent =
-                driver->read<uintptr_t>(
-                    frame.pawn + Offset::Actor::TeamMgrComponent);
-            if (IsPointer(teamComponent))
-            {
-                frame.team = driver->read<int>(
-                    teamComponent + Offset::TeamComponent::TeamID);
-                frame.camp = driver->read<int>(
-                    teamComponent + Offset::TeamComponent::FactionID);
-            }
-            else
-            {
-                frame.team = driver->read<int>(
-                    frame.playerState + Offset::PlayerState::TeamID);
-                frame.camp = driver->read<int>(
-                    frame.playerState + Offset::PlayerState::Camp);
-            }
+            psTeam = driver->read<int>(
+                frame.playerState + Offset::PlayerState::TeamID);
+            psCamp = driver->read<int>(
+                frame.playerState + Offset::PlayerState::Camp);
         }
+        // v59: TeamMgr 指针存在但字段读到 0 时，旧代码不再回退 PlayerState，
+        // 会让 frame.team=0，进而完全跳过队友过滤。两路都读并取有效的非零值。
+        int tmTeam = 0;
+        int tmCamp = 0;
+        const uintptr_t teamComponent =
+            driver->read<uintptr_t>(
+                frame.pawn + Offset::Actor::TeamMgrComponent);
+        if (IsPointer(teamComponent))
+        {
+            tmTeam = driver->read<int>(
+                teamComponent + Offset::TeamComponent::TeamID);
+            tmCamp = driver->read<int>(
+                teamComponent + Offset::TeamComponent::FactionID);
+        }
+        frame.team = tmTeam != 0 ? tmTeam : psTeam;
+        frame.camp = tmCamp != 0 ? tmCamp : psCamp;
 
         // v10：POV 解析顺序
         //   1) 扫描缓存偏移（贴近 Pawn 的 POV）

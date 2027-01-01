@@ -557,7 +557,7 @@ int main()
                      esp.coordRootValid,
                      esp.coordMeshValid,
                      config.decrypt_method,
-                     bp.mode == 2 ? "bp2" : "bp",
+                     bp.mode == 3 ? "vecbp" : (bp.mode == 2 ? "bp2" : "bp"),
                      bp.bp_tid,
                      bp.bp_tid_name[0] ? bp.bp_tid_name : "-",
                      bp.thread_idx,

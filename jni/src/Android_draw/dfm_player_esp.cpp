@@ -46,6 +46,14 @@ namespace
     constexpr ImU32 kHealthBackground = 0xC8282828;
     constexpr ImU32 kRadarGridColor = 0x50FFFFFF;
     constexpr ImU32 kBigMapLocalColor = 0xA000FF00;
+    // v81: 顶部居中显示屏内人数；射线统一下移，给人数留出位于射线上方的空间。
+    // v86: v85 实拍中人数标签与顶部罗盘当前方向 [103] 重叠。
+    // 罗盘下沿约 y=100，标签下移到 118，射线汇聚点再下移到 190，
+    // 保持"人数在罗盘下方、射线起点上方"且三者不再叠字。
+    constexpr float kRayOriginY = 190.0f;
+    constexpr float kPlayerCountY = 118.0f;
+    constexpr float kPlayerCountFontSize = 48.0f;
+    constexpr ImU32 kPlayerCountColor = IM_COL32(255, 224, 96, 255);
 
     constexpr int kRadarRadius = 200;
     constexpr int kRadarInnerRadius = 50;
@@ -131,6 +139,7 @@ namespace
         bool visible = false;
         bool memoryFallback = false;
         bool udpPosition = false;   // 位置来自 UDP 解密坐标表
+        bool syntheticBones = false; // v59: 无真实骨骼矩阵，使用脚底锚点生成的站姿模板
         int team = 0;
         float health = 0.0f;
         float maxHealth = 0.0f;
@@ -778,6 +787,276 @@ namespace
         }
     }
 
+    // ---- v62: 真人玩家位置外推（RepMovement.LinearVelocity 明文 + 断点锚点）----
+    // 断点表给出的是"游戏读取组件变换那一刻"的脚底位置。真人角色在两次读取之间会移动，
+    // 旧逻辑把旧锚点一直当成当前位置（框不跟人），超过 10s 后直接 unavailable（不绘制）。
+    // RepMovement.LinearVelocity(actor+0x9C) 是服务器随复制下发的明文速度：
+    // 真机实测 v=(573,-80) 对应 1.06s 位移 (602,-67)、(568,-63) cm/s，量级方向一致。
+    // 这里为每个走过断点表的 actor 维护预测位置：新锚点到达即校准；
+    // 两锚点之间/锚点断档时用明文速度积分推进。
+    struct MotionTrack
+    {
+        bool valid = false;
+        float anchorX = 0.0f, anchorY = 0.0f, anchorZ = 0.0f;
+        float px = 0.0f, py = 0.0f, pz = 0.0f;
+        float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+        uint64_t predMs = 0;
+        uint64_t velMs = 0;
+        uint64_t lastAnchorSeenMs = 0;
+        uint64_t anchorMoveMs = 0;
+        bool staleHiddenLogged = false;
+        uint64_t hiddenAtMs = 0;
+        uint64_t recoverFreshSinceMs = 0;
+        bool hasRep = false;
+        uint64_t repSigLo = 0;
+        uint64_t repSigHi = 0;
+        uint64_t repChangeMs = 0;
+        // v84: 该 actor 的 RepMovement.Location 是否真的随复制更新过。
+        // 真人玩家实测 rep_age 可达 61~111s（该字段对加密角色根本不刷新），
+        // 只有断点锚点可用；此时不能套用面向 AI 的 2.5s 隐藏阈值。
+        bool repEverFresh = false;
+        // v66: 战争迷雾期间服务器停止复制该玩家的 RepMovement，LocationAbs 与
+        // LinearVelocity 同时冻结。保留冻结前最后一次新鲜的非零速度，做有限时长滑行。
+        bool hasCoastVel = false;
+        float coastVx = 0.0f, coastVy = 0.0f, coastVz = 0.0f;
+    };
+    std::unordered_map<uintptr_t, MotionTrack> g_motionTracks;
+    constexpr float kMotionMaxSpeedCmPerSec = 1200.0f;
+    constexpr float kMotionMinSpeedCmPerSec = 20.0f;
+    constexpr uint64_t kMotionVelHoldMs = 250;
+    // 真机实测同一真人 actor 的断点锚点间隔可达 34~57s；20s 过期会让它在两次锚点之间
+    // 再次"消失"。延长到 65s：期间位置停在最后一次可信预测值/随新鲜速度推进，
+    // actor 一旦不在快照里就自然不再绘制，不会留下已消失目标的框。
+    constexpr uint64_t kMotionMaxPredictMs = 65000;
+    // 只有 RepMovement.Location 密文仍在被服务器复制改写时，LinearVelocity 才是新鲜的。
+    // 真机反例：0x6A8BA85560 的 RepMovement 64 字节在 6 秒内逐字节不变，速度字段冻结在
+    // (581,57,0)；若继续积分会把它当"一直直线奔跑"画出几十米外的幽灵框。停滞超过该窗口
+    // 即把预测速度清零，停在最后一次可信预测位置等断点锚点/复制恢复。
+    // v72: v71 把冻结后的速度保留并外推 4.5s，真机出现"空楼梯上的绿色骨骼幽灵框"。
+    // 迷雾期服务器已不再复制该玩家，任何外推都是猜测：只信任仍在更新的明文速度
+    // (<=400ms)，之后 450ms 内把速度衰减到 0；曾处于运动状态的轨迹若 900ms 内
+    // 锚点与 RepMovement 都没有新数据，直接隐藏，不再把猜测位置画出来。
+    constexpr uint64_t kMotionRepFreshMs = 400;
+    constexpr uint64_t kMotionCoastDecayMs = 450;
+    // v83: v77 的 900ms 比断点锚点的正常刷新间隔还短。v82 实测同一真人
+    // 0x6A27065560 的锚点约每 1.0~1.26s 更新一次，900ms 档每轮都在下一次
+    // 锚点到达前先隐藏、随后又恢复，造成"一会儿绘制一会儿不绘制"。
+    // 放宽到 2500ms（允许连丢两次刷新），期间速度早已在 850ms 衰减为 0，
+    // 只停在最后可信位置；超过 2500ms 才隐藏，避免重新出现长滑行幽灵。
+    constexpr uint64_t kMotionStaleHideMs = 2500;
+    // v84: 纯断点解密真人（RepMovement 从不更新）的锚点间隔实测可达 15s。
+    // 这类轨迹只按锚点间隔判定，超时才隐藏；速度在 850ms 后已归零，
+    // 位置停在最后一次解出的锚点，不做长距离外推。
+    constexpr uint64_t kMotionStaleHideNoRepMs = 20000;
+    // v73: 目标在复制边缘来回进出时，锚点可能只短暂恢复一两帧又断档；立即重画会闪。
+    // 一旦因陈旧被隐藏，须连续 kMotionRecoverMs 都有新鲜数据才重新显示。
+    constexpr uint64_t kMotionRecoverMs = 200;
+    // v71: 断点表节点自身的时间戳可能已过去数毫秒到上百毫秒；新锚点到达时按该年龄先补一步，
+    // 否则预测从"到达时刻"才开始积分，天然落后一个采样年龄。
+    constexpr float kMotionAnchorMaxAgeMs = 200.0f;
+
+    uint64_t MotionNowMs()
+    {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+
+    bool AdvanceMotionPrediction(
+        uintptr_t actor,
+        bool haveAnchor,
+        const Vector3 &anchor,
+        float anchorAgeMs,
+        uint64_t nowMs,
+        Vector3 &outPos,
+        bool *staleHidden = nullptr)
+    {
+        if (staleHidden)
+            *staleHidden = false;
+        auto it = g_motionTracks.find(actor);
+        if (it == g_motionTracks.end() && !haveAnchor)
+            return false;
+        if (g_motionTracks.size() > 512 && it == g_motionTracks.end())
+            g_motionTracks.clear();
+        MotionTrack &st = g_motionTracks[actor];
+
+        bool repFresh = false;
+        uint8_t repRaw[16]{};
+        if (ReadDriverMem(actor + Offset::RepMovement::LocationAbs, repRaw, sizeof(repRaw)))
+        {
+            uint64_t lo = 0, hi = 0;
+            std::memcpy(&lo, repRaw, sizeof(lo));
+            std::memcpy(&hi, repRaw + 8, sizeof(hi));
+            if (!st.hasRep || lo != st.repSigLo || hi != st.repSigHi)
+            {
+                const bool repChanged = st.hasRep && (lo != st.repSigLo || hi != st.repSigHi);
+                st.hasRep = true;
+                st.repSigLo = lo;
+                st.repSigHi = hi;
+                st.repChangeMs = nowMs;
+                if (repChanged)
+                    st.repEverFresh = true;
+            }
+            repFresh = nowMs >= st.repChangeMs && nowMs - st.repChangeMs <= kMotionRepFreshMs;
+        }
+        if (!repFresh)
+        {
+            const uint64_t sinceChange = (st.repChangeMs != 0 && nowMs > st.repChangeMs)
+                                             ? (nowMs - st.repChangeMs)
+                                             : 0;
+            if (st.hasCoastVel && sinceChange <= kMotionRepFreshMs + kMotionCoastDecayMs)
+            {
+                const float remain =
+                    sinceChange <= kMotionRepFreshMs
+                        ? 1.0f
+                        : 1.0f - static_cast<float>(sinceChange - kMotionRepFreshMs) /
+                                     static_cast<float>(kMotionCoastDecayMs);
+                st.vx = st.coastVx * remain;
+                st.vy = st.coastVy * remain;
+                st.vz = st.coastVz * remain;
+            }
+            else
+            {
+                st.vx = 0.0f;
+                st.vy = 0.0f;
+                st.vz = 0.0f;
+            }
+        }
+        else
+        {
+        float rawVel[3]{};
+        if (ReadDriverMem(actor + Offset::RepMovement::Offset, rawVel, sizeof(rawVel)))
+        {
+            const float vx = rawVel[0], vy = rawVel[1], vz = rawVel[2];
+            const bool finite = std::isfinite(vx) && std::isfinite(vy) && std::isfinite(vz);
+            const float horiz = std::sqrt(vx * vx + vy * vy);
+            if (finite && horiz <= kMotionMaxSpeedCmPerSec && std::fabs(vz) <= kMotionMaxSpeedCmPerSec)
+            {
+                if (horiz >= kMotionMinSpeedCmPerSec || std::fabs(vz) >= kMotionMinSpeedCmPerSec)
+                {
+                    st.vx = vx;
+                    st.vy = vy;
+                    st.vz = vz;
+                    st.velMs = nowMs;
+                    st.hasCoastVel = true;
+                    st.coastVx = vx;
+                    st.coastVy = vy;
+                    st.coastVz = vz;
+                }
+                else if (st.velMs == 0 || nowMs - st.velMs > kMotionVelHoldMs)
+                {
+                    // 停稳：速度清零。短于 kMotionVelHoldMs 的零值视为复制写回的瞬态，沿用上次速度。
+                    st.vx = 0.0f;
+                    st.vy = 0.0f;
+                    st.vz = 0.0f;
+                    st.hasCoastVel = false;
+                }
+            }
+        }
+        }
+
+        if (haveAnchor)
+        {
+            const float dx = anchor.x - st.anchorX;
+            const float dy = anchor.y - st.anchorY;
+            const float dz = anchor.z - st.anchorZ;
+            const bool fresh = !st.valid || (dx * dx + dy * dy + dz * dz) > 0.25f;
+            if (fresh)
+            {
+                st.valid = true;
+                st.anchorX = anchor.x;
+                st.anchorY = anchor.y;
+                st.anchorZ = anchor.z;
+                st.anchorMoveMs = nowMs;
+                float ageSec = std::isfinite(anchorAgeMs) ? anchorAgeMs : 0.0f;
+                if (ageSec < 0.0f)
+                    ageSec = 0.0f;
+                if (ageSec > kMotionAnchorMaxAgeMs)
+                    ageSec = kMotionAnchorMaxAgeMs;
+                ageSec *= 0.001f;
+                // 用刚校准的速度把锚点从其自身时间戳推进到当前时刻。
+                st.px = anchor.x + st.vx * ageSec;
+                st.py = anchor.y + st.vy * ageSec;
+                st.pz = anchor.z + st.vz * ageSec;
+                st.predMs = nowMs;
+            }
+            st.lastAnchorSeenMs = nowMs;
+        }
+        if (!st.valid)
+            return false;
+        // v72: 仅当最后一次已知状态是"在移动"时才做迷雾隐藏；真正静止的玩家速度会
+        // 持续写入 0 并在新鲜窗口内清掉 hasCoastVel，仍照常按最后锚点绘制。
+        const uint64_t sinceAnchorMove =
+            (st.anchorMoveMs != 0 && nowMs > st.anchorMoveMs) ? nowMs - st.anchorMoveMs : 0;
+        const uint64_t sinceRepChange =
+            (st.repChangeMs != 0 && nowMs > st.repChangeMs) ? nowMs - st.repChangeMs : 0;
+        const uint64_t sinceData = std::min(sinceAnchorMove, sinceRepChange);
+        // v84: 真机 09:02 日志：真人 0x6A2DF2AAB0 的断点锚点 09:02:05.421 → 09:02:20.252
+        // 间隔 14.8s，而 rep_age=61~111s（RepMovement 从未刷新）。v83 的 2500ms 阈值
+        // 让这种"纯断点解密、无明文复制"的真人每轮锚点后 2.5s 就消失十几秒。
+        // 对 rep 从未新鲜过的轨迹，只按断点锚点间隔判定，放宽到 kMotionStaleHideNoRepMs；
+        // 速度早已衰减到 0，位置停在最后一次解密锚点，不滑行、不产生远端幽灵。
+        const uint64_t hideThresholdMs =
+            st.repEverFresh ? kMotionStaleHideMs : kMotionStaleHideNoRepMs;
+        if (st.hasCoastVel && sinceData > hideThresholdMs)
+        {
+            st.vx = 0.0f;
+            st.vy = 0.0f;
+            st.vz = 0.0f;
+            if (st.hiddenAtMs == 0)
+                st.hiddenAtMs = nowMs;
+            st.recoverFreshSinceMs = 0;
+            if (staleHidden)
+                *staleHidden = true;
+            if (!st.staleHiddenLogged)
+            {
+                st.staleHiddenLogged = true;
+                EMU_LOGI("motion-stale-hide: actor=0x%llX anchor_age=%llums rep_age=%llums coast_speed=%.0fcm/s -> hide ghost",
+                         static_cast<unsigned long long>(actor),
+                         static_cast<unsigned long long>(sinceAnchorMove),
+                         static_cast<unsigned long long>(sinceRepChange),
+                         static_cast<double>(std::sqrt(st.coastVx * st.coastVx + st.coastVy * st.coastVy)));
+            }
+            return false;
+        }
+        if (st.hiddenAtMs != 0)
+        {
+            // 已隐藏的轨迹：连续新鲜 200ms 才放行，避免闪现后又消失的抖动。
+            if (st.recoverFreshSinceMs == 0)
+                st.recoverFreshSinceMs = nowMs;
+            if (nowMs < st.recoverFreshSinceMs || nowMs - st.recoverFreshSinceMs < kMotionRecoverMs)
+            {
+                if (staleHidden)
+                    *staleHidden = true;
+                return false;
+            }
+            st.hiddenAtMs = 0;
+            st.recoverFreshSinceMs = 0;
+        }
+        if (sinceData <= hideThresholdMs)
+            st.staleHiddenLogged = false;
+        if (nowMs < st.predMs)
+            st.predMs = nowMs;
+        uint64_t dtMs = nowMs - st.predMs;
+        if (dtMs > 500)
+            dtMs = 500; // 掉帧/卡顿后最多补 0.5s，避免一次跳太远触发速度门禁
+        if (dtMs > 0)
+        {
+            const float dt = static_cast<float>(dtMs) / 1000.0f;
+            st.px += st.vx * dt;
+            st.py += st.vy * dt;
+            st.pz += st.vz * dt;
+            st.predMs = nowMs;
+        }
+        if (st.lastAnchorSeenMs != 0 && nowMs > st.lastAnchorSeenMs &&
+            nowMs - st.lastAnchorSeenMs > kMotionMaxPredictMs)
+        {
+            g_motionTracks.erase(actor);
+            return false;
+        }
+        outPos = Vector3{st.px, st.py, st.pz};
+        return true;
+    }
+
     bool ReadPlayerTransform(
         uintptr_t actor,
         uintptr_t mesh,
@@ -819,6 +1098,18 @@ namespace
 
         const std::uint64_t worldSession = static_cast<std::uint64_t>(game_world());
 
+        // v54: 速度门禁统一参数：12m/s；疑似态保持 24 帧（200ms@120fps）且轨迹自洽才重锚。
+        constexpr float kVelocityGateMaxSpeedCmPerSec = 1200.0f;
+        constexpr std::uint32_t kVelocityGateReanchorFrames = 24;
+        // 外部直通结果（外部模拟 / 断点解密）同样走速度门禁。
+        dfm::coord::ExternalGatePolicy externalGate{};
+        externalGate.allowJumpSuppression = config.dfm_jump_suppress;
+        externalGate.allowLastGoodHold = config.dfm_last_good_hold;
+        externalGate.maxSpeedCmPerSec = kVelocityGateMaxSpeedCmPerSec;
+        externalGate.reanchorFrames = kVelocityGateReanchorFrames;
+        externalGate.holdMaxFrames =
+            static_cast<std::uint32_t>(config.dfm_hold_max_frames);
+
         // 外部模拟解密（Unicorn）：按 RootComponent 查坐标环。
         if (config.emu_decrypt && rootPointerValid)
         {
@@ -827,30 +1118,38 @@ namespace
             if (emu::TryReadCoordinate(root, ex, ey, ez))
             {
                 const float finalZ = ez + static_cast<float>(config.coordinate_compensation);
-                if (dfm::coord::SharedMapping().RecordExternalResult(
+                const dfm::coord::MappingResult mapped =
+                    dfm::coord::SharedMapping().RecordExternalResult(
                         actor, root, mesh,
                         dfm::coord::CoordinateSource::EmuDecrypt,
                         {ex, ey, finalZ},
                         g_coordinateFrame,
                         worldSession,
                         config.dfm_region,
-                        config.dfm_coord_log))
+                        config.dfm_coord_log,
+                        externalGate);
+                if (mapped.valid)
                 {
                     component = {};
                     component.Rotation.w = 1.0f;
                     component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
-                    component.Translation = Vector3{ex, ey, finalZ};
+                    component.Translation = Vector3{
+                        mapped.position.x, mapped.position.y, mapped.position.z};
                     result.memoryFallback = true;
                     result.udp = true;
                     ++g_espStats.coordOk;
-                    ++g_espStats.coordEmu;
+                    if (mapped.heldLastGood)
+                        ++g_espStats.coordHold;
+                    else
+                        ++g_espStats.coordEmu;
                     ++g_coordinateDiagnostics.succeeded;
                     CountUnpackCoordinate();
-                    g_coordinateDiagnostics.lastSource =
-                        QingQingliyuanCoordinates::Source::Emu;
-                    g_coordinateDiagnostics.lastX = ex;
-                    g_coordinateDiagnostics.lastY = ey;
-                    g_coordinateDiagnostics.lastZ = finalZ;
+                    g_coordinateDiagnostics.lastSource = mapped.heldLastGood
+                        ? QingQingliyuanCoordinates::Source::LastGoodHold
+                        : QingQingliyuanCoordinates::Source::Emu;
+                    g_coordinateDiagnostics.lastX = mapped.position.x;
+                    g_coordinateDiagnostics.lastY = mapped.position.y;
+                    g_coordinateDiagnostics.lastZ = mapped.position.z;
                     return true;
                 }
             }
@@ -858,7 +1157,7 @@ namespace
 
         // 断点解密优先（非驱动采样管线：坐标表命中 -> FEnc 门禁 -> 跳变抑制/Last-Good Hold）。
         bool bpEncryptedDetected = false;
-        if (config.breakpoint_decrypt || config.breakpoint_decrypt_v2)
+        if (config.breakpoint_decrypt || config.breakpoint_decrypt_v2 || config.breakpoint_vec)
         {
             QingQingliyuanBreakpointDecrypt::SampleRequest bpReq{};
             bpReq.actor = actor;
@@ -880,43 +1179,138 @@ namespace
             const bool bpOk = QingQingliyuanBreakpointDecrypt::SampleCoordinate(bpReq, bpRes);
             bpEncryptedDetected = bpRes.encrypted_detected;
 
-            if (bpOk && (bpRes.from_breakpoint_table ||
-                         bpRes.source == QingQingliyuanBreakpointDecrypt::SampleSource::LastGoodHold ||
-                         !config.dfm_coord_mapping))
+            // ---- v62: 从原始表值取锚点并推进预测（仅走过断点表的 actor 才有轨迹）----
+            bool motionHaveAnchor = false;
+            Vector3 motionAnchor{};
+            if (bpOk && (bpRes.from_breakpoint_table || bpRes.held_last_good))
             {
+                const dfm::coord::Vec3 rawPt{bpRes.raw_x, bpRes.raw_y, bpRes.raw_z};
+                if (dfm::coord::IsReasonableCoordinate(rawPt))
+                {
+                    motionAnchor = Vector3{rawPt.x, rawPt.y, rawPt.z};
+                    motionHaveAnchor = true;
+                }
+            }
+            Vector3 motionPos{};
+            bool motionStaleHidden = false;
+            const bool motionOk = AdvanceMotionPrediction(
+                actor, motionHaveAnchor, motionAnchor,
+                static_cast<float>(bpRes.matched_age_ms), MotionNowMs(), motionPos, &motionStaleHidden);
+            const bool bpDirect = bpOk && (bpRes.from_breakpoint_table ||
+                                           bpRes.source == QingQingliyuanBreakpointDecrypt::SampleSource::LastGoodHold ||
+                                           !config.dfm_coord_mapping);
+
+            // v77: 真机实测 v76 让陈旧断点轨迹继续落到下方 Mesh/Root/Mapping 兜底时，
+            // 同一帧仍会被 Mapping 的 LastGoodHold 用旧坐标画出一次，且真人 Mesh 平移
+            // 是密文无法接管。这里对已判定陈旧的轨迹整帧直接停画，杜绝残留幽灵帧。
+            if (motionStaleHidden)
+                return false;
+            if (bpDirect || motionOk)
+            {
+                if (bpRes.from_breakpoint_table)
+                {
+                    // v49 诊断：记录断点表命中的来源槽（x0 基准 + 写入偏移 + 键类型）。
+                    struct BpAttrState
+                    {
+                        uint64_t sig = 0;
+                        float x = 0.0f;
+                        float y = 0.0f;
+                        float z = 0.0f;
+                        uint32_t count = 0;
+                    };
+                    static std::unordered_map<uintptr_t, BpAttrState> s_bpAttr;
+                    static size_t s_bpAttrLogs = 0;
+                    if (s_bpAttr.size() > 256)
+                        s_bpAttr.clear();
+                    const uint64_t sig =
+                        bpRes.matched_base ^
+                        (static_cast<uint64_t>(bpRes.matched_store_off) << 40) ^
+                        (static_cast<uint64_t>(bpRes.matched_key_kind) << 52);
+                    BpAttrState &attr = s_bpAttr[actor];
+                    const bool attrChanged =
+                        attr.count == 0 || attr.sig != sig ||
+                        std::fabs(attr.x - bpRes.x) > 300.0f ||
+                        std::fabs(attr.y - bpRes.y) > 300.0f ||
+                        std::fabs(attr.z - bpRes.z) > 300.0f;
+                    if (attrChanged)
+                    {
+                        attr.sig = sig;
+                        attr.x = bpRes.x;
+                        attr.y = bpRes.y;
+                        attr.z = bpRes.z;
+                    }
+                    ++attr.count;
+                    if (attrChanged && s_bpAttrLogs < 20000)
+                    {
+                        ++s_bpAttrLogs;
+                        EMU_LOGI("vecbp-attr: actor=0x%llX root=0x%llX mesh=0x%llX key=0x%llX kind=%s "
+                                 "base=0x%llX off=0x%X tag=0x%X age=%llums pos=(%.1f,%.1f,%.1f) n=%u",
+                                 static_cast<unsigned long long>(actor),
+                                 static_cast<unsigned long long>(root),
+                                 static_cast<unsigned long long>(mesh),
+                                 static_cast<unsigned long long>(bpRes.matched_key),
+                                 QingQingliyuanBreakpointDecrypt::KeyKindName(bpRes.matched_key_kind),
+                                 static_cast<unsigned long long>(bpRes.matched_base),
+                                 bpRes.matched_store_off,
+                                 bpRes.matched_tag,
+                                 static_cast<unsigned long long>(bpRes.matched_age_ms),
+                                 bpRes.x, bpRes.y, bpRes.z,
+                                 attr.count);
+                    }
+                }
                 const dfm::coord::CoordinateSource mappedSrc =
-                    bpRes.from_breakpoint_table
+                    motionOk
                         ? dfm::coord::CoordinateSource::BreakpointDecrypt
-                        : (bpRes.held_last_good
-                               ? dfm::coord::CoordinateSource::LastGoodHold
-                               : dfm::coord::CoordinateSource::RootComponent);
-                if (dfm::coord::SharedMapping().RecordExternalResult(
+                        : (bpRes.from_breakpoint_table
+                               ? dfm::coord::CoordinateSource::BreakpointDecrypt
+                               : (bpRes.held_last_good
+                                      ? dfm::coord::CoordinateSource::LastGoodHold
+                                      : dfm::coord::CoordinateSource::RootComponent));
+                const float feedX = motionOk ? motionPos.x : bpRes.x;
+                const float feedY = motionOk ? motionPos.y : bpRes.y;
+                const float feedZ = motionOk ? motionPos.z : bpRes.z;
+                const dfm::coord::MappingResult mapped =
+                    dfm::coord::SharedMapping().RecordExternalResult(
                         actor, root, mesh,
                         mappedSrc,
-                        {bpRes.x, bpRes.y, bpRes.z},
+                        {feedX, feedY, feedZ},
                         g_coordinateFrame,
                         worldSession,
                         config.dfm_region,
-                        config.dfm_coord_log))
+                        config.dfm_coord_log,
+                        [&]() {
+                            // v71: Breakpoint 是已通过明文门禁的帧内坐标表，锚点校正本来就是
+                            // "预测值 → 真值" 的正常前跳。旧策略一进入疑似态就回退 lastGood
+                            // 并要求连续 24 帧(120fps 下 200ms) 才重锚，把每次校正都变成一次
+                            // 冻结+跳变。对断点源只保留 1 帧的合理性检查，次帧即重锚。
+                            dfm::coord::ExternalGatePolicy gate = externalGate;
+                            gate.maxSpeedCmPerSec = 1800.0f;
+                            gate.reanchorFrames = 1;
+                            return gate;
+                        }());
+                if (mapped.valid)
                 {
                     component = {};
                     component.Rotation.w = 1.0f;
                     component.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
-                    component.Translation = Vector3{bpRes.x, bpRes.y, bpRes.z};
+                    component.Translation = Vector3{
+                        mapped.position.x, mapped.position.y, mapped.position.z};
                     result.memoryFallback = true;
                     result.udp = true;
                     ++g_espStats.coordOk;
-                    if (bpRes.from_breakpoint_table)
-                    {
-                        ++g_espStats.coordBp;
-                        g_coordinateDiagnostics.lastSource =
-                            QingQingliyuanCoordinates::Source::Breakpoint;
-                    }
-                    else if (bpRes.held_last_good)
+                    const bool held = mapped.heldLastGood || (!motionOk && bpRes.held_last_good) ||
+                                      mapped.source == dfm::coord::CoordinateSource::LastGoodHold;
+                    if (held)
                     {
                         ++g_espStats.coordHold;
                         g_coordinateDiagnostics.lastSource =
                             QingQingliyuanCoordinates::Source::LastGoodHold;
+                    }
+                    else if (mapped.source == dfm::coord::CoordinateSource::BreakpointDecrypt)
+                    {
+                        ++g_espStats.coordBp;
+                        g_coordinateDiagnostics.lastSource =
+                            QingQingliyuanCoordinates::Source::Breakpoint;
                     }
                     else
                     {
@@ -926,9 +1320,9 @@ namespace
                     }
                     ++g_coordinateDiagnostics.succeeded;
                     CountUnpackCoordinate();
-                    g_coordinateDiagnostics.lastX = bpRes.x;
-                    g_coordinateDiagnostics.lastY = bpRes.y;
-                    g_coordinateDiagnostics.lastZ = bpRes.z;
+                    g_coordinateDiagnostics.lastX = mapped.position.x;
+                    g_coordinateDiagnostics.lastY = mapped.position.y;
+                    g_coordinateDiagnostics.lastZ = mapped.position.z;
                     return true;
                 }
             }
@@ -1066,6 +1460,29 @@ namespace
             }
         }
 
+        // v26: ACE 密文伪值拦截。实测 RepMovement 会把 ACE 密文形态的伪值当明文接受：
+        // (-189.8,189.8,0.0)、(-377.5,377.5,-1193.5)、(-0.1,0.1,-816.1)。
+        // 共同形态 X == -Y（严格镜像）、|X|>0、Z <= 0，且量级远小于真实世界坐标
+        // （真实值在 ±数万 cm）。这类值不是世界坐标，不能进坐标映射。
+        if (repReadOk &&
+            std::fabs(repPos.x + repPos.y) <= 0.05f &&
+            std::fabs(repPos.x) > 0.0f &&
+            repPos.z <= 0.0f)
+        {
+            repReadOk = false;
+        }
+        const bool repTranslationOk =
+            repReadOk &&
+            dfm::coord::IsReasonableCoordinate({repPos.x, repPos.y, repPos.z});
+        if (config.emu_decrypt && rootPointerValid &&
+            emu::IsComponentOutOfRange(root) &&
+            !meshTranslationOk && !rootTranslationOk && !repTranslationOk)
+        {
+            ++g_espStats.coordFail;
+            ++g_coordinateDiagnostics.failed;
+            return false;
+        }
+
         // 优先走 DFM 坐标管线（不再用 V14 的旧 candidate 覆盖）
         if (config.dfm_coord_mapping)
         {
@@ -1082,6 +1499,9 @@ namespace
             mapIn.allowLastGoodHold = config.dfm_last_good_hold;
             mapIn.jumpThresholdCm = static_cast<float>(config.dfm_jump_threshold_cm);
             mapIn.holdMaxFrames = static_cast<std::uint32_t>(config.dfm_hold_max_frames);
+            // v54: 速度门禁 12m/s；疑似跳变回退上一有效值，保持 24 帧且轨迹自洽才重新锚定
+            mapIn.maxSpeedCmPerSec = kVelocityGateMaxSpeedCmPerSec;
+            mapIn.reanchorFrames = kVelocityGateReanchorFrames;
             mapIn.sourcePriorityMode = config.dfm_coord_priority;
             mapIn.enableCoordLog = config.dfm_coord_log;
             mapIn.udpEnabled = config.udp_decrypt;
@@ -1337,24 +1757,12 @@ namespace
         }
         if (anchorReady)
         {
-            // Match the full-source flow: keep Mesh rotation/scale and
-            // solve only ComponentToWorld translation so pelvis (bone 1)
-            // lands exactly on the capsule/root anchor.
-            componentMatrix.M[3][0] =
-                anchor->x -
-                (anchorLocal.Translation.x * componentMatrix.M[0][0] +
-                 anchorLocal.Translation.y * componentMatrix.M[1][0] +
-                 anchorLocal.Translation.z * componentMatrix.M[2][0]);
-            componentMatrix.M[3][1] =
-                anchor->y -
-                (anchorLocal.Translation.x * componentMatrix.M[0][1] +
-                 anchorLocal.Translation.y * componentMatrix.M[1][1] +
-                 anchorLocal.Translation.z * componentMatrix.M[2][1]);
-            componentMatrix.M[3][2] =
-                anchor->z -
-                (anchorLocal.Translation.x * componentMatrix.M[0][2] +
-                 anchorLocal.Translation.y * componentMatrix.M[1][2] +
-                 anchorLocal.Translation.z * componentMatrix.M[2][2]);
+            // v57: 解密得到的 component.Translation 是 Mesh 组件原点（站在地面的脚底原点）。
+            // UE 骨架的 Pelvis 局部高度约 +halfHeight，直接保留在矩阵结果里；
+            // 旧代码把 Pelvis 强行放到脚底锚点，导致整副骨骼/方框下沉约一个骨盆高度。
+            componentMatrix.M[3][0] = anchor->x;
+            componentMatrix.M[3][1] = anchor->y;
+            componentMatrix.M[3][2] = anchor->z;
         }
         for (size_t slot = 0; slot < kBoneIndices.size(); ++slot)
         {
@@ -1390,8 +1798,42 @@ namespace
         PlayerData &player)
     {
         uintptr_t actor = actorRecord.actor;
+        auto rejectLog = [&](const char *why) {
+            static std::unordered_map<uintptr_t, std::pair<long long, std::string>> s_reject;
+            const long long sec = static_cast<long long>(std::time(nullptr));
+            auto it = s_reject.find(actor);
+            if (it == s_reject.end() || it->second.first != sec || it->second.second != why)
+            {
+                if (s_reject.size() > 512)
+                    s_reject.clear();
+                s_reject[actor] = {sec, why};
+                EMU_LOGI("prepare-reject: actor=0x%llX why=%s player=%d loot=%d cls=%s",
+                         static_cast<unsigned long long>(actor), why,
+                         actorRecord.player ? 1 : 0, actorRecord.loot ? 1 : 0,
+                         actorRecord.className.c_str());
+            }
+        };
         if (actor == frame.pawn)
         {
+            rejectLog("self-pawn");
+            return false;
+        }
+        // v67: 玩家 ESP 只接受快照里真正的角色记录。
+        // 死亡盒 NC_BP_Inventory_DeadBody_C 等掉落物在快照里是 loot=true/player=false，
+        // 旧代码不检查 record.player，只要 +0x3D0 恰好是可读指针就把它当角色画玩家框，
+        // 表现为"人死了变成盒子还绘制"。
+        if (!actorRecord.player || actorRecord.loot)
+        {
+            if (actorRecord.player || actorRecord.className.find("Character") != std::string::npos ||
+                actorRecord.className.find("Pawn") != std::string::npos)
+                rejectLog("record-not-player");
+            return false;
+        }
+        if (actorRecord.className.find("DeadBody") != std::string::npos ||
+            actorRecord.className.find("DeathBox") != std::string::npos ||
+            actorRecord.className.find("Corpse") != std::string::npos)
+        {
+            rejectLog("dead-body-class");
             return false;
         }
 
@@ -1426,7 +1868,10 @@ namespace
                 begin = comma + 1;
             }
             if (!matched)
+            {
+                rejectLog("class-filter");
                 return false;
+            }
         }
 
         player.actor = actor;
@@ -1440,6 +1885,7 @@ namespace
             actorRecord.className.find("Character") == std::string::npos &&
             actorRecord.className.find("Pawn") == std::string::npos)
         {
+            rejectLog("no-mesh-or-class");
             return false;
         }
         if (!ReadHealth(actor, player.health, player.maxHealth))
@@ -1455,11 +1901,59 @@ namespace
                 ? driver->read<uint8_t>(
                     player.playerState + Offset::PlayerState::DeathState)
                 : 0;
-        player.down =
-            player.health <= 0.0f ||
-            (stateDead & 1u) != 0u;
+        // v80: 真机取证 PlayerState::DeathState 对这些 health=100/max=100 的活人角色
+        // 同样读到 1（所有真人整队被 v67 的 (stateDead&1) 条件误杀，prep 只剩 AI/垃圾
+        // 对象，画面上近身真人完全没有框）。该字节不能单独判死；只信 HealthComponent。
+        player.down = player.health <= 0.0f;
         if (player.down)
+        {
+            static std::unordered_map<uintptr_t, long long> s_downDetailLog;
+            const long long sec = static_cast<long long>(std::time(nullptr));
+            auto dit = s_downDetailLog.find(actor);
+            if (dit == s_downDetailLog.end() || dit->second != sec)
+            {
+                s_downDetailLog[actor] = sec;
+                EMU_LOGI("prepare-down: actor=0x%llX cls=%s health=%.2f max=%.2f stateDead=%u ps=0x%llX",
+                         static_cast<unsigned long long>(actor), actorRecord.className.c_str(),
+                         player.health, player.maxHealth, static_cast<unsigned>(stateDead),
+                         static_cast<unsigned long long>(player.playerState));
+            }
             return false;
+        }
+        // v67: 每帧廉价死亡复检（1 秒准备缓存期间也能立刻停画）：
+        // PlayerState+DeathState bit0（与死亡盒识别同源）或 CurrentHealth<=0。
+        {
+            bool deadNow = false;
+            if (!deadNow)
+            {
+                const uintptr_t hm = driver->read<uintptr_t>(
+                    actor + Offset::Actor::HealthMgrComponent);
+                const uintptr_t hb = IsPointer(hm)
+                    ? driver->read<uintptr_t>(hm + Offset::HealthComponent::HealthBase)
+                    : 0;
+                if (IsPointer(hb))
+                {
+                    const float cur = driver->read<float>(
+                        hb + Offset::HealthComponent::CurrentHealth);
+                    if (std::isfinite(cur) && cur <= 0.0f)
+                        deadNow = true;
+                }
+            }
+            static std::unordered_map<uintptr_t, bool> s_deadLogged;
+            if (deadNow)
+            {
+                if (s_deadLogged.size() < 64 && s_deadLogged.find(actor) == s_deadLogged.end())
+                {
+                    s_deadLogged[actor] = true;
+                    EMU_LOGI("player-dead-skip: actor=0x%llX ps=0x%llX cls=%s",
+                             static_cast<unsigned long long>(actor),
+                             static_cast<unsigned long long>(player.playerState),
+                             actorRecord.className.c_str());
+                }
+                rejectLog("dead-now");
+                return false;
+            }
+        }
         const std::string actorClassName =
             !actorRecord.className.empty()
                 ? actorRecord.className
@@ -1505,7 +1999,10 @@ namespace
         }
 
         if (config.ignore_bot && player.isBot)
+        {
+            rejectLog("ignore-bot");
             return false;
+        }
         bool isBossAi = false;
         const std::string aiTag = SpecialAiTag(actorClassName, isBossAi);
         if (config.dfm_boss_ai_highlight && isBossAi)
@@ -1529,31 +2026,95 @@ namespace
             const uintptr_t teamComponent =
                 driver->read<uintptr_t>(
                     player.actor + Offset::Actor::TeamMgrComponent);
-            player.team = IsPointer(teamComponent)
+            const int tmTeam = IsPointer(teamComponent)
                 ? driver->read<int>(
                     teamComponent + Offset::TeamComponent::TeamID)
-                : driver->read<int>(
-                    player.playerState + Offset::PlayerState::TeamID);
-            if (frame.team != 0 && player.team == frame.team &&
-                !config.teammate &&
-                !config.shooting_range_mode)
+                : 0;
+            const int tmCamp = IsPointer(teamComponent)
+                ? driver->read<int>(
+                    teamComponent + Offset::TeamComponent::FactionID)
+                : 0;
+            const int psTeam = IsPointer(player.playerState)
+                ? driver->read<int>(
+                    player.playerState + Offset::PlayerState::TeamID)
+                : 0;
+            const int psCamp = IsPointer(player.playerState)
+                ? driver->read<int>(
+                    player.playerState + Offset::PlayerState::Camp)
+                : 0;
+            player.team = tmTeam != 0 ? tmTeam : psTeam;
+            // v85 队友屏蔽重写：
+            // 1) TeamMgr.TeamID 与 PlayerState.TeamID 任一与本地相同即队友；
+            // 2) 本地队伍读不到时（或大战场模式）用阵营 Camp 兜底；
+            // 3) 已判定为队友的 actor 记住，防止某一帧字段瞬时读到 0 被放行而闪烁。
+            const bool sameTeam =
+                frame.team != 0 &&
+                ((tmTeam != 0 && tmTeam == frame.team) ||
+                 (psTeam != 0 && psTeam == frame.team));
+            const bool campUsable =
+                frame.camp != 0 &&
+                (config.large_battlefield_mode || frame.team == 0);
+            const bool sameCamp =
+                campUsable &&
+                ((tmCamp != 0 && tmCamp == frame.camp) ||
+                 (psCamp != 0 && psCamp == frame.camp));
+            static std::unordered_map<uintptr_t, uint64_t> s_knownTeammates;
+            const uint64_t teamNowMs = MotionNowMs();
+            if (s_knownTeammates.size() > 256)
+                s_knownTeammates.clear();
+            const bool anyTeamRead = tmTeam != 0 || psTeam != 0;
+            const bool contradictsTeammate = frame.team != 0 && anyTeamRead && !sameTeam;
+            if (sameTeam || sameCamp)
+                s_knownTeammates[player.actor] = teamNowMs;
+            else if (contradictsTeammate &&
+                     s_knownTeammates.find(player.actor) != s_knownTeammates.end())
+                s_knownTeammates.erase(player.actor); // 地址被复用成敌人
+            const bool knownTeammate =
+                s_knownTeammates.find(player.actor) != s_knownTeammates.end();
+            const bool hideWanted =
+                config.block_teammate && !config.shooting_range_mode;
+            const bool hideTeammate =
+                hideWanted && (sameTeam || sameCamp || knownTeammate);
+            {
+                static std::unordered_map<uintptr_t, uint64_t> s_teamLogged;
+                static size_t s_teamLogs = 0;
+                const uint64_t sig =
+                    (static_cast<uint64_t>(tmTeam & 0xFFFF) << 48) |
+                    (static_cast<uint64_t>(psTeam & 0xFFFF) << 32) |
+                    (static_cast<uint64_t>(tmCamp & 0xFFFF) << 16) |
+                    static_cast<uint64_t>(psCamp & 0xFFFF) |
+                    (static_cast<uint64_t>(knownTeammate ? 1 : 0) << 63);
+                auto it = s_teamLogged.find(player.actor);
+                if (s_teamLogs < 96 &&
+                    (it == s_teamLogged.end() || it->second != sig))
+                {
+                    s_teamLogged[player.actor] = sig;
+                    ++s_teamLogs;
+                    EMU_LOGI("team-filter: actor=0x%llX selfTeam=%d selfCamp=%d "
+                             "tmTeam=%d psTeam=%d tmCamp=%d psCamp=%d "
+                             "sameTeam=%d sameCamp=%d known=%d block=%d hide=%d",
+                             static_cast<unsigned long long>(player.actor),
+                             frame.team, frame.camp, tmTeam, psTeam,
+                             tmCamp, psCamp, sameTeam ? 1 : 0,
+                             sameCamp ? 1 : 0, knownTeammate ? 1 : 0,
+                             hideWanted ? 1 : 0,
+                             hideTeammate ? 1 : 0);
+                }
+            }
+            if (hideTeammate)
+            {
+                rejectLog(sameTeam ? "teammate-team" :
+                          (sameCamp ? "teammate-camp" : "teammate-known"));
                 return false;
+            }
 
             uint8_t exitState =
                 driver->read<uint8_t>(
                     player.playerState + Offset::PlayerState::ExitStatus);
             if (exitState == 3)
-                return false;
-
-            if (config.large_battlefield_mode)
             {
-                int camp =
-                    driver->read<int>(
-                        player.playerState + Offset::PlayerState::Camp);
-                if (frame.camp != 0 && camp == frame.camp &&
-                    !config.teammate &&
-                    !config.shooting_range_mode)
-                    return false;
+                rejectLog("exit-status-3");
+                return false;
             }
 
             int64_t heroId =
@@ -1571,57 +2132,276 @@ namespace
         return true;
     }
 
+    // v68: 读取角色真实朝向（弧度）。优先 AActor::ReplicatedMovement.Rotation（FRotator，
+    // 明文，随复制下发），无效时退回 Mesh/RootComponent 的 ComponentToWorld 四元数。
+    bool ReadCharacterFacingYaw(
+        uintptr_t actor,
+        uintptr_t mesh,
+        float &yawRad,
+        const char *&source,
+        float *meshComponentYaw = nullptr,
+        bool *meshComponentOk = nullptr)
+    {
+        yawRad = 0.0f;
+        source = "none";
+        if (meshComponentYaw)
+            *meshComponentYaw = 0.0f;
+        if (meshComponentOk)
+            *meshComponentOk = false;
+        auto fromQuat = [](const FTransform &tf, float &outYaw) -> bool {
+            const Quat &q = tf.Rotation;
+            if (!std::isfinite(q.x) || !std::isfinite(q.y) ||
+                !std::isfinite(q.z) || !std::isfinite(q.w))
+                return false;
+            const float n2 = q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w;
+            if (std::fabs(n2 - 1.0f) > 0.15f)
+                return false;
+            // UE FQuat 旋转单位 X 轴得到水平前向。
+            const float fx = 1.0f - 2.0f * (q.y * q.y + q.z * q.z);
+            const float fy = 2.0f * (q.x * q.y + q.w * q.z);
+            if (fx * fx + fy * fy < 0.01f)
+                return false;
+            outYaw = std::atan2(fy, fx);
+            return std::isfinite(outYaw);
+        };
+        bool repOk = false;
+        float repYaw = 0.0f;
+        FRotator rot{};
+        if (ReadDriverMem(actor + Offset::RepMovement::Offset + Offset::RepMovement::Rotation,
+                          &rot, sizeof(rot)) &&
+            std::isfinite(rot.Pitch) && std::isfinite(rot.Yaw) && std::isfinite(rot.Roll) &&
+            std::fabs(rot.Pitch) <= 89.5f && std::fabs(rot.Roll) <= 90.0f &&
+            std::fabs(rot.Yaw) <= 3600.0f)
+        {
+            repYaw = rot.Yaw * 0.01745329238474369f;
+            repOk = true;
+        }
+        bool meshOk = false;
+        float meshYaw = 0.0f;
+        if (IsPointer(mesh))
+        {
+            FTransform tf{};
+            if (ReadDriverMem(mesh + Offset::Mesh::Transform, &tf, sizeof(tf)))
+                meshOk = fromQuat(tf, meshYaw);
+        }
+        // v69 实测：远端真人 rep/root 给出的是角色朝向（如 8.4°），Mesh 组件四元数恒为
+        // 角色朝向-90°（如 -79°）——骨骼局部空间的前向是组件 +Y。真实骨骼必须用 Mesh
+        // 自己的四元数还原，直接套 rep 朝向会整体偏 90°。
+        if (meshComponentYaw && meshOk)
+            *meshComponentYaw = meshYaw;
+        if (meshComponentOk)
+            *meshComponentOk = meshOk;
+        bool rootOk = false;
+        float rootYaw = 0.0f;
+        // v75: rep/mesh 都读到时无需再为诊断读取 RootComponent 四元数；每帧每目标省一次
+        // 跨进程结构读取，也移除 v69 遗留的 facing-probe 日志与哈希查找。
+        if (!repOk && !meshOk)
+        {
+            const uintptr_t rootRaw = driver->read<uintptr_t>(actor + Offset::Actor::RootComponent);
+            const uintptr_t root = QingQingliyuanBreakpointDecrypt::ClearPointerTag(rootRaw);
+            if (IsPointer(root))
+            {
+                FTransform tf{};
+                if (ReadDriverMem(root + Offset::Component::Transform, &tf, sizeof(tf)))
+                    rootOk = fromQuat(tf, rootYaw);
+            }
+        }
+        if (repOk)
+        {
+            yawRad = repYaw;
+            source = "rep";
+            return true;
+        }
+        if (meshOk)
+        {
+            yawRad = meshYaw;
+            source = "mesh";
+            return true;
+        }
+        if (rootOk)
+        {
+            yawRad = rootYaw;
+            source = "root";
+            return true;
+        }
+        return false;
+    }
+
     bool FinishPlayer(
         const FrameContext &frame,
         PlayerData &player,
         const FTransform &component)
     {
-        // 统一按 DFM 实体胶囊/脚底原点锚定：
-        // - 有有效 Mesh 骨骼基时，将 Pelvis 锚定到最终有效坐标 player.actorPosition，
-        //   使骨骼/方框/血条共用同一最终坐标与同一帧相机矩阵；
-        // - 无有效骨骼基或读取失败时，构造以该最终坐标为胶囊中心的统一胶囊点集，仅画框与血条。
-        if (!player.udpPosition &&
-            ReadBones(
+        float facingYaw = 0.0f;
+        const char *facingSrc = "none";
+        float meshComponentYaw = 0.0f;
+        bool meshComponentOk = false;
+        const bool hasFacing = ReadCharacterFacingYaw(player.actor, player.mesh, facingYaw, facingSrc,
+                                                      &meshComponentYaw, &meshComponentOk);
+        {
+            static std::unordered_map<uintptr_t, std::string> s_faceLogged;
+            if (s_faceLogged.size() < 96)
+            {
+                char sig[64]{};
+                std::snprintf(sig, sizeof(sig), "%s:%.1f", facingSrc, hasFacing ? facingYaw * 57.29578f : 0.0f);
+                auto it = s_faceLogged.find(player.actor);
+                if (it == s_faceLogged.end() || it->second != sig)
+                {
+                    s_faceLogged[player.actor] = sig;
+                    EMU_LOGI("player-facing: actor=0x%llX yaw=%.1f src=%s ok=%d udp=%d isBot=%d",
+                             static_cast<unsigned long long>(player.actor),
+                             hasFacing ? facingYaw * 57.29578f : 0.0f,
+                             facingSrc, hasFacing ? 1 : 0, player.udpPosition ? 1 : 0, player.isBot ? 1 : 0);
+                }
+            }
+        }
+        // v59: 优先使用真实骨骼；断点路径此前因 udpPosition=true 永远跳过 ReadBones，
+        // 只画头/脚两个点。现在先安全探测：骨数组可读且各关节落在脚底锚点的
+        // 合理人体范围内才采用；否则回退到以脚底为原点的 15 关节站姿模板。
+        bool usedRealBones = false;
+        if (!player.udpPosition)
+        {
+            usedRealBones = ReadBones(
                 player.mesh,
                 component,
                 frame.projection,
                 player.bones,
                 player.position,
-                &player.actorPosition))
+                &player.actorPosition);
+        }
+        else if (config.bone && IsPointer(player.mesh))
         {
-            // 骨骼模式下，以骨骼和同一帧矩阵正常投影
+            const Vector3 anchor = component.Translation;
+            const float hh = player.capsuleHalfHeight;
+            BoneData probed{};
+            Vector3 probedHead{};
+            bool plausible = false;
+            float headDz = 0.0f, pelvisDz = 0.0f, footDz = 0.0f;
+            FTransform probeComponent = component;
+            float boneYaw = 0.0f;
+            bool haveBoneYaw = false;
+            if (meshComponentOk)
+            {
+                boneYaw = meshComponentYaw;
+                haveBoneYaw = true;
+            }
+            else if (hasFacing)
+            {
+                // 无 Mesh 四元数时按真机实测关系回退：mesh = actor - 90°。
+                boneYaw = facingYaw - 1.5707963267948966f;
+                haveBoneYaw = true;
+            }
+            if (haveBoneYaw)
+            {
+                const float half = boneYaw * 0.5f;
+                probeComponent.Rotation = Quat{0.0f, 0.0f, std::sin(half), std::cos(half)};
+                probeComponent.Scale3D = Vector3{1.0f, 1.0f, 1.0f};
+            }
+            if (ReadBones(
+                    player.mesh,
+                    probeComponent,
+                    frame.projection,
+                    probed,
+                    probedHead,
+                    &player.actorPosition))
+            {
+                bool finite = true;
+                for (size_t slot = 0; slot < BoneSlotCount; ++slot)
+                {
+                    const Vector3 &w = probed.world[slot];
+                    if (!std::isfinite(w.x) || !std::isfinite(w.y) ||
+                        !std::isfinite(w.z))
+                    {
+                        finite = false;
+                        break;
+                    }
+                }
+                headDz = probed.world[Head].z - anchor.z;
+                pelvisDz = probed.world[Pelvis].z - anchor.z;
+                footDz = std::max(
+                    probed.world[LeftFoot].z,
+                    probed.world[RightFoot].z) - anchor.z;
+                plausible = finite &&
+                            headDz > hh * 0.80f && headDz < hh * 2.40f &&
+                            pelvisDz > hh * 0.45f && pelvisDz < hh * 1.60f &&
+                            footDz > -hh * 0.45f && footDz < hh * 0.45f;
+            }
+            static std::unordered_map<uintptr_t, bool> s_bpBoneProbeLogged;
+            static size_t s_bpBoneProbeLogs = 0;
+            if (s_bpBoneProbeLogs < 96 &&
+                s_bpBoneProbeLogged.find(player.actor) ==
+                    s_bpBoneProbeLogged.end())
+            {
+                s_bpBoneProbeLogged[player.actor] = plausible;
+                ++s_bpBoneProbeLogs;
+                EMU_LOGI("bp-bones-probe: actor=0x%llX ok=%d head_dz=%.1f "
+                         "pelvis_dz=%.1f foot_dz=%.1f hh=%.1f",
+                         static_cast<unsigned long long>(player.actor),
+                         plausible ? 1 : 0,
+                         headDz, pelvisDz, footDz, hh);
+            }
+            if (plausible)
+            {
+                player.bones = probed;
+                player.position = probedHead;
+                usedRealBones = true;
+            }
+        }
+        if (usedRealBones)
+        {
+            player.syntheticBones = false;
         }
         else
         {
             player.udpPosition = true;
+            player.syntheticBones = true;
             const Vector3 anchor = component.Translation;
             if (!dfm::coord::IsReasonableCoordinate({anchor.x, anchor.y, anchor.z}))
                 return false;
-            const Vector3 headWorld{
-                anchor.x,
-                anchor.y,
-                anchor.z + player.capsuleHalfHeight * 0.85f};
-            const Vector3 footWorld{
-                anchor.x,
-                anchor.y,
-                anchor.z - player.capsuleHalfHeight};
-            player.bones.world[Pelvis] = anchor;
-            player.bones.world[Head] = headWorld;
-            player.bones.world[Neck] = Vector3{
-                anchor.x,
-                anchor.y,
-                anchor.z + player.capsuleHalfHeight * 0.65f};
-            player.bones.world[LeftFoot] = footWorld;
-            player.bones.world[RightFoot] = footWorld;
-            for (size_t slot = 0; slot < BoneSlotCount; ++slot)
+            // v57/v58 真机校准：网格坐标投影落在角色脚底。
+            // halfHeight≈90cm：foot=0、pelvis=1.00*hh、neck=1.55*hh、
+            // head=1.72*hh（骨骼点），叠加头顶半径后上缘约 1.93*hh≈174cm。
+            // v59: 补齐肩/肘/手/髋/膝/脚共 15 个关节；左右沿相机 right 轴展开，
+            // 使断点加密角色在无可靠朝向时也有一副完整、跟随坐标与大小的 12 线骨骼。
+            const float hh = player.capsuleHalfHeight;
+            Vector3 right = frame.projection.right;
+            Vector3 forwardAxis{0.0f, 0.0f, 0.0f};
+            const bool oriented = hasFacing;
+            if (oriented)
             {
-                if (slot == Pelvis || slot == Head || slot == Neck ||
-                    slot == LeftFoot || slot == RightFoot)
-                {
-                    continue;
-                }
-                player.bones.world[slot] = anchor;
+                // v68: 不再永远朝向相机做广告牌。用角色真实朝向的右向量/前向量展开骨架，
+                // 角色转身时肩线、髋线和前伸的手臂随朝向一起旋转。
+                right = Vector3{-std::sin(facingYaw), std::cos(facingYaw), 0.0f};
+                forwardAxis = Vector3{std::cos(facingYaw), std::sin(facingYaw), 0.0f};
             }
+            const auto joint = [&](float side, float fwd, float up) -> Vector3 {
+                const float lateral = side * hh;
+                const float forward = fwd * hh;
+                return Vector3{
+                    anchor.x + right.x * lateral + forwardAxis.x * forward,
+                    anchor.y + right.y * lateral + forwardAxis.y * forward,
+                    anchor.z + right.z * lateral + forwardAxis.z * forward + hh * up};
+            };
+            // 有真实朝向：双臂略前伸持枪，侧视也能看出人物面朝哪边；无朝向：保持旧广告牌站姿。
+            const float elbowFwd = oriented ? 0.10f : 0.0f;
+            const float handFwd = oriented ? 0.30f : 0.0f;
+            const float handSide = oriented ? 0.10f : 0.25f;
+            const float handUp = oriented ? 1.10f : 1.00f;
+            player.bones.world[Head] = joint(0.0f, 0.0f, 1.72f);
+            player.bones.world[Neck] = joint(0.0f, 0.0f, 1.55f);
+            player.bones.world[Pelvis] = joint(0.0f, 0.0f, 1.00f);
+            player.bones.world[LeftShoulder] = joint(-0.23f, 0.0f, 1.48f);
+            player.bones.world[RightShoulder] = joint(0.23f, 0.0f, 1.48f);
+            player.bones.world[LeftElbow] = joint(-0.30f, elbowFwd, 1.23f);
+            player.bones.world[RightElbow] = joint(0.30f, elbowFwd, 1.23f);
+            player.bones.world[LeftHand] = joint(-handSide, handFwd, handUp);
+            player.bones.world[RightHand] = joint(handSide, handFwd, handUp);
+            player.bones.world[LeftHip] = joint(-0.12f, 0.0f, 1.00f);
+            player.bones.world[RightHip] = joint(0.12f, 0.0f, 1.00f);
+            player.bones.world[LeftKnee] = joint(-0.17f, 0.03f, 0.52f);
+            player.bones.world[RightKnee] = joint(0.17f, 0.03f, 0.52f);
+            player.bones.world[LeftFoot] = joint(-0.18f, 0.0f, 0.0f);
+            player.bones.world[RightFoot] = joint(0.18f, 0.0f, 0.0f);
             for (size_t slot = 0; slot < BoneSlotCount; ++slot)
             {
                 const ProjectedPoint projected =
@@ -1702,6 +2482,79 @@ namespace
                    std::fabs(head.x - feet.x),
                    std::fabs(head.y - feet.y)) *
                multiplier;
+    }
+
+    struct PlayerBoxBounds
+    {
+        ImVec2 minimum{};
+        ImVec2 maximum{};
+        float Height() const { return maximum.y - minimum.y; }
+        float Width() const { return maximum.x - minimum.x; }
+    };
+
+    // v57: 方框按真实人体上下缘取景，不再把 Pelvis（髋部）当脚底。
+    // - udpPosition 为 true 时 FinishPlayer 走合成胶囊：Head=锚点+0.85*halfHeight、
+    //   LeftFoot=锚点-halfHeight，直接以头顶与胶囊底为上下缘；
+    // - 真实骨骼模式用 Head/Neck 投影补头顶、LeftFoot/RightFoot 投影补踝到鞋底，
+    //   避免旧算法 pelvis ± 1.4*(head-pelvis) 让下缘伸到脚底以下、整体观感偏下。
+    bool ComputePlayerBoxBounds(
+        const PlayerData &player,
+        PlayerBoxBounds &out,
+        float widthRatio = 0.55f)
+    {
+        const ImVec2 &head = player.bones.screen[Head];
+        const ImVec2 &neck = player.bones.screen[Neck];
+        const ImVec2 &pelvis = player.bones.screen[Pelvis];
+        const ImVec2 &leftFoot = player.bones.screen[LeftFoot];
+        const ImVec2 &rightFoot = player.bones.screen[RightFoot];
+        const auto finitePoint = [](const ImVec2 &p) {
+            return std::isfinite(p.x) && std::isfinite(p.y);
+        };
+        if (!finitePoint(head) || !finitePoint(neck) || !finitePoint(pelvis) ||
+            pelvis.y <= head.y)
+        {
+            return false;
+        }
+
+        float top = head.y;
+        float bottom = pelvis.y;
+        const float skullCap =
+            std::max(1.5f, std::fabs(neck.y - head.y) * 0.9f);
+        if (player.syntheticBones)
+        {
+            // 合成胶囊（断点解密 / UDP 兜底）：脚点即胶囊底，不再额外向下加边距。
+            if (!finitePoint(leftFoot) || leftFoot.y <= pelvis.y)
+                return false;
+            top = head.y - skullCap;
+            bottom = leftFoot.y;
+        }
+        else if (finitePoint(leftFoot) && finitePoint(rightFoot) &&
+                 leftFoot.y > pelvis.y && rightFoot.y > pelvis.y)
+        {
+            // 真实骨骼：脚骨在踝部，按小腿投影长度补一小段鞋底厚度。
+            const float footY = std::max(leftFoot.y, rightFoot.y);
+            const float legUnit = std::max(1.0f, footY - pelvis.y);
+            top = head.y - skullCap;
+            bottom = footY + std::min(6.0f, legUnit * 0.06f);
+        }
+        else
+        {
+            // 脚骨投影异常时的保守回退，仍以头骨为上限。
+            const float span = PlayerSpan(player, 1.4f);
+            if (!std::isfinite(span) || span <= 0.0f)
+                return false;
+            top = head.y - skullCap;
+            bottom = pelvis.y + span;
+        }
+
+        const float height = bottom - top;
+        if (!std::isfinite(height) || height < 2.0f)
+            return false;
+        const float centerX = (head.x + pelvis.x) * 0.5f;
+        const float width = std::max(height * widthRatio, 6.0f);
+        out.minimum = ImVec2(centerX - width * 0.5f, top);
+        out.maximum = ImVec2(centerX + width * 0.5f, bottom);
+        return finitePoint(out.minimum) && finitePoint(out.maximum);
     }
 
     void DrawInfo(ImDrawList *draw, const PlayerData &player)
@@ -1855,15 +2708,11 @@ namespace
         ImDrawList *draw,
         const PlayerData &player)
     {
-        float span = PlayerSpan(player, 1.4f);
-        float halfWidth = span * 0.65f;
-        const ImVec2 &feet = player.bones.screen[Pelvis];
-        ImVec2 minimum(
-            feet.x - halfWidth,
-            feet.y - span);
-        ImVec2 maximum(
-            minimum.x + halfWidth * 2.0f,
-            minimum.y + span * 2.0f);
+        PlayerBoxBounds bounds{};
+        if (!ComputePlayerBoxBounds(player, bounds))
+            return;
+        const ImVec2 minimum = bounds.minimum;
+        const ImVec2 maximum = bounds.maximum;
         ImVec2 topRight(maximum.x, minimum.y);
         ImVec2 bottomLeft(minimum.x, maximum.y);
         const float lineWidth = std::clamp(config.dfm_box_thickness, 1.0f, 4.0f);
@@ -1888,11 +2737,12 @@ namespace
 
         if (config.health_bar)
         {
-            float span = PlayerSpan(player, 1.3f);
-            float height = span * 2.0f;
-            const ImVec2 &feet = player.bones.screen[Pelvis];
-            float x = feet.x - span * 0.65f - 9.0f;
-            float y = feet.y - span;
+            PlayerBoxBounds bounds{};
+            if (!ComputePlayerBoxBounds(player, bounds))
+                return;
+            const float height = bounds.Height();
+            const float x = bounds.minimum.x - 9.0f;
+            const float y = bounds.minimum.y;
 
             draw->AddRectFilled(
                 ImVec2(x, y),
@@ -2006,7 +2856,7 @@ namespace
             draw->AddLine(
                 ImVec2(
                     abs_ScreenX * 0.5f,
-                    0.0f),
+                    kRayOriginY),
                 ImVec2(
                     player.bones.screen[Head].x,
                     player.bones.screen[Head].y - 100.0f),
@@ -2015,13 +2865,15 @@ namespace
 
         DrawInfo(draw, player);
 
-        if (player.udpPosition)
+        if (player.syntheticBones)
         {
-            // 无骨骼时以同一最终坐标的胶囊中心/头点统一画框、中心线与血条
+            // 无真实骨骼矩阵：头/脚锚点用于定框，站姿模板用于完整骨骼线。
             const ImVec2 &head = player.bones.screen[Head];
             const ImVec2 &feet = player.bones.screen[LeftFoot];
             draw->AddCircleFilled(head, 3.5f, player.color);
             draw->AddCircleFilled(feet, 2.5f, player.color);
+            if (config.bone && !player.down)
+                DrawSkeleton(draw, player);
             if (config.box && !player.down)
                 DrawBox(draw, player);
         }
@@ -2479,6 +3331,10 @@ namespace DFMPlayerEsp
 
     void Draw(ImDrawList *draw)
     {
+        // v60: 统计按帧清零。v59 只在 GetFrame 成功后才清 g_espStats，Frame 失败
+        // （GWorld 未定位等）时 loop 心跳打印的还是上一帧的 actors/drawn/screen，
+        // 看起来像“还在绘制”，实际屏幕已空。清零后心跳如实反映本帧没画。
+        g_espStats = {};
         g_coordinateDiagnostics = {};
         g_coordinateDiagnostics.frame = ++g_coordinateFrame;
         if (!draw)
@@ -2544,17 +3400,29 @@ namespace DFMPlayerEsp
         if (drawBigMap)
             DrawBigMapLocal(draw, frame, bigMapInfo);
 
-        // v11：PreparePlayer 内部有多次驱动读，全量 Actor 下每帧重跑会拖死帧率。
-        // 静态属性列表缓存 1 秒，位置/骨骼仍每帧刷新。
+        // v74：旧缓存每到整秒就在渲染帧里同步 PreparePlayer 全部 Actor（名称/队伍/装备
+        // 多次驱动读），Actor 60~80 时形成周期性单帧尖峰，表现为"每隔一下卡一下"。
+        // 改为双缓冲增量刷新：后台 staging 每帧只处理 kPreparePerFrame 个 Actor，全部完成
+        // 后一次性 swap；刷新期间继续使用旧缓存，位置/骨骼仍逐帧读取。
         static std::vector<PlayerData> s_preparedPlayers;
+        static std::vector<PlayerData> s_preparedStaging;
+        // v78: actors 由每帧扫描重建，顺序/成员会在刷新途中变化；增量刷新必须针对
+        // 开始时拍下的稳定快照迭代，否则按下标推进可能跳过刚移动位置的角色（近身敌人漏绘）。
+        static std::vector<ActorRecord> s_prepareSnapshot;
+        static size_t s_prepareCursor = 0;
+        static bool s_prepareInProgress = false;
         static long long s_preparedStamp = -1;
         static uintptr_t s_preparedWorld = 0;
         const long long prepareNow =
             static_cast<long long>(std::time(nullptr));
-        if (prepareNow != s_preparedStamp || frame.world != s_preparedWorld)
+        if (frame.world != s_preparedWorld)
         {
-            s_preparedStamp = prepareNow;
+            // 切图/新对局只发生一次，直接同步建立首份缓存。
             s_preparedWorld = frame.world;
+            s_preparedStamp = prepareNow;
+            s_prepareInProgress = false;
+            s_prepareCursor = 0;
+            s_preparedStaging.clear();
             s_preparedPlayers.clear();
             s_preparedPlayers.reserve(actors.size());
             for (const ActorRecord &record : actors)
@@ -2564,9 +3432,62 @@ namespace DFMPlayerEsp
                     s_preparedPlayers.push_back(std::move(player));
             }
         }
+        else
+        {
+            if (!s_prepareInProgress && prepareNow != s_preparedStamp)
+            {
+                s_prepareInProgress = true;
+                s_prepareCursor = 0;
+                s_prepareSnapshot = actors;
+                s_preparedStaging.clear();
+                s_preparedStaging.reserve(s_prepareSnapshot.size());
+                s_preparedStamp = prepareNow;
+            }
+            if (s_prepareInProgress)
+            {
+                constexpr size_t kPreparePerFrame = 4;
+                const size_t target =
+                    std::min(s_prepareSnapshot.size(), s_prepareCursor + kPreparePerFrame);
+                for (; s_prepareCursor < target; ++s_prepareCursor)
+                {
+                    PlayerData player{};
+                    if (PreparePlayer(s_prepareSnapshot[s_prepareCursor], frame, player))
+                        s_preparedStaging.push_back(std::move(player));
+                }
+                if (s_prepareCursor >= s_prepareSnapshot.size())
+                {
+                    s_preparedPlayers.swap(s_preparedStaging);
+                    s_preparedStaging.clear();
+                    s_prepareSnapshot.clear();
+                    s_prepareInProgress = false;
+                    s_prepareCursor = 0;
+                }
+            }
+        }
         g_espStats.preparedPlayers =
             static_cast<int>(s_preparedPlayers.size());
         std::vector<PlayerData> &players = s_preparedPlayers;
+
+        // v67: 缓存最多 1 秒；若角色在这 1 秒内死亡/变成盒子，这里每帧复检并立即停画。
+        players.erase(
+            std::remove_if(players.begin(), players.end(), [&](PlayerData &p) {
+                // v80: DeathState 位在本赛季对活人也会置 1，不能作为每帧淘汰依据；
+                // 仅用 HealthComponent.CurrentHealth<=0 判定。
+                const uintptr_t hm = driver->read<uintptr_t>(p.actor + Offset::Actor::HealthMgrComponent);
+                const uintptr_t hb = IsPointer(hm)
+                    ? driver->read<uintptr_t>(hm + Offset::HealthComponent::HealthBase) : 0;
+                if (IsPointer(hb))
+                {
+                    const float cur = driver->read<float>(hb + Offset::HealthComponent::CurrentHealth);
+                    if (std::isfinite(cur) && cur <= 0.0f)
+                    {
+                        p.down = true;
+                        return true;
+                    }
+                }
+                return false;
+            }),
+            players.end());
 
         for (PlayerData &player : players)
         {
@@ -2580,6 +3501,18 @@ namespace DFMPlayerEsp
                     transformResult))
             {
                 ++g_espStats.transformFailure;
+                static std::unordered_map<uintptr_t, long long> s_tfFailLog;
+                const long long sec = static_cast<long long>(std::time(nullptr));
+                auto fit = s_tfFailLog.find(player.actor);
+                if (fit == s_tfFailLog.end() || fit->second != sec)
+                {
+                    s_tfFailLog[player.actor] = sec;
+                    EMU_LOGI("player-tf-fail: actor=0x%llX mesh=0x%llX isBot=%d udp=%d team=%d name=%s",
+                             static_cast<unsigned long long>(player.actor),
+                             static_cast<unsigned long long>(player.mesh),
+                             player.isBot ? 1 : 0, player.udpPosition ? 1 : 0,
+                             player.team, player.name.c_str());
+                }
                 continue;
             }
             ++g_espStats.transformSuccess;
@@ -2626,6 +3559,18 @@ namespace DFMPlayerEsp
             }
             else
             {
+                static std::unordered_map<uintptr_t, long long> s_finishFailLog;
+                const long long sec = static_cast<long long>(std::time(nullptr));
+                auto fit = s_finishFailLog.find(player.actor);
+                if (fit == s_finishFailLog.end() || fit->second != sec)
+                {
+                    s_finishFailLog[player.actor] = sec;
+                    EMU_LOGI("player-finish-fail: actor=0x%llX isBot=%d pos=(%.1f,%.1f,%.1f) name=%s",
+                             static_cast<unsigned long long>(player.actor),
+                             player.isBot ? 1 : 0,
+                             component.Translation.x, component.Translation.y, component.Translation.z,
+                             player.name.c_str());
+                }
                 ++g_espStats.boneFailure;
             }
         }
@@ -2844,6 +3789,19 @@ namespace DFMPlayerEsp
             DrawPlayerRecord(draw, player);
             if (IsPlayerOnScreen(player) || config.outofscreen)
                 ++g_espStats.drawnPlayers;
+        }
+
+        // v81: 屏内人数固定显示在顶部中央、所有射线起点的上方。
+        if (g_espStats.screenPlayers > 0)
+        {
+            char countText[32]{};
+            std::snprintf(countText, sizeof(countText), "人数: %d", g_espStats.screenPlayers);
+            DrawCenteredText(
+                draw,
+                ImVec2(static_cast<float>(abs_ScreenX) * 0.5f, kPlayerCountY),
+                countText,
+                kPlayerCountColor,
+                kPlayerCountFontSize);
         }
 
         DrawUdpRadarDots(draw, frame);

@@ -90,6 +90,10 @@ struct MappingInput
     bool allowLastGoodHold = true;
     float jumpThresholdCm = 100.0f;
     std::uint32_t holdMaxFrames = 12;
+    // v53: 速度门禁（0=关闭，旧行为不变）。按 120fps 把帧差换算成 cm/s。
+    // 单次位移超过 maxSpeedCmPerSec 判为疑似跳变；连续 reanchorFrames 帧彼此自洽才认可为重定位。
+    float maxSpeedCmPerSec = 0.0f;
+    std::uint32_t reanchorFrames = 0;
     int sourcePriorityMode = 0; // 0=QingQingliyuan默认, 1=Mesh/Root优先, 2=仅RepMovement, 3=仅解释器
     bool enableCoordLog = true;
     bool udpEnabled = false;
@@ -109,6 +113,18 @@ struct MappingResult
     bool heldLastGood = false;
     float reference_error = 0.0f;
     std::uint32_t reference_age = 0;
+};
+
+// v54: 外部解密直通结果（断点解密 / 外部模拟）的速度门禁策略。
+// RecordExternalResult 返回 MappingResult，疑似跳变时 valid=true / heldLastGood=true，
+// 调用方必须使用 mapped.position，而不是原始候选值。
+struct ExternalGatePolicy
+{
+    bool allowJumpSuppression = false;
+    bool allowLastGoodHold = true;
+    float maxSpeedCmPerSec = 0.0f;
+    std::uint32_t reanchorFrames = 0;
+    std::uint32_t holdMaxFrames = 12;
 };
 
 struct MappingDiagnostics
@@ -182,16 +198,18 @@ public:
 
     MappingResult Resolve(const MappingInput &input);
 
-    // 断点解密 / 外部模拟解密直通结果：校验范围有效后记录来源与统计。
-    bool RecordExternalResult(std::uintptr_t actor,
-                              std::uintptr_t root,
-                              std::uintptr_t mesh,
-                              CoordinateSource source,
-                              const Vec3 &position,
-                              std::uint64_t frameIndex,
-                              std::uint64_t sessionId,
-                              int regionCode,
-                              bool enableCoordLog);
+    // 断点解密 / 外部模拟解密直通结果：范围校验 + v54 速度门禁后记录来源与统计。
+    // 返回的 MappingResult.position 才是最终绘制坐标（疑似跳变时为上一有效坐标）。
+    MappingResult RecordExternalResult(std::uintptr_t actor,
+                                       std::uintptr_t root,
+                                       std::uintptr_t mesh,
+                                       CoordinateSource source,
+                                       const Vec3 &position,
+                                       std::uint64_t frameIndex,
+                                       std::uint64_t sessionId,
+                                       int regionCode,
+                                       bool enableCoordLog,
+                                       const ExternalGatePolicy &gate = {});
 
     void Reset();
     MappingDiagnostics GetDiagnostics() const;

@@ -141,6 +141,9 @@ struct HitDecoded
     uint32_t tag = 0;
     float vec3_a[3] = {0.0f, 0.0f, 0.0f};
     float vec3_b[3] = {0.0f, 0.0f, 0.0f};
+    // v49 诊断：该记录在断点表里的来源对象（命中瞬间 x0）与写入时使用的键偏移。
+    uint64_t src_base = 0;
+    uint32_t src_store_off = 0;
 };
 
 // 0xc2c1d4 的哈希槽公式
@@ -199,6 +202,8 @@ struct CoordTableMatch
     bool stale = false;
     uint64_t seq = 0;
     uint64_t age_ms = 0;
+    uint64_t src_base = 0;
+    uint32_t store_off = 0;
 };
 
 // 将解码后的命中写入坐标哈希表（供驱动断点回调及离线/非驱动路径复用）。
@@ -272,6 +277,11 @@ struct SampleResult
     FEncHandler root_vec_handler{};
     FEncHandler mesh_handler{};
     char decision[32] = "reject";
+    // v49 诊断：断点表命中槽的来源（命中瞬间 x0 与写入偏移）
+    uint64_t matched_base = 0;
+    uint32_t matched_store_off = 0;
+    uint32_t matched_tag = 0;
+    uint64_t matched_age_ms = 0;
 };
 
 struct SampleStats

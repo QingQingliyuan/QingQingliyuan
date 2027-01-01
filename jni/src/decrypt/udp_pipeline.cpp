@@ -402,6 +402,34 @@ std::size_t Pipeline::TickUserspace(std::int32_t game_pid)
     stats_.capture_fd = -1;
     stats_.key_source = keys_.Source();
 
+    // v44: 用户态 AF_PACKET 后端每 ~5 s（600 tick @120fps）打一行状态，便于真机
+    // 无 UI 时定位 UDP 管线卡在哪一步（抓不到包 / 抓到非魔数包 / 缺 key / 解码失败）。
+    if (stats_.ticks % 600 == 0)
+    {
+        UDP_LOGI("UDP stats tick=%llu state=%s got=%zu port=%u bound=%d ifaces=%d read=%llu udp=%llu matched=%llu dropped=%llu mismatch=%llu seen=%llu magic=%llu decoded=%llu key=%s key_attempts=%llu key_cand=%llu strict=%llu relaxed=%llu errno=%d errmsg=%s",
+                 static_cast<unsigned long long>(stats_.ticks),
+                 StateName(stats_.state),
+                 got,
+                 static_cast<unsigned>(af.game_port),
+                 af.bound_port ? 1 : 0,
+                 af.interfaces,
+                 static_cast<unsigned long long>(af.read_packets),
+                 static_cast<unsigned long long>(af.udp_packets),
+                 static_cast<unsigned long long>(af.matched),
+                 static_cast<unsigned long long>(af.dropped),
+                 static_cast<unsigned long long>(af.port_mismatch),
+                 static_cast<unsigned long long>(stats_.packets_seen),
+                 static_cast<unsigned long long>(stats_.packets_magic),
+                 static_cast<unsigned long long>(stats_.decoded),
+                 KeySourceName(keys_.Source()),
+                 static_cast<unsigned long long>(stats_.key_attempts),
+                 static_cast<unsigned long long>(stats_.key_candidates),
+                 static_cast<unsigned long long>(stats_.chain_strict),
+                 static_cast<unsigned long long>(stats_.chain_relaxed),
+                 af.last_errno,
+                 stats_.last_error);
+    }
+
     if (got == 0)
     {
         if (!key_ready_)

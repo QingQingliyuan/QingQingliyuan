@@ -134,6 +134,22 @@ struct ActorHistory
     CoordinateSource lastSource = CoordinateSource::None;
     std::uint32_t suppressedStreak = 0;
     std::uint64_t lastSeenFrame = 0;
+    bool hasLogged = false;
+    CoordinateSource lastLoggedSource = CoordinateSource::None;
+    CoordinateStatus lastLoggedStatus = CoordinateStatus::Ok;
+    RejectReason lastLoggedReject = RejectReason::None;
+    std::uint64_t lastLogFrame = 0;
+    // v53 速度门禁：疑似跳变候选的连续自洽计数
+    std::uint32_t pendingJumpCount = 0;
+    Vec3 pendingJumpPos{};
+    std::uint64_t pendingJumpFrame = 0;
+    std::uint64_t pendingJumpStartFrame = 0;
+    // v54: 记录“上一次真正变化的原始采样”。重复读到的同一坐标不是新位移，
+    // 不能按 1 帧去算速度，否则低速平滑移动也会被误判为跳变。
+    bool hasLastRawSample = false;
+    Vec3 lastRawSamplePos{};
+    std::uint64_t lastRawSampleFrame = 0;
+    CoordinateSource lastRawSampleSource = CoordinateSource::None;
 };
 
 struct EngineStorage
@@ -146,6 +162,114 @@ struct EngineStorage
     RejectReason lastLoggedReject = RejectReason::None;
     std::uint64_t lastLogFrame = 0;
 };
+
+enum class GateVerdict
+{
+    Accept,
+    Hold,
+};
+
+// v54 速度门禁核心：按“原始采样变化”的实际帧间隔计算速度。
+// 重复读到的同一坐标只视为持续观测，不计为新位移；只有位移速度超过上限才进入疑似态。
+// 疑似态下必须连续自洽并保持 reanchorFrames 帧才重新锚定；期间若候选回到 lastGood 立即解除。
+GateVerdict EvaluateVelocityGate(ActorHistory &hist,
+                                 CoordinateSource source,
+                                 const Vec3 &position,
+                                 std::uint64_t frameIndex,
+                                 float maxSpeedCmPerSec,
+                                 std::uint32_t reanchorFrames,
+                                 float &outRefErr) noexcept
+{
+    outRefErr = hist.hasLastGood ? DistanceCm(position, hist.lastGoodPos) : 0.0f;
+    if (hist.hasLastRawSample && hist.lastRawSampleSource != source)
+    {
+        hist.hasLastRawSample = false;
+        hist.pendingJumpCount = 0;
+        hist.pendingJumpStartFrame = 0;
+    }
+
+    const bool hadRaw = hist.hasLastRawSample;
+    const bool newSample =
+        !hadRaw || DistanceCm(position, hist.lastRawSamplePos) > 0.05f;
+    std::uint64_t sampleDtFrames = 1;
+    if (newSample)
+    {
+        if (hadRaw && frameIndex > hist.lastRawSampleFrame)
+            sampleDtFrames = frameIndex - hist.lastRawSampleFrame;
+        hist.lastRawSamplePos = position;
+        hist.lastRawSampleFrame = frameIndex;
+        hist.hasLastRawSample = true;
+        hist.lastRawSampleSource = source;
+    }
+
+    const std::uint32_t need = reanchorFrames > 0 ? reanchorFrames : 24;
+    const double maxSpeed = static_cast<double>(maxSpeedCmPerSec);
+
+    if (hist.pendingJumpCount > 0)
+    {
+        if (!newSample)
+        {
+            // 同一疑似坐标持续出现：按保持时间决定是否认可为真实重定位。
+            if (frameIndex > hist.pendingJumpStartFrame &&
+                frameIndex - hist.pendingJumpStartFrame >= need)
+            {
+                hist.pendingJumpCount = 0;
+                return GateVerdict::Accept;
+            }
+            return GateVerdict::Hold;
+        }
+
+        // 回到上一有效坐标：立即解除疑似态。
+        if (hist.hasLastGood &&
+            DistanceCm(position, hist.lastGoodPos) <= 0.05f)
+        {
+            hist.pendingJumpCount = 0;
+            outRefErr = 0.0f;
+            return GateVerdict::Accept;
+        }
+
+        const std::uint64_t pdtFrames =
+            frameIndex > hist.pendingJumpFrame ? frameIndex - hist.pendingJumpFrame : 1;
+        const double pspeed =
+            static_cast<double>(DistanceCm(position, hist.pendingJumpPos)) /
+            (static_cast<double>(pdtFrames) / 120.0);
+        if (pspeed <= maxSpeed * 1.5)
+        {
+            ++hist.pendingJumpCount;
+            // 连续自洽的新采样：保持原始起始帧，累计保持时间
+        }
+        else
+        {
+            // 在多个远距离假值之间来回跳：重新开始计时
+            hist.pendingJumpCount = 1;
+            hist.pendingJumpStartFrame = frameIndex;
+        }
+        hist.pendingJumpPos = position;
+        hist.pendingJumpFrame = frameIndex;
+        if (frameIndex > hist.pendingJumpStartFrame &&
+            frameIndex - hist.pendingJumpStartFrame >= need)
+        {
+            hist.pendingJumpCount = 0;
+            return GateVerdict::Accept;
+        }
+        return GateVerdict::Hold;
+    }
+
+    if (!newSample || !hist.hasLastGood)
+        return GateVerdict::Accept;
+
+    const double speedCmPerSec =
+        static_cast<double>(DistanceCm(position, hist.lastGoodPos)) /
+        (static_cast<double>(sampleDtFrames) / 120.0);
+    if (speedCmPerSec <= maxSpeed)
+        return GateVerdict::Accept;
+
+    hist.pendingJumpCount = 1;
+    hist.pendingJumpPos = position;
+    hist.pendingJumpStartFrame = frameIndex;
+    hist.pendingJumpFrame = frameIndex;
+    return GateVerdict::Hold;
+}
 
 void FormatAndMaybeLog(EngineStorage &st,
                        std::uintptr_t actor,
@@ -206,16 +330,72 @@ void FormatAndMaybeLog(EngineStorage &st,
     if (!enableCoordLog)
         return;
 
-    const bool changed =
-        res.source != st.lastLoggedSource ||
-        res.status != st.lastLoggedStatus ||
-        res.rejectReason != st.lastLoggedReject;
-    const bool periodic =
-        st.lastLogFrame == 0 ||
-        (st.diag.frameIndex > st.lastLogFrame &&
-         st.diag.frameIndex - st.lastLogFrame >= 120);
-    if (!changed && !periodic)
-        return;
+    bool changed = false;
+    bool periodic = false;
+    if (actor != 0)
+    {
+        if (st.history.size() > 512 && st.history.find(actor) == st.history.end())
+        {
+            for (auto it = st.history.begin(); it != st.history.end();)
+            {
+                if (st.diag.frameIndex > it->second.lastSeenFrame &&
+                    st.diag.frameIndex - it->second.lastSeenFrame > 120)
+                {
+                    it = st.history.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+        }
+        if (st.history.size() < 1024 || st.history.find(actor) != st.history.end())
+        {
+            ActorHistory &logHist = st.history[actor];
+            logHist.lastSeenFrame = st.diag.frameIndex;
+            changed = !logHist.hasLogged ||
+                      res.source != logHist.lastLoggedSource ||
+                      res.status != logHist.lastLoggedStatus ||
+                      res.rejectReason != logHist.lastLoggedReject;
+            const std::uint64_t periodicInterval = res.valid ? 120ULL : 600ULL;
+            periodic = logHist.lastLogFrame == 0 ||
+                       (st.diag.frameIndex > logHist.lastLogFrame &&
+                        st.diag.frameIndex - logHist.lastLogFrame >= periodicInterval);
+            if (!changed && !periodic)
+                return;
+            logHist.hasLogged = true;
+            logHist.lastLoggedSource = res.source;
+            logHist.lastLoggedStatus = res.status;
+            logHist.lastLoggedReject = res.rejectReason;
+            logHist.lastLogFrame = st.diag.frameIndex;
+        }
+        else
+        {
+            changed =
+                res.source != st.lastLoggedSource ||
+                res.status != st.lastLoggedStatus ||
+                res.rejectReason != st.lastLoggedReject;
+            periodic =
+                st.lastLogFrame == 0 ||
+                (st.diag.frameIndex > st.lastLogFrame &&
+                 st.diag.frameIndex - st.lastLogFrame >= 120);
+            if (!changed && !periodic)
+                return;
+        }
+    }
+    else
+    {
+        changed =
+            res.source != st.lastLoggedSource ||
+            res.status != st.lastLoggedStatus ||
+            res.rejectReason != st.lastLoggedReject;
+        periodic =
+            st.lastLogFrame == 0 ||
+            (st.diag.frameIndex > st.lastLogFrame &&
+             st.diag.frameIndex - st.lastLogFrame >= 120);
+        if (!changed && !periodic)
+            return;
+    }
 
     st.lastLoggedSource = res.source;
     st.lastLoggedStatus = res.status;
@@ -483,7 +663,15 @@ MappingResult MappingEngine::Resolve(const MappingInput &input)
     hist.lastSeenFrame = input.frameIndex;
 
     const float thresholdCm = std::max(10.0f, input.jumpThresholdCm);
-    const std::uint32_t maxHold = std::max<std::uint32_t>(1, input.holdMaxFrames);
+    std::uint32_t maxHold = std::max<std::uint32_t>(1, input.holdMaxFrames);
+    if (input.allowJumpSuppression && input.maxSpeedCmPerSec > 0.0f)
+    {
+        // 速度门禁的疑似态至少要覆盖 reanchor 窗口，否则 hold 先过期会把
+        // “保持上一有效坐标”变成短暂有效后直接丢目标。
+        const std::uint32_t reanchorNeed =
+            input.reanchorFrames > 0 ? input.reanchorFrames : 24;
+        maxHold = std::max(maxHold, reanchorNeed + 2);
+    }
     const bool holdWindowOk =
         hist.hasLastGood &&
         input.frameIndex >= hist.lastGoodFrame &&
@@ -578,8 +766,33 @@ MappingResult MappingEngine::Resolve(const MappingInput &input)
             continue;
         }
 
-        // 100cm 跳变抑制：在 hold 窗口内，跳变超限的候选必须被拒绝，不得输出该候选
-        if (input.allowJumpSuppression && holdWindowOk)
+        // v54 速度门禁：按原始采样变化的实际帧间隔换算 cm/s。重复读到的同一坐标
+        // 不计为新位移；超过上限才进入疑似态，回退 LastGoodHold，保持 reanchorFrames
+        // 帧且轨迹自洽才重新锚定。
+        if (input.allowJumpSuppression && input.maxSpeedCmPerSec > 0.0f &&
+            hist.hasLastGood && IsReasonableCoordinate(hist.lastGoodPos))
+        {
+            float gateErr = 0.0f;
+            const GateVerdict verdict = EvaluateVelocityGate(
+                hist, slotSource, adjustedPos, input.frameIndex,
+                input.maxSpeedCmPerSec, input.reanchorFrames, gateErr);
+            if (verdict == GateVerdict::Hold)
+            {
+                RecordRejectCounter(st, RejectReason::Jump);
+                hadJumpRejection = true;
+                if (firstRejectReason == RejectReason::None ||
+                    firstRejectReason != RejectReason::Jump)
+                {
+                    firstRejectReason = RejectReason::Jump;
+                    firstRejectedCandidate = rawPos;
+                    firstRejectedJumpCm = gateErr;
+                }
+                continue;
+            }
+            pickedJumpCm = gateErr;
+        }
+        // 旧版逐帧 cm 门限：未启用速度门禁时保持原行为
+        else if (input.allowJumpSuppression && holdWindowOk)
         {
             const float jumpCm = DistanceCm(adjustedPos, hist.lastGoodPos);
             if (jumpCm > thresholdCm)
@@ -616,6 +829,7 @@ MappingResult MappingEngine::Resolve(const MappingInput &input)
         hist.lastGoodFrame = input.frameIndex;
         hist.lastSource = pickedSource;
         hist.suppressedStreak = 0;
+        hist.pendingJumpCount = 0;
 
         result.valid = true;
         result.position = pickedPos;
@@ -724,15 +938,16 @@ MappingResult MappingEngine::Resolve(const MappingInput &input)
     return result;
 }
 
-bool MappingEngine::RecordExternalResult(std::uintptr_t actor,
-                                         std::uintptr_t root,
-                                         std::uintptr_t mesh,
-                                         CoordinateSource source,
-                                         const Vec3 &position,
-                                         std::uint64_t frameIndex,
-                                         std::uint64_t sessionId,
-                                         int regionCode,
-                                         bool enableCoordLog)
+MappingResult MappingEngine::RecordExternalResult(std::uintptr_t actor,
+                                                   std::uintptr_t root,
+                                                   std::uintptr_t mesh,
+                                                   CoordinateSource source,
+                                                   const Vec3 &position,
+                                                   std::uint64_t frameIndex,
+                                                   std::uint64_t sessionId,
+                                                   int regionCode,
+                                                   bool enableCoordLog,
+                                                   const ExternalGatePolicy &gate)
 {
     EngineStorage &st = impl_->storage;
     std::lock_guard<std::mutex> lock(st.mutex);
@@ -750,6 +965,7 @@ bool MappingEngine::RecordExternalResult(std::uintptr_t actor,
         st.diag.lastStatus = CoordinateStatus::EntryReturnedUnavailable;
         st.diag.lastRejectReason = rej;
         st.diag.lastCandidate = position;
+        st.diag.lastOutput = Vec3{0.0f, 0.0f, 0.0f};
 
         MappingResult badRes{};
         badRes.valid = false;
@@ -758,17 +974,96 @@ bool MappingEngine::RecordExternalResult(std::uintptr_t actor,
         badRes.status = CoordinateStatus::EntryReturnedUnavailable;
         badRes.rejectReason = rej;
         FormatAndMaybeLog(st, actor, root, mesh, badRes, regionCode, enableCoordLog);
-        return false;
+        return badRes;
     }
 
     ActorHistory &hist = st.history[actor];
-    const float refErr = hist.hasLastGood ? DistanceCm(position, hist.lastGoodPos) : 0.0f;
+    hist.lastSeenFrame = frameIndex;
+
+    // v54 速度门禁（外部直通路径）：断点解密结果此前绕过 MappingEngine::Resolve，
+    // 导致 v53 的门禁只作用于 Mesh/Root 候选，Breakpoint 大跳变仍以 reject=none 放行。
+    // 这里复用同一采样感知门禁：重复帧不算新位移，疑似跳变先回退上一有效坐标，
+    // 只有连续保持 reanchorFrames 帧且轨迹自洽才重新锚定。
+    const bool gateActive =
+        gate.allowJumpSuppression &&
+        gate.maxSpeedCmPerSec > 0.0f &&
+        hist.hasLastGood &&
+        IsReasonableCoordinate(hist.lastGoodPos);
+    float refErr = hist.hasLastGood ? DistanceCm(position, hist.lastGoodPos) : 0.0f;
+    bool jumpRejected = false;
+    if (gateActive)
+    {
+        const GateVerdict verdict = EvaluateVelocityGate(
+            hist, source, position, frameIndex,
+            gate.maxSpeedCmPerSec, gate.reanchorFrames, refErr);
+        jumpRejected = verdict == GateVerdict::Hold;
+    }
+
+    if (jumpRejected)
+    {
+        std::uint32_t maxHold = std::max<std::uint32_t>(1, gate.holdMaxFrames);
+        if (gate.reanchorFrames > 0)
+            maxHold = std::max(maxHold, gate.reanchorFrames + 2);
+        const bool holdOk = gate.allowLastGoodHold &&
+                            frameIndex >= hist.lastGoodFrame &&
+                            (frameIndex - hist.lastGoodFrame) <= maxHold;
+        RecordRejectCounter(st, RejectReason::Jump);
+        if (holdOk && IsReasonableCoordinate(hist.lastGoodPos))
+        {
+            ++hist.suppressedStreak;
+            MappingResult held{};
+            held.valid = true;
+            held.position = hist.lastGoodPos;
+            held.candidatePosition = position;
+            held.source = CoordinateSource::LastGoodHold;
+            held.status = CoordinateStatus::WindowUnchanged;
+            held.rejectReason = RejectReason::Jump;
+            held.jumpSuppressed = true;
+            held.heldLastGood = true;
+            held.reference_error = refErr;
+            held.reference_age = static_cast<std::uint32_t>(
+                frameIndex >= hist.lastGoodFrame ? frameIndex - hist.lastGoodFrame : 0);
+
+            ++st.diag.resolvedCount;
+            ++st.diag.totalValidCount;
+            ++st.diag.countLastGoodHold;
+            ++st.diag.totalLastGoodHold;
+            st.diag.currentSource = CoordinateSource::LastGoodHold;
+            st.diag.lastStatus = held.status;
+            st.diag.lastRejectReason = RejectReason::Jump;
+            st.diag.lastReferenceError = refErr;
+            st.diag.lastReferenceAge = held.reference_age;
+            st.diag.lastCandidate = position;
+            st.diag.lastOutput = held.position;
+            FormatAndMaybeLog(st, actor, root, mesh, held, regionCode, enableCoordLog);
+            return held;
+        }
+
+        ++st.diag.failedCount;
+        st.diag.lastStatus = CoordinateStatus::EntryReturnedUnavailable;
+        st.diag.lastRejectReason = RejectReason::Jump;
+        st.diag.lastCandidate = position;
+        st.diag.lastOutput = Vec3{0.0f, 0.0f, 0.0f};
+        st.diag.lastReferenceError = refErr;
+        st.diag.lastReferenceAge = 0;
+        MappingResult dropped{};
+        dropped.valid = false;
+        dropped.candidatePosition = position;
+        dropped.source = CoordinateSource::None;
+        dropped.status = CoordinateStatus::EntryReturnedUnavailable;
+        dropped.rejectReason = RejectReason::Jump;
+        dropped.jumpSuppressed = true;
+        dropped.reference_error = refErr;
+        FormatAndMaybeLog(st, actor, root, mesh, dropped, regionCode, enableCoordLog);
+        return dropped;
+    }
+
     hist.hasLastGood = true;
     hist.lastGoodPos = position;
     hist.lastGoodFrame = frameIndex;
-    hist.lastSeenFrame = frameIndex;
     hist.lastSource = source;
     hist.suppressedStreak = 0;
+    hist.pendingJumpCount = 0;
 
     MappingResult res{};
     res.valid = true;
@@ -795,7 +1090,7 @@ bool MappingEngine::RecordExternalResult(std::uintptr_t actor,
         ++st.diag.countEmu;
 
     FormatAndMaybeLog(st, actor, root, mesh, res, regionCode, enableCoordLog);
-    return true;
+    return res;
 }
 
 void MappingEngine::Reset()

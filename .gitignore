@@ -7,3 +7,4 @@ libs/arm64-v8a/QingQingliyuan.sh
 *.bak_*
 __pycache__/
 .DS_Store
+kpm/*.kpm

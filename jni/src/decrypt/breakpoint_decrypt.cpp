@@ -40,6 +40,8 @@ struct Slot
     float b[3] = {0.0f, 0.0f, 0.0f};
     uint64_t seq = 0;
     uint64_t ts_ms = 0;
+    uint64_t src_base = 0;   // v49 诊断：产生该槽的命中 x0
+    uint32_t store_off = 0;  // v49 诊断：写入该槽时用的偏移（key = src_base + store_off）
 };
 
 struct EntitySampleHistory
@@ -175,6 +177,7 @@ size_t g_ret_candidate_idx = 0;
 int32_t g_bp_tid = 0;
 char g_bp_tid_name[32] = "-";
 std::vector<ThreadCandidate> g_thread_candidates;
+std::unordered_map<int32_t, uint64_t> g_enospc_tids;
 size_t g_thread_idx = 0;
 uint64_t g_install_ms = 0;
 uint64_t g_start_ms = 0;
@@ -189,6 +192,7 @@ bool g_single_slot = false;
 int g_last_install_errno = 0;
 int g_enospc_retry_count = 0;
 int g_logged_single_slot_hits = 0;
+[[maybe_unused]] int g_logged_ret_dropped = 0;
 
 uint64_t g_total_hits = 0;
 uint64_t g_entry_hits = 0;
@@ -200,6 +204,13 @@ uint64_t g_last_init_try_ms = 0;
 uint64_t g_last_scan_try_ms = 0;
 [[maybe_unused]] uint64_t g_last_error_log_ms = 0;
 uint64_t g_last_stats_log_ms = 0;
+[[maybe_unused]] uint64_t g_ret_switch_ms = 0;
+[[maybe_unused]] uint64_t g_probe_ret_install_ms = 0;
+[[maybe_unused]] uint64_t g_last_entry_hit_ms = 0;
+[[maybe_unused]] uint64_t g_prev_total_entry = 0;
+[[maybe_unused]] uint64_t g_dyn_lr_pc = 0;
+[[maybe_unused]] std::vector<uint64_t> g_dyn_lr_candidates;
+[[maybe_unused]] size_t g_dyn_lr_idx = 0;
 int g_logged_entry_hits = 0;
 int g_logged_ret_hits = 0;
 int g_logged_probe_hits = 0;
@@ -207,8 +218,55 @@ int g_logged_lookup_hits = 0;
 int g_logged_raw_hits = 0;
 char g_last_error[160] = "-";
 
+// ---- v48 / A 方案：断点解密3（明文向量） ----
+// libUE4+0x10451B58 是函数入口第一条指令 `ldr q0, [x1]`（前置 8 个 nop 对齐）：
+//   x0 = 目标组件（本函数随后按 libUE4+0x200beb68 的 mode 与 [x0+0x174] handler 决定明文直写/解密分支；
+//        明文路径为 str d0,[x0,#0x168] / add x8,x0,#0x170 / st1 {v0.s}[2],[x8]），
+//   x1 = 源 FVector 指针（入口瞬间已是明文，读 [x1] 三个 float 即可）。
+// 指令字静态已核：3dc00020(ldr q0,[x1]) b007e368 4e1c1fe0 396da108 7100091f 36000282。
+constexpr uint64_t kVecBpEntryOff = 0x10451E40ULL;
+constexpr uint32_t kVecBpEntryInsn = 0x17FFFFB8U; // v52: b 0x10451d20?decryptFn ???????Q0=??????
+constexpr uint64_t kVecBpStackOff = 0xE0ULL;       // 命中瞬间栈上明文 FVector 交叉校验点
+constexpr uint64_t kVecBpVecOff = 0x168ULL;        // 目标组件明文向量落点
+constexpr uint64_t kVecBpHandlerOff = 0x174ULL;    // 目标组件 handler Index
+uint64_t g_vec_handle = 0;
+uint64_t g_vec_pc = 0;
+uint64_t g_vec_hits = 0;
+uint64_t g_vec_from_x1 = 0;
+uint64_t g_vec_from_sp = 0;
+uint64_t g_vec_dropped = 0;
+int g_logged_vec_hits = 0;
+
+// v61: 明文向量采集的多线程扩展句柄。
+// 原实现只把执行断点挂在单个 GameThread 上；真机实测该线程对真人角色的 getter 命中
+// 会成段停顿（entry 计数 20s+ 不增长），期间断点表只剩旧值 -> 保证/过期 -> 真人框
+// 不跟人甚至不绘制。这里把空闲的硬件断点同时挂到最可能读取组件变换的线程上，
+// 所有句柄在 Tick 里统一轮询，命中统一走 ProcessVecHit 入同一张表。
+struct VecExtraHandle
+{
+    uint64_t handle = 0;
+    int32_t tid = 0;
+    char name[32] = "-";
+};
+std::vector<VecExtraHandle> g_vec_extras;
+// v65: mode3 主断点固定到 GameThread（真机唯一有 TF 命中的线程是 tid=16952）。
+// 旧逻辑 8s 零命中就按候选表轮换：开局/加载期 getter 不执行便被轮换走，要 32×8s 才转回
+// GameThread，期间 entry=0、B=0，真人框拿不到断点锚点。
+int32_t g_vec_pin_tid = 0;
+int g_vec_pin_fails = 0;
+
+struct PendingEntry
+{
+    uint64_t handler = 0;
+    uint64_t lr = 0;
+    uint64_t sp = 0; // v51: 入口时的 SP，用于 RET 命中时精确配对（替代 FIFO 误配）
+};
+
+uint64_t g_ret_sp_matched = 0;
+uint64_t g_ret_sp_missed = 0;
+
 std::mutex g_pending_mu;
-std::unordered_map<uint64_t, std::deque<uint64_t>> g_pending_by_tid;
+std::unordered_map<uint64_t, std::deque<PendingEntry>> g_pending_by_tid;
 
 uint64_t NowMs() noexcept
 {
@@ -232,7 +290,7 @@ bool IsMode2() noexcept
 
 [[maybe_unused]] const char *LogTag() noexcept
 {
-    return IsMode2() ? "bp2" : "bpdecrypt";
+    return IsMode2() ? "bp2" : (g_active_mode == 3 ? "vecbp" : "bpdecrypt");
 }
 
 void SetError(const char *msg)
@@ -327,63 +385,82 @@ void BuildThreadCandidates(int32_t pid)
     leader.priority = 10;
     leader.cpu_ticks = ReadThreadCpuTicks(pid, pid);
 
-    char taskDir[64]{};
-    std::snprintf(taskDir, sizeof(taskDir), "/proc/%d/task", pid);
-    DIR *dir = ::opendir(taskDir);
-    if (!dir)
+    const uint64_t now = NowMs();
+    for (auto it = g_enospc_tids.begin(); it != g_enospc_tids.end();)
     {
-        g_thread_candidates.push_back(std::move(leader));
-        return;
+        if (now < it->second || (now - it->second) >= 120000ULL)
+            it = g_enospc_tids.erase(it);
+        else
+            ++it;
     }
 
-    std::vector<ThreadCandidate> extras;
-    while (dirent *entry = ::readdir(dir))
-    {
-        if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
-            continue;
-        const int32_t tid = static_cast<int32_t>(std::strtol(entry->d_name, nullptr, 10));
-        if (tid <= 0 || tid == pid)
-            continue;
-        char commPath[96]{};
-        std::snprintf(commPath, sizeof(commPath), "/proc/%d/task/%d/comm", pid, tid);
-        std::string comm = "tid";
-        if (FILE *f = std::fopen(commPath, "r"))
+    auto collectAll = [&](bool skipEnospc) {
+        std::vector<ThreadCandidate> extras;
+        if (!skipEnospc || g_enospc_tids.find(pid) == g_enospc_tids.end())
+            extras.push_back(leader);
+
+        char taskDir[64]{};
+        std::snprintf(taskDir, sizeof(taskDir), "/proc/%d/task", pid);
+        DIR *dir = ::opendir(taskDir);
+        if (!dir)
+            return extras;
+
+        while (dirent *entry = ::readdir(dir))
         {
-            char name[64]{};
-            const size_t n = std::fread(name, 1, sizeof(name) - 1, f);
-            std::fclose(f);
-            name[n] = '\0';
-            while (std::strlen(name) > 0 &&
-                   (name[std::strlen(name) - 1] == '\n' ||
-                    name[std::strlen(name) - 1] == '\r'))
+            if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
+                continue;
+            const int32_t tid = static_cast<int32_t>(std::strtol(entry->d_name, nullptr, 10));
+            if (tid <= 0 || tid == pid)
+                continue;
+            if (skipEnospc && g_enospc_tids.find(tid) != g_enospc_tids.end())
+                continue;
+            char commPath[96]{};
+            std::snprintf(commPath, sizeof(commPath), "/proc/%d/task/%d/comm", pid, tid);
+            std::string comm = "tid";
+            if (FILE *f = std::fopen(commPath, "r"))
             {
-                name[std::strlen(name) - 1] = '\0';
+                char name[64]{};
+                const size_t n = std::fread(name, 1, sizeof(name) - 1, f);
+                std::fclose(f);
+                name[n] = '\0';
+                while (std::strlen(name) > 0 &&
+                       (name[std::strlen(name) - 1] == '\n' ||
+                        name[std::strlen(name) - 1] == '\r'))
+                {
+                    name[std::strlen(name) - 1] = '\0';
+                }
+                if (name[0] != '\0')
+                    comm = name;
             }
-            if (name[0] != '\0')
-                comm = name;
+            int prio = 50;
+            if (comm.find("GameThread") != std::string::npos)
+                prio = 1;
+            else if (comm.find("RenderThread") != std::string::npos)
+                prio = 2;
+            else if (comm.find("RHIThread") != std::string::npos)
+                prio = 3;
+            else if (comm.find("TaskGraph") != std::string::npos)
+                prio = 4;
+            else if (comm.find("UE4") != std::string::npos || comm.find("Async") != std::string::npos)
+                prio = 5;
+
+            ThreadCandidate cand{};
+            cand.tid = tid;
+            cand.name = comm;
+            cand.priority = prio;
+            cand.cpu_ticks = ReadThreadCpuTicks(pid, tid);
+            extras.push_back(std::move(cand));
         }
-        int prio = 50;
-        if (comm.find("GameThread") != std::string::npos)
-            prio = 1;
-        else if (comm.find("RenderThread") != std::string::npos)
-            prio = 2;
-        else if (comm.find("RHIThread") != std::string::npos)
-            prio = 3;
-        else if (comm.find("TaskGraph") != std::string::npos)
-            prio = 4;
-        else if (comm.find("UE4") != std::string::npos || comm.find("Async") != std::string::npos)
-            prio = 5;
+        ::closedir(dir);
+        return extras;
+    };
 
-        ThreadCandidate cand{};
-        cand.tid = tid;
-        cand.name = comm;
-        cand.priority = prio;
-        cand.cpu_ticks = ReadThreadCpuTicks(pid, tid);
-        extras.push_back(std::move(cand));
+    std::vector<ThreadCandidate> extras = collectAll(true);
+    if (extras.empty())
+    {
+        g_enospc_tids.clear();
+        extras = collectAll(false);
     }
-    ::closedir(dir);
-
-    extras.push_back(std::move(leader));
 
     std::sort(extras.begin(), extras.end(), [](const ThreadCandidate &a, const ThreadCandidate &b) {
         if (a.priority != b.priority)
@@ -391,9 +468,51 @@ void BuildThreadCandidates(int32_t pid)
         return a.cpu_ticks > b.cpu_ticks;
     });
 
-    constexpr size_t kMaxCandidates = 11;
-    for (size_t i = 0; i < extras.size() && i < kMaxCandidates; ++i)
-        g_thread_candidates.push_back(std::move(extras[i]));
+    // v42（2026-12-31 真机实测）：旧逻辑按 priority 排序后直接截断 11 个候选。真机进程内
+    // 有 15 个名为 GameThread 的线程，priority=1 的它们把 11 个槽位全部占满，RenderThread /
+    // TaskGraph / MainThread-UE4(tgid) 永远进不了候选集；3 个硬件断点（decryptFn entry、
+    // ret 与 GetComponentTransform 热探针）在全部 GameThread 上轮换后仍是 entry=0/ret=0/
+    // probe=0，dmesg 的 bp_get_hit_count 也返回 hit_total_count:0。
+    // 改为按线程名分组轮取：第一轮每个名字（TaskGraphNP 0/1… 归并为同一前缀组）只取 CPU
+    // 最高的一个，第二轮扩展核心组（GameThread/TaskGraphNP 等，确保 TaskGraphNP 2..5 入选），
+    // 最后补位；同时跳过已知 ENOSPC 的线程。
+    auto groupKey = [](const std::string &comm) -> std::string {
+        const size_t sp = comm.find(' ');
+        return sp == std::string::npos ? comm : comm.substr(0, sp);
+    };
+    std::unordered_map<std::string, int> groupCount;
+    std::vector<ThreadCandidate> ordered;
+    std::vector<char> picked(extras.size(), 0);
+    auto tryTake = [&](size_t idx, int maxPerGroup) -> bool {
+        if (picked[idx])
+            return false;
+        const std::string key = groupKey(extras[idx].name);
+        int &count = groupCount[key];
+        if (count >= maxPerGroup)
+            return false;
+        ++count;
+        picked[idx] = 1;
+        ordered.push_back(extras[idx]);
+        return true;
+    };
+    constexpr size_t kMaxCandidates = 32;
+    for (int pass = 0; pass < 4 && ordered.size() < kMaxCandidates; ++pass)
+    {
+        const int limit = pass == 0 ? 1 : (pass == 1 ? 8 : (pass == 2 ? 12 : 1000));
+        for (size_t i = 0; i < extras.size(); ++i)
+        {
+            if (ordered.size() >= kMaxCandidates)
+                break;
+            // 低优先级（名字无匹配的杂线程）只在补位阶段才纳入，避免挤掉热线程。
+            if (pass < 3 && extras[i].priority >= 50)
+                continue;
+            if (pass == 1 && extras[i].priority > 4)
+                continue;
+            tryTake(i, limit);
+        }
+    }
+    for (ThreadCandidate &c : ordered)
+        g_thread_candidates.push_back(std::move(c));
 
     std::string summary;
     for (size_t i = 0; i < g_thread_candidates.size(); ++i)
@@ -408,6 +527,32 @@ void BuildThreadCandidates(int32_t pid)
     }
     EMU_LOGI("%s: thread candidates (%zu): %s",
              LogTag(), g_thread_candidates.size(), summary.c_str());
+}
+
+// v65: mode3 主断点线程选择——固定为候选表中 CPU 占用最高的 GameThread。
+bool PickVecPinnedCandidate(ThreadCandidate &out)
+{
+    if (g_thread_candidates.empty())
+        return false;
+    for (const ThreadCandidate &c : g_thread_candidates)
+    {
+        if (c.tid == g_vec_pin_tid && c.name.find("GameThread") != std::string::npos)
+        {
+            out = c;
+            return true;
+        }
+    }
+    for (const ThreadCandidate &c : g_thread_candidates)
+    {
+        if (c.name.find("GameThread") != std::string::npos)
+        {
+            g_vec_pin_tid = c.tid;
+            out = c;
+            return true;
+        }
+    }
+    g_vec_pin_tid = 0;
+    return false;
 }
 
 uint64_t ResolveHotProbeAddress()
@@ -536,6 +681,23 @@ bool ResolveCurrentDecryptFunction(uint64_t &entry, std::vector<uint64_t> &rets)
         return false;
     }
 
+    if (IsMode2() && g_base != 0)
+    {
+        constexpr uint64_t kKnownCallerRetOff = 0x1066B1B8ULL;
+        const uint64_t callerRet = (g_base + kKnownCallerRetOff) & kPtrMask;
+        uint32_t callInsn = 0;
+        if (callerRet > 4 && ReadTarget(callerRet - 4, &callInsn, sizeof(callInsn)))
+        {
+            const bool isBl = (callInsn & 0xFC000000U) == 0x94000000U;
+            const bool isBlr = (callInsn & 0xFFFFFC1FU) == 0xD63F0000U;
+            if ((isBl || isBlr) &&
+                std::find(rets.begin(), rets.end(), callerRet) == rets.end())
+            {
+                rets.push_back(callerRet);
+            }
+        }
+    }
+
     entry = fn;
     std::string retList;
     for (size_t i = 0; i < rets.size(); ++i)
@@ -563,6 +725,7 @@ void UninstallBreakpoints()
             g_handle_ret,
             g_handle_probe,
             g_handle_probe_ret,
+            g_vec_handle,
         };
         for (size_t i = 0; i < sizeof(handles) / sizeof(handles[0]); ++i)
         {
@@ -590,11 +753,27 @@ void UninstallBreakpoints()
                          g_bp_tid, g_bp_tid_name, err, std::strerror(err));
             }
         }
+        for (const VecExtraHandle &e : g_vec_extras)
+        {
+            if (e.handle == 0)
+                continue;
+            errno = 0;
+            if (!driver->twt_bp_uninst(e.handle))
+            {
+                const int err = errno;
+                EMU_LOGW("%s: vecbp: extra twt_bp_uninst(0x%llX) tid=%d(%s) failed errno=%d(%s)",
+                         LogTag(),
+                         static_cast<unsigned long long>(e.handle),
+                         e.tid, e.name, err, std::strerror(err));
+            }
+        }
     }
+    g_vec_extras.clear();
     g_handle_entry = 0;
     g_handle_ret = 0;
     g_handle_probe = 0;
     g_handle_probe_ret = 0;
+    g_vec_handle = 0;
     g_handle = 0;
     g_installed = false;
     g_single_slot = false;
@@ -605,6 +784,21 @@ void UninstallBreakpoints()
     g_total_hits = 0;
     g_pending = 0;
     g_logged_single_slot_hits = 0;
+    g_logged_ret_dropped = 0;
+    g_ret_switch_ms = 0;
+    g_probe_ret_install_ms = 0;
+    g_last_entry_hit_ms = 0;
+    g_prev_total_entry = 0;
+    g_dyn_lr_pc = 0;
+    g_dyn_lr_candidates.clear();
+    g_dyn_lr_idx = 0;
+    if (IsMode2())
+    {
+        g_probe_ret_pc = 0;
+        g_ret_candidate_idx = 0;
+        if (!g_ret_candidates.empty())
+            g_target_pc = g_ret_candidates[0];
+    }
     {
         std::lock_guard<std::mutex> lock(g_pending_mu);
         g_pending_by_tid.clear();
@@ -675,6 +869,8 @@ bool InstallBreakpointsForTid(int32_t targetTid, const char *tidName)
             g_installed = true;
             g_single_slot = true;
             g_install_ms = NowMs();
+            g_ret_switch_ms = g_install_ms;
+            g_last_entry_hit_ms = g_install_ms;
             g_install_fail_ms = 0;
             g_install_cooldown_ms = 0;
             g_last_install_errno = 0;
@@ -745,6 +941,8 @@ bool InstallBreakpointsForTid(int32_t targetTid, const char *tidName)
     g_installed = true;
     g_single_slot = false;
     g_install_ms = NowMs();
+    g_ret_switch_ms = g_install_ms;
+    g_last_entry_hit_ms = g_install_ms;
     g_install_fail_ms = 0;
     g_install_cooldown_ms = 0;
     g_enospc_retry_count = 0;
@@ -761,6 +959,212 @@ bool InstallBreakpointsForTid(int32_t targetTid, const char *tidName)
              static_cast<unsigned long long>(g_probe_pc),
              static_cast<unsigned long long>(g_handle_probe));
     return true;
+}
+
+// ---- v48 / A 方案：断点解密3（明文向量）运行时 ----
+// 只占一个 BRP 槽：挂 libUE4+0x10451B58，命中时入口寄存器 x0/x1/sp 即现场（无需配对 RET/Q0）。
+// v61: 在已安装的主句柄之外，再把同一个只读执行断点挂到 RenderThread（1 个）与
+// TaskGraphNP 工作线程（至多 3 个）。每个线程只用 1 个 brp；失败（如 ENOSPC）只记录并跳过，
+// 不影响主句柄。可用 brps=6，主 1 + 额外 4 = 5 个。
+void InstallVecExtraBreakpoints(int32_t primaryTid, uint64_t pc)
+{
+    g_vec_extras.clear();
+    if (driver == nullptr || g_thread_candidates.empty())
+        return;
+    int npCount = 0;
+    bool renderPicked = false;
+    constexpr size_t kMaxExtra = 4;
+    for (const ThreadCandidate &tc : g_thread_candidates)
+    {
+        if (g_vec_extras.size() >= kMaxExtra)
+            break;
+        if (tc.tid == primaryTid)
+            continue;
+        const bool isRender = tc.name.rfind("RenderThread", 0) == 0;
+        const bool isNP = tc.name.rfind("TaskGraphNP", 0) == 0;
+        if (!isRender && !isNP)
+            continue;
+        if ((isRender && renderPicked) || (isNP && npCount >= 3))
+            continue;
+        bool already = false;
+        for (const VecExtraHandle &e : g_vec_extras)
+        {
+            if (e.tid == tc.tid)
+                already = true;
+        }
+        if (already)
+            continue;
+        errno = 0;
+        const uint64_t eh = driver->twt_bp_inst(
+            tc.tid, pc, TWT_HW_BREAKPOINT_LEN_4, TWT_HW_BREAKPOINT_X, TWT_BP_FLAG_RECORD);
+        if (eh == 0)
+        {
+            EMU_LOGW("%s: vecbp: extra install tid=%d(%s) failed errno=%d(%s), skipped",
+                     LogTag(), tc.tid, tc.name.c_str(), errno, std::strerror(errno));
+            continue;
+        }
+        VecExtraHandle e{};
+        e.handle = eh;
+        e.tid = tc.tid;
+        std::snprintf(e.name, sizeof(e.name), "%s", tc.name.c_str());
+        g_vec_extras.push_back(e);
+        if (isRender)
+            renderPicked = true;
+        else
+            ++npCount;
+        EMU_LOGI("%s: vecbp: extra vector breakpoint tid=%d(%s) pc=0x%llX h=0x%llX",
+                 LogTag(), tc.tid, tc.name.c_str(),
+                 static_cast<unsigned long long>(pc),
+                 static_cast<unsigned long long>(eh));
+    }
+    std::string picked;
+    for (const VecExtraHandle &e : g_vec_extras)
+    {
+        char b[56]{};
+        std::snprintf(b, sizeof(b), "%s%d(%s)", picked.empty() ? "" : " ", e.tid, e.name);
+        picked += b;
+    }
+    EMU_LOGI("%s: vecbp: multi-thread capture armed primary=%d(%s) extras=%zu [%s]",
+             LogTag(), primaryTid, g_bp_tid_name, g_vec_extras.size(), picked.c_str());
+}
+
+bool InstallVecBreakpointForTid(int32_t targetTid, const char *tidName)
+{
+    UninstallBreakpoints();
+    g_bp_tid = targetTid;
+    g_last_install_errno = 0;
+    std::snprintf(g_bp_tid_name, sizeof(g_bp_tid_name), "%s", tidName ? tidName : "-");
+    if (g_base == 0 || driver == nullptr)
+    {
+        SetError("vecbp: libUE4 base 未知");
+        return false;
+    }
+    const uint64_t pc = g_base + kVecBpEntryOff;
+    uint32_t insn = 0;
+    if (!ReadTarget(pc, &insn, sizeof(insn)) || insn != kVecBpEntryInsn)
+    {
+        char msg[160]{};
+        std::snprintf(msg, sizeof(msg),
+                      "vecbp: 入口指令校验失败 @0x%llX insn=0x%08X 期望=0x%08X（libUE4 版本/偏移不符）",
+                      static_cast<unsigned long long>(pc), insn, kVecBpEntryInsn);
+        SetError(msg);
+        std::snprintf(g_phase, sizeof(g_phase), "入口指令不符");
+        EMU_LOGW("%s: %s tid=%d(%s)", LogTag(), msg, targetTid, g_bp_tid_name);
+        return false;
+    }
+    errno = 0;
+    const uint64_t h = driver->twt_bp_inst(
+        targetTid, pc, TWT_HW_BREAKPOINT_LEN_4, TWT_HW_BREAKPOINT_X,
+        TWT_BP_FLAG_RECORD);
+    const int herr = errno;
+    if (h == 0)
+    {
+        g_last_install_errno = herr;
+        char msg[160]{};
+        std::snprintf(msg, sizeof(msg),
+                      "vecbp: twt_bp_inst(0x%llX) 失败 tid=%d(%s) errno=%d(%s)",
+                      static_cast<unsigned long long>(pc), targetTid, g_bp_tid_name,
+                      herr, std::strerror(herr));
+        SetError(msg);
+        std::snprintf(g_phase, sizeof(g_phase), "安装失败(vec)");
+        EMU_LOGW("%s: %s", LogTag(), msg);
+        return false;
+    }
+    g_vec_handle = h;
+    g_vec_pc = pc;
+    g_vec_hits = 0;
+    g_vec_from_x1 = 0;
+    g_vec_from_sp = 0;
+    g_vec_dropped = 0;
+    g_logged_vec_hits = 0;
+    g_handle = h;
+    g_entry_pc = pc;
+    g_target_pc = 0;
+    g_installed = true;
+    g_single_slot = true;
+    g_install_ms = NowMs();
+    g_install_fail_ms = 0;
+    g_install_cooldown_ms = 0;
+    g_last_install_errno = 0;
+    g_enospc_retry_count = 0;
+    std::snprintf(g_phase, sizeof(g_phase), "轮询明文向量");
+    SetError("-");
+    EMU_LOGI("%s: vec breakpoint installed tid=%d(%s) pc=0x%llX(libUE4+0x%llX) insn=0x%08X h=0x%llX brps=%d slots=1",
+             LogTag(), g_bp_tid, g_bp_tid_name,
+             static_cast<unsigned long long>(pc),
+             static_cast<unsigned long long>(kVecBpEntryOff),
+             insn,
+             static_cast<unsigned long long>(h), g_num_brps);
+    InstallVecExtraBreakpoints(targetTid, pc);
+    return true;
+}
+
+// v52: FEncTransform ????????????
+// libUE4+0x10451C24 ? getter ?? [component+0x220] ? 16B ??? Q0??? x0=component+0x238
+// ?? decryptFn(handler, Q0)?Q0 ????/??????????????? libUE4+0x10451E40?
+// ???? 0x10451E40??? x20=component?root/mesh ??????Q0=???????????
+// ??? decryptFn ??/RET ???????component??????
+void ProcessVecHit(const twt_bp_hit_item &it, uint64_t expected_pc)
+{
+    (void)expected_pc;
+    const twt_bp_user_pt_regs &r = it.regs_info;
+    const uint64_t comp = r.regs[20] & kPtrMask;
+    const uint64_t pc = r.pc & kPtrMask;
+    ++g_vec_hits;
+
+    float q0v[3] = {0.0f, 0.0f, 0.0f};
+    std::memcpy(q0v, &r.vregs[0], sizeof(q0v));
+    const bool q0Ok = IsValidWorldCoord(q0v);
+    const bool compOk = IsValidUserPtr(comp);
+    uint16_t handlerIdx = 0;
+    const bool idxReadable = compOk && ReadTarget(comp + kCompTransformHandlerOff, &handlerIdx, sizeof(handlerIdx));
+
+    if (g_logged_vec_hits < 16)
+    {
+        ++g_logged_vec_hits;
+        EMU_LOGI("%s: TF hit#%llu tid=%llu pc=0x%llX comp=0x%llX idx=%s0x%04X Q0=(%.2f,%.2f,%.2f)[ok=%d]",
+                 LogTag(),
+                 static_cast<unsigned long long>(g_vec_hits),
+                 static_cast<unsigned long long>(it.task_id),
+                 static_cast<unsigned long long>(pc),
+                 static_cast<unsigned long long>(comp),
+                 idxReadable ? "" : "?", static_cast<unsigned>(handlerIdx),
+                 q0v[0], q0v[1], q0v[2], q0Ok ? 1 : 0);
+    }
+
+    if (!q0Ok || !compOk)
+    {
+        ++g_vec_dropped;
+        return;
+    }
+    ++g_vec_from_x1;
+
+    HitDecoded d{};
+    d.valid = true;
+    d.tag = idxReadable ? static_cast<uint32_t>(handlerIdx) : 0U;
+    std::memcpy(d.vec3_b, q0v, sizeof(q0v));
+    std::memcpy(d.vec3_a, q0v, sizeof(q0v));
+
+    // ?? component+0x238?root_tf_handler / mesh_tf_handler?? BuildCoordinateKeys ????
+    // ?? component+0x220 / +0x210 / component ???root_direct / mesh_direct??
+    const uint64_t storeOffsets[] = {
+        kCompTransformHandlerOff, // 0x238 handler
+        kCompTranslationOff,      // 0x220 translation
+        kCompTransformOff,        // 0x210 transform base
+        0ULL,                     // component ??
+    };
+    bool storedAny = false;
+    for (size_t i = 0; i < sizeof(storeOffsets) / sizeof(storeOffsets[0]); ++i)
+    {
+        HitDecoded one = d;
+        one.ptr = comp + storeOffsets[i];
+        one.src_base = comp;
+        one.src_store_off = static_cast<uint32_t>(storeOffsets[i]);
+        if (StoreHitRecordIn(GlobalSampleContext(), one, 0))
+            storedAny = true;
+    }
+    if (!storedAny)
+        ++g_vec_dropped;
 }
 
 void ProcessHit(const twt_bp_hit_item &it, uint64_t expected_pc)
@@ -782,14 +1186,14 @@ void ProcessHit(const twt_bp_hit_item &it, uint64_t expected_pc)
                      static_cast<unsigned long long>(r.regs[0]),
                      static_cast<unsigned long long>(r.regs[30]));
         }
-        if (g_probe_ret_pc != 0)
+        if (!IsMode2() && g_probe_ret_pc != 0)
         {
             const uint64_t handler = r.regs[0] & kPtrMask;
             if (IsValidUserPtr(handler))
             {
                 std::lock_guard<std::mutex> lock(g_pending_mu);
                 auto &q = g_pending_by_tid[it.task_id];
-                q.push_back(handler);
+                q.push_back(PendingEntry{handler, r.regs[30] & kPtrMask, r.sp});
                 if (q.size() > 4096)
                     q.pop_front();
             }
@@ -813,6 +1217,7 @@ void ProcessHit(const twt_bp_hit_item &it, uint64_t expected_pc)
     if (g_entry_pc != 0 && (expected_pc == g_entry_pc || addr == g_entry_pc || pc == g_entry_pc))
     {
         const uint64_t handler = r.regs[0] & kPtrMask; // x0 = FEncHandler*
+        const uint64_t lr = r.regs[30] & kPtrMask;
         if (g_single_slot || g_handle_ret == 0)
         {
             if (g_logged_single_slot_hits < 5)
@@ -823,12 +1228,31 @@ void ProcessHit(const twt_bp_hit_item &it, uint64_t expected_pc)
                          static_cast<unsigned long long>(it.task_id),
                          static_cast<unsigned long long>(addr),
                          static_cast<unsigned long long>(handler),
-                         static_cast<unsigned long long>(r.regs[30]));
+                         static_cast<unsigned long long>(lr));
             }
             return;
         }
         if (!IsValidUserPtr(handler))
             return;
+        if (!g_using_call_site && IsMode2() && IsValidUserPtr(lr) && (lr & 3ULL) == 0ULL)
+        {
+            g_dyn_lr_pc = lr;
+            if (g_dyn_lr_candidates.size() < 8 &&
+                std::find(g_dyn_lr_candidates.begin(), g_dyn_lr_candidates.end(), lr) == g_dyn_lr_candidates.end())
+            {
+                g_dyn_lr_candidates.push_back(lr);
+                EMU_LOGI("%s: recorded dynamic LR candidate #%zu addr=0x%llX (libUE4+0x%llX)",
+                         LogTag(),
+                         g_dyn_lr_candidates.size(),
+                         static_cast<unsigned long long>(lr),
+                         static_cast<unsigned long long>(g_base != 0 && lr >= g_base ? (lr - g_base) : 0));
+            }
+            if (g_ret_candidates.size() < 16 &&
+                std::find(g_ret_candidates.begin(), g_ret_candidates.end(), lr) == g_ret_candidates.end())
+            {
+                g_ret_candidates.push_back(lr);
+            }
+        }
         if (g_logged_entry_hits < 5)
         {
             ++g_logged_entry_hits;
@@ -836,19 +1260,25 @@ void ProcessHit(const twt_bp_hit_item &it, uint64_t expected_pc)
                      LogTag(),
                      static_cast<unsigned long long>(it.task_id),
                      static_cast<unsigned long long>(handler),
-                     static_cast<unsigned long long>(r.regs[30]));
+                     static_cast<unsigned long long>(lr));
         }
         std::lock_guard<std::mutex> lock(g_pending_mu);
         auto &q = g_pending_by_tid[it.task_id];
-        q.push_back(handler);
+        q.push_back(PendingEntry{handler, lr, r.sp});
         if (q.size() > 4096)
             q.pop_front();
         return;
     }
 
-    const bool isRet = (expected_pc == g_target_pc || expected_pc == g_probe_ret_pc ||
-                        addr == g_target_pc || addr == g_probe_ret_pc ||
-                        pc == g_target_pc || pc == g_probe_ret_pc);
+    const bool isProbeRet = (g_probe_ret_pc != 0 &&
+                             (expected_pc == g_probe_ret_pc ||
+                              addr == g_probe_ret_pc ||
+                              pc == g_probe_ret_pc));
+    const bool isStaticRet = (g_target_pc != 0 &&
+                              (expected_pc == g_target_pc ||
+                               addr == g_target_pc ||
+                               pc == g_target_pc));
+    const bool isRet = isProbeRet || isStaticRet;
     if (g_target_pc == 0 && g_probe_ret_pc == 0)
         return;
     if (!isRet)
@@ -864,9 +1294,66 @@ void ProcessHit(const twt_bp_hit_item &it, uint64_t expected_pc)
                 impl->dropped.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        handler = itq->second.front();
-        itq->second.pop_front();
-        if (itq->second.empty())
+        auto &q = itq->second;
+        if (IsMode2())
+        {
+            // v51: 用 SP 精确配对入口/返回（同一线程内，函数返回时 SP 应恢复到入口值）。
+            // 旧实现按 FIFO/首个 lr 取队首，而 decryptFn 的绝大多数调用并不经过被探测的
+            // RET 地址，队列里堆积的旧 entry 会导致 Q0 与 handler 张冠李戴（坐标乱跳）。
+            const uint64_t retSp = r.sp;
+            size_t matchIdx = q.size();
+            if (retSp != 0)
+            {
+                for (size_t i = q.size(); i-- > 0;)
+                {
+                    if (q[i].sp == retSp)
+                    {
+                        matchIdx = i;
+                        break;
+                    }
+                }
+            }
+            if (matchIdx < q.size())
+            {
+                handler = q[matchIdx].handler;
+                q.erase(q.begin() + static_cast<std::ptrdiff_t>(matchIdx));
+                ++g_ret_sp_matched;
+                if (g_ret_sp_matched == 1 || g_ret_sp_matched == 10 || g_ret_sp_matched == 100 || g_ret_sp_matched == 1000)
+                {
+                    EMU_LOGI("%s: sp-matched entry/ret #%llu tid=%llu handler=0x%llX sp=0x%llX pending_left=%zu",
+                             LogTag(),
+                             static_cast<unsigned long long>(g_ret_sp_matched),
+                             static_cast<unsigned long long>(it.task_id),
+                             static_cast<unsigned long long>(handler),
+                             static_cast<unsigned long long>(retSp),
+                             q.size());
+                }
+            }
+            else
+            {
+                ++g_ret_sp_missed;
+                if (g_ret_sp_missed <= 5)
+                    EMU_LOGI("%s: sp-match miss tid=%llu retSp=0x%llX pending=%zu src=%s (drop, no FIFO guess)",
+                             LogTag(),
+                             static_cast<unsigned long long>(it.task_id),
+                             static_cast<unsigned long long>(retSp),
+                             q.size(),
+                             isProbeRet ? "dynamic-lr" : "static-ret");
+                if (g_ret_sp_missed % 64 == 1)
+                    q.clear();
+                if (auto *impl = GlobalSampleContext().RawImpl())
+                    impl->dropped.fetch_add(1, std::memory_order_relaxed);
+                if (q.empty())
+                    g_pending_by_tid.erase(itq);
+                return;
+            }
+        }
+        else
+        {
+            handler = q.front().handler;
+            q.pop_front();
+        }
+        if (q.empty())
             g_pending_by_tid.erase(itq);
     }
 
@@ -879,6 +1366,17 @@ void ProcessHit(const twt_bp_hit_item &it, uint64_t expected_pc)
     std::memcpy(d.vec3_a, d.vec3_b, sizeof(d.vec3_a));
     if (!IsValidWorldCoord(d.vec3_b))
     {
+        if (g_logged_ret_dropped < 5)
+        {
+            ++g_logged_ret_dropped;
+            EMU_LOGI("%s: ret hit dropped(non-world-coord) tid=%llu src=%s handler=0x%llX tag=0x%08X Q0=(%.3f,%.3f,%.3f)",
+                     LogTag(),
+                     static_cast<unsigned long long>(it.task_id),
+                     isProbeRet ? (IsMode2() ? "dynamic-lr" : "call-site") : "static-ret",
+                     static_cast<unsigned long long>(handler),
+                     d.tag,
+                     d.vec3_b[0], d.vec3_b[1], d.vec3_b[2]);
+        }
         if (auto *impl = GlobalSampleContext().RawImpl())
             impl->dropped.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -889,7 +1387,7 @@ void ProcessHit(const twt_bp_hit_item &it, uint64_t expected_pc)
         ++g_logged_ret_hits;
         EMU_LOGI("%s: %s hit tid=%llu handler=0x%llX tag=0x%08X Q0=(%.3f,%.3f,%.3f)",
                  LogTag(),
-                 expected_pc == g_probe_ret_pc ? "call-site ret" : "decryptFn ret",
+                 isProbeRet ? (IsMode2() ? "dynamic-lr ret" : "call-site ret") : "decryptFn ret",
                  static_cast<unsigned long long>(it.task_id),
                  static_cast<unsigned long long>(handler),
                  d.tag,
@@ -935,6 +1433,8 @@ bool LookupSlotLocked(const SampleContext::Impl &ctx, uint64_t key, uint64_t now
         out.stale = (maxAgeMs > 0 && s.ts_ms > 0 && age > maxAgeMs);
         out.seq = s.seq;
         out.age_ms = age;
+        out.src_base = s.src_base;
+        out.store_off = s.store_off;
         return true;
     }
     return false;
@@ -1202,6 +1702,8 @@ bool StoreHitRecordIn(SampleContext &ctx, const HitDecoded &decoded, uint64_t ti
             std::memcpy(s.b, decoded.vec3_b, sizeof(s.b));
             s.seq = ++impl->seq;
             s.ts_ms = ts;
+            s.src_base = decoded.src_base;
+            s.store_off = decoded.src_store_off;
             impl->stored.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
@@ -1585,6 +2087,10 @@ bool SampleCoordinateIn(SampleContext &ctx, const SampleRequest &req, SampleResu
                 out.source = candSource;
                 out.matched_key_kind = candKeyKind;
                 out.matched_key = candKey;
+                out.matched_base = bpMatch.src_base;
+                out.matched_store_off = bpMatch.store_off;
+                out.matched_tag = bpMatch.tag;
+                out.matched_age_ms = bpMatch.age_ms;
                 out.x = adj[0];
                 out.y = adj[1];
                 out.z = adj[2];
@@ -1681,7 +2187,7 @@ Status GetStatus()
 {
     Status s{};
 #ifdef __ANDROID__
-    s.wanted = config.breakpoint_decrypt || config.breakpoint_decrypt_v2;
+    s.wanted = config.breakpoint_decrypt || config.breakpoint_decrypt_v2 || config.breakpoint_vec;
 #else
     s.wanted = false;
 #endif
@@ -1744,6 +2250,7 @@ void Reset()
     g_bp_tid = 0;
     std::snprintf(g_bp_tid_name, sizeof(g_bp_tid_name), "-");
     g_thread_candidates.clear();
+    g_enospc_tids.clear();
     g_thread_idx = 0;
     g_install_ms = 0;
     g_start_ms = 0;
@@ -1766,6 +2273,22 @@ void Reset()
     g_logged_probe_hits = 0;
     g_logged_lookup_hits = 0;
     g_logged_raw_hits = 0;
+    g_logged_ret_dropped = 0;
+    g_ret_switch_ms = 0;
+    g_probe_ret_install_ms = 0;
+    g_last_entry_hit_ms = 0;
+    g_prev_total_entry = 0;
+    g_dyn_lr_pc = 0;
+    g_dyn_lr_candidates.clear();
+    g_dyn_lr_idx = 0;
+    g_vec_pc = 0;
+    g_vec_hits = 0;
+    g_vec_from_x1 = 0;
+    g_vec_from_sp = 0;
+    g_vec_dropped = 0;
+    g_logged_vec_hits = 0;
+    g_vec_pin_tid = 0;
+    g_vec_pin_fails = 0;
     SetError("-");
 }
 
@@ -1777,7 +2300,9 @@ void Tick(int32_t pid, uint64_t libUE4)
     return;
 #else
     const int wantMode =
-        config.breakpoint_decrypt_v2 ? 2 : (config.breakpoint_decrypt ? 1 : 0);
+        config.breakpoint_vec ? 3
+                              : (config.breakpoint_decrypt_v2 ? 2
+                                                              : (config.breakpoint_decrypt ? 1 : 0));
     if (wantMode == 0)
     {
         if (g_was_wanted)
@@ -1869,7 +2394,74 @@ void Tick(int32_t pid, uint64_t libUE4)
                  LogTag(), chk ? 1 : 0, g_num_brps, g_num_wrps);
     }
 
-    if (!g_installed)
+    if (!g_installed && wantMode == 3)
+    {
+        // v48 / A 方案：单槽执行断点挂 libUE4+0x10451B58，不解析 decryptFn、不等 RET 配对。
+        if (g_install_fail_ms != 0 && now >= g_install_fail_ms &&
+            (now - g_install_fail_ms) < g_install_cooldown_ms)
+            return;
+        if (g_thread_candidates.empty())
+            BuildThreadCandidates(pid);
+        if (g_thread_candidates.empty())
+        {
+            std::snprintf(g_phase, sizeof(g_phase), "无候选线程");
+            return;
+        }
+        std::snprintf(g_phase, sizeof(g_phase), "安装明文断点");
+        const size_t curIdx = g_thread_idx % g_thread_candidates.size();
+        ThreadCandidate tc{};
+        const bool pinned = PickVecPinnedCandidate(tc);
+        if (!pinned)
+            tc = g_thread_candidates[curIdx];
+        if (!InstallVecBreakpointForTid(tc.tid, tc.name.c_str()))
+        {
+            const int verr = g_last_install_errno;
+            g_install_fail_ms = NowMs();
+            if (pinned)
+            {
+                // v65: 固定线程安装失败只做原地冷却重试，不把主断点轮换到无名工作线程。
+                ++g_vec_pin_fails;
+                if (verr == ENOSPC)
+                    g_enospc_tids[tc.tid] = g_install_fail_ms;
+                g_install_cooldown_ms = (verr == ENOSPC) ? 400 : 250;
+                if (g_vec_pin_fails >= 8)
+                {
+                    EMU_LOGW("%s: vecbp: pinned GameThread tid=%d(%s) install failed %d times errno=%d(%s), falling back to rotation",
+                             LogTag(), tc.tid, tc.name.c_str(), g_vec_pin_fails, verr, std::strerror(verr));
+                    g_vec_pin_tid = 0;
+                    g_vec_pin_fails = 0;
+                    g_thread_idx = (curIdx + 1) % g_thread_candidates.size();
+                }
+                return;
+            }
+            if (verr == ENOSPC)
+            {
+                g_enospc_tids[tc.tid] = g_install_fail_ms;
+                g_install_cooldown_ms = 50;
+                const size_t nextIdx = curIdx + 1;
+                if (nextIdx % g_thread_candidates.size() == 0)
+                    BuildThreadCandidates(pid);
+                g_thread_idx = nextIdx % (g_thread_candidates.empty() ? 1 : g_thread_candidates.size());
+            }
+            else if (g_thread_candidates.size() > 1)
+            {
+                g_thread_idx = (curIdx + 1) % g_thread_candidates.size();
+                g_install_cooldown_ms = 250;
+            }
+            else
+            {
+                g_install_cooldown_ms = 2000;
+            }
+            return;
+        }
+        if (pinned)
+        {
+            g_vec_pin_fails = 0;
+            EMU_LOGI("%s: vecbp: primary pinned to tid=%d(%s) (no 0-hit rotation in mode3)",
+                     LogTag(), tc.tid, tc.name.c_str());
+        }
+    }
+    else if (!g_installed)
     {
         if (g_target_pc == 0)
         {
@@ -1908,12 +2500,23 @@ void Tick(int32_t pid, uint64_t libUE4)
         {
             const uint64_t failNow = NowMs();
             g_install_fail_ms = failNow;
-            if (g_last_install_errno == ENOSPC && g_enospc_retry_count < 2)
+            if (g_last_install_errno == ENOSPC)
             {
-                ++g_enospc_retry_count;
-                g_install_cooldown_ms = 250;
-                EMU_LOGW("%s: install ENOSPC on tid=%d(%s), retry #%d/2 in 250ms",
-                         LogTag(), tc.tid, tc.name.c_str(), g_enospc_retry_count);
+                g_enospc_tids[tc.tid] = failNow;
+                g_enospc_retry_count = 0;
+                BuildThreadCandidates(pid);
+                if (!g_thread_candidates.empty())
+                {
+                    g_thread_idx %= g_thread_candidates.size();
+                    g_install_cooldown_ms = 50;
+                    const ThreadCandidate &nx = g_thread_candidates[g_thread_idx];
+                    EMU_LOGW("%s: entry ENOSPC on tid=%d(%s), skipping for 120s and rotating to tid=%d(%s)",
+                             LogTag(), tc.tid, tc.name.c_str(), nx.tid, nx.name.c_str());
+                }
+                else
+                {
+                    g_install_cooldown_ms = 2000;
+                }
             }
             else if (g_thread_candidates.size() > 1)
             {
@@ -1987,23 +2590,177 @@ void Tick(int32_t pid, uint64_t libUE4)
     poll(g_handle_probe_ret, g_probe_ret_pc, total_probe_ret, pending_probe_ret);
 
     g_entry_hits = total_entry;
-    g_ret_hits = total_ret;
     g_probe_ret_hits = total_probe_ret;
+    g_ret_hits = IsMode2() ? (total_ret + total_probe_ret) : total_ret;
     g_probe_hits = total_probe;
-    g_total_hits = total_entry + total_ret;
-    g_pending = pending_entry + pending_ret;
+    g_total_hits = total_entry + g_ret_hits;
+    g_pending = pending_entry + pending_ret + pending_probe_ret;
+
+    if (wantMode == 3 && g_vec_handle != 0 && driver != nullptr)
+    {
+        // v48：明文向量断点的命中队列单独轮询，复用 entry/total 统计位供界面与心跳显示。
+        // v61：主句柄（GameThread）+ 额外线程句柄（RenderThread / TaskGraphNP）统一汇总。
+        uint64_t total_vec = 0, pending_vec = 0;
+        auto pollVecHandle = [&](uint64_t handle) {
+            for (int round = 0; round < 64; ++round)
+            {
+                uint64_t total = 0, pending = 0;
+                if (!driver->twt_bp_get_hit_count(handle, &total, &pending))
+                {
+                    char msg[160]{};
+                    std::snprintf(msg, sizeof(msg), "vecbp: twt_bp_get_hit_count 失败 errno=%d", errno);
+                    SetError(msg);
+                    break;
+                }
+                total_vec += total;
+                pending_vec += pending;
+                if (pending == 0)
+                    break;
+                twt_bp_hit_item items[16]{};
+                const size_t want = static_cast<size_t>(std::min<uint64_t>(pending, 16));
+                const size_t n = driver->twt_bp_get_hit_items(handle, items, want);
+                if (n == 0)
+                    break;
+                for (size_t i = 0; i < n; ++i)
+                    ProcessVecHit(items[i], g_vec_pc);
+                if (n < 16)
+                    break;
+            }
+        };
+        pollVecHandle(g_vec_handle);
+        for (const VecExtraHandle &e : g_vec_extras)
+            pollVecHandle(e.handle);
+        total_entry = total_vec;
+        pending_entry = pending_vec;
+        g_entry_hits = total_vec;
+        g_ret_hits = 0;
+        g_probe_hits = 0;
+        g_probe_ret_hits = 0;
+        g_total_hits = total_vec;
+        g_pending = pending_vec;
+    }
 
     const uint64_t curNow = NowMs();
-    const bool rotateNoHits = IsMode2()
-        ? (total_entry == 0 && total_ret == 0 && (total_probe == 0 || g_recheck_fn_done))
-        : (total_entry == 0 && total_ret == 0 && total_probe == 0);
+    if (total_entry > g_prev_total_entry)
+    {
+        g_prev_total_entry = total_entry;
+        g_last_entry_hit_ms = curNow;
+    }
 
-    if (g_handle_probe != 0 && ((total_entry > 0 && total_ret > 0) ||
+    // Mode 2 动态 LR 返回点：收到任意 entry 命中后，用 regs[30] 装入第 3 槽（退役 probe 释放或空闲槽）。
+    if (g_installed && !g_using_call_site && IsMode2() &&
+        total_entry > 0 && !g_dyn_lr_candidates.empty())
+    {
+        if (g_handle_probe_ret == 0 && total_ret == 0)
+        {
+            if (g_handle_probe != 0)
+            {
+                driver->twt_bp_uninst(g_handle_probe);
+                g_handle_probe = 0;
+                g_probe_pc = 0;
+                g_probe_retired = true;
+                EMU_LOGI("%s: retired hot probe on tid=%d(%s) to free slot for dynamic LR",
+                         LogTag(), g_bp_tid, g_bp_tid_name);
+            }
+            const uint64_t lrAddr = g_dyn_lr_candidates[g_dyn_lr_idx % g_dyn_lr_candidates.size()];
+            errno = 0;
+            const uint64_t hpr = driver->twt_bp_inst(
+                g_bp_tid, lrAddr, TWT_HW_BREAKPOINT_LEN_4, TWT_HW_BREAKPOINT_X,
+                TWT_BP_FLAG_RECORD);
+            const int lrErr = errno;
+            if (hpr != 0)
+            {
+                g_handle_probe_ret = hpr;
+                g_probe_ret_pc = lrAddr;
+                g_probe_ret_install_ms = curNow;
+                {
+                    std::lock_guard<std::mutex> lock(g_pending_mu);
+                    for (auto itm = g_pending_by_tid.begin(); itm != g_pending_by_tid.end();)
+                    {
+                        auto &q = itm->second;
+                        q.erase(std::remove_if(q.begin(), q.end(), [&](const PendingEntry &e) {
+                            return e.lr != lrAddr;
+                        }), q.end());
+                        if (q.empty())
+                            itm = g_pending_by_tid.erase(itm);
+                        else
+                            ++itm;
+                    }
+                }
+                EMU_LOGW("%s: entry=%llu -> installed dynamic LR ret=0x%llX (off=0x%llX, h=0x%llX)",
+                         LogTag(),
+                         static_cast<unsigned long long>(total_entry),
+                         static_cast<unsigned long long>(lrAddr),
+                         static_cast<unsigned long long>(g_base != 0 && lrAddr >= g_base ? (lrAddr - g_base) : 0),
+                         static_cast<unsigned long long>(g_handle_probe_ret));
+            }
+            else
+            {
+                g_probe_ret_pc = 0;
+                EMU_LOGW("%s: dynamic LR install failed addr=0x%llX errno=%d(%s); fallback to RET candidate slot",
+                         LogTag(),
+                         static_cast<unsigned long long>(lrAddr),
+                         lrErr, std::strerror(lrErr));
+            }
+        }
+        else if (g_handle_probe_ret != 0 && total_probe_ret == 0 && total_ret == 0 &&
+                 g_dyn_lr_candidates.size() > 1 &&
+                 curNow > g_probe_ret_install_ms && curNow - g_probe_ret_install_ms >= 2000)
+        {
+            const uint64_t oldLr = g_probe_ret_pc;
+            g_dyn_lr_idx = (g_dyn_lr_idx + 1) % g_dyn_lr_candidates.size();
+            const uint64_t nextLr = g_dyn_lr_candidates[g_dyn_lr_idx];
+            if (nextLr != oldLr)
+            {
+                driver->twt_bp_uninst(g_handle_probe_ret);
+                g_handle_probe_ret = 0;
+                g_probe_ret_pc = 0;
+                errno = 0;
+                const uint64_t hpr = driver->twt_bp_inst(
+                    g_bp_tid, nextLr, TWT_HW_BREAKPOINT_LEN_4, TWT_HW_BREAKPOINT_X,
+                    TWT_BP_FLAG_RECORD);
+                const int lrErr = errno;
+                if (hpr != 0)
+                {
+                    g_handle_probe_ret = hpr;
+                    g_probe_ret_pc = nextLr;
+                    g_probe_ret_install_ms = curNow;
+                    EMU_LOGW("%s: dynamic LR 0x%llX ret=0 after 2000ms -> switched to LR #%zu 0x%llX(h=0x%llX)",
+                             LogTag(),
+                             static_cast<unsigned long long>(oldLr),
+                             g_dyn_lr_idx + 1,
+                             static_cast<unsigned long long>(nextLr),
+                             static_cast<unsigned long long>(hpr));
+                }
+                else
+                {
+                    EMU_LOGW("%s: dynamic LR switch to 0x%llX failed errno=%d(%s)",
+                             LogTag(),
+                             static_cast<unsigned long long>(nextLr),
+                             lrErr, std::strerror(lrErr));
+                }
+            }
+        }
+    }
+
+    const bool rotateNoHits = IsMode2()
+        ? (total_entry == 0 && total_ret == 0 && total_probe_ret == 0 && (total_probe == 0 || g_recheck_fn_done))
+        : (wantMode == 3
+               ? (g_vec_hits == 0 && total_entry == 0 && total_ret == 0 && total_probe == 0)
+               : (total_entry == 0 && total_ret == 0 && total_probe == 0));
+    const bool rotateIdleExhausted = IsMode2() && !g_using_call_site &&
+        total_entry > 0 && total_ret == 0 && total_probe_ret == 0 &&
+        g_ret_candidate_idx + 1 >= g_ret_candidates.size() &&
+        g_last_entry_hit_ms != 0 && curNow > g_last_entry_hit_ms &&
+        curNow - g_last_entry_hit_ms >= 15000;
+
+    if (g_handle_probe != 0 && ((total_entry > 0 && (total_ret > 0 || total_probe_ret > 0)) ||
                                 (g_probe_ret_pc != 0 && total_probe > 0 && total_probe_ret > 0)))
     {
         driver->twt_bp_uninst(g_handle_probe);
         g_handle_probe = 0;
-        if (g_handle_probe_ret != 0)
+        g_probe_pc = 0;
+        if (!IsMode2() && g_handle_probe_ret != 0)
         {
             driver->twt_bp_uninst(g_handle_probe_ret);
             g_handle_probe_ret = 0;
@@ -2012,13 +2769,13 @@ void Tick(int32_t pid, uint64_t libUE4)
         EMU_LOGI("%s: entry/ret hits confirmed (%llu/%llu), call-site (%llu/%llu); retired hot probe",
                  LogTag(),
                  static_cast<unsigned long long>(total_entry),
-                 static_cast<unsigned long long>(total_ret),
+                 static_cast<unsigned long long>(g_ret_hits),
                  static_cast<unsigned long long>(total_probe),
                  static_cast<unsigned long long>(total_probe_ret));
     }
-    else if (g_installed && rotateNoHits &&
+    else if (g_installed && wantMode != 3 && ((rotateNoHits &&
              g_install_ms != 0 && curNow > g_install_ms &&
-             curNow - g_install_ms >= 8000)
+             curNow - g_install_ms >= (IsMode2() ? 4000 : 8000)) || rotateIdleExhausted))
     {
         if (g_thread_candidates.size() <= 1)
             BuildThreadCandidates(pid);
@@ -2027,17 +2784,23 @@ void Tick(int32_t pid, uint64_t libUE4)
         {
             const int32_t oldTid = g_bp_tid;
             const std::string oldName = g_bp_tid_name;
-            const uint64_t waitMs = curNow - g_install_ms;
+            const uint64_t waitMs = rotateIdleExhausted
+                ? (curNow - g_last_entry_hit_ms)
+                : (curNow - g_install_ms);
             const size_t nextIdx = (g_thread_idx + 1) % g_thread_candidates.size();
             if (nextIdx == 0)
                 BuildThreadCandidates(pid);
             g_thread_idx = nextIdx % g_thread_candidates.size();
             const ThreadCandidate nextTc = g_thread_candidates[g_thread_idx];
 
-            EMU_LOGW("%s: 0 entry/ret hits on tid=%d(%s) after %llums (probe=%llu), rotating to tid=%d(%s)",
+            EMU_LOGW("%s: %s on tid=%d(%s) after %llums (entry=%llu ret=%llu probe_ret=%llu probe=%llu), rotating to tid=%d(%s)",
                      LogTag(),
+                     rotateIdleExhausted ? "RET exhausted & idle" : "0 entry/ret hits",
                      oldTid, oldName.c_str(),
                      static_cast<unsigned long long>(waitMs),
+                     static_cast<unsigned long long>(total_entry),
+                     static_cast<unsigned long long>(total_ret),
+                     static_cast<unsigned long long>(total_probe_ret),
                      static_cast<unsigned long long>(total_probe),
                      nextTc.tid, nextTc.name.c_str());
             std::snprintf(g_phase, sizeof(g_phase), "轮换释放");
@@ -2092,11 +2855,20 @@ void Tick(int32_t pid, uint64_t libUE4)
                  static_cast<unsigned long long>(g_entry_pc));
     }
     else if (g_installed && !g_using_call_site && g_handle_ret != 0 &&
-             total_entry >= 5 && total_ret == 0 &&
-             curNow > g_install_ms && curNow - g_install_ms >= 1500 &&
+             total_entry > 0 && total_ret == 0 &&
+             curNow > g_ret_switch_ms && curNow - g_ret_switch_ms >= 1500 &&
              g_ret_candidate_idx + 1 < g_ret_candidates.size())
     {
+        const size_t prevIdx = g_ret_candidate_idx;
+        const uint64_t prevTarget = g_target_pc;
         ++g_ret_candidate_idx;
+        // 若动态 LR 槽已占用某个地址，静态槽尽量跳过相同地址
+        while (g_probe_ret_pc != 0 &&
+               g_ret_candidates[g_ret_candidate_idx] == g_probe_ret_pc &&
+               g_ret_candidate_idx + 1 < g_ret_candidates.size())
+        {
+            ++g_ret_candidate_idx;
+        }
         g_target_pc = g_ret_candidates[g_ret_candidate_idx];
         errno = 0;
         if (!driver->twt_bp_uninst(g_handle_ret))
@@ -2107,17 +2879,45 @@ void Tick(int32_t pid, uint64_t libUE4)
                      static_cast<unsigned long long>(g_handle_ret),
                      uerr, std::strerror(uerr));
         }
+        {
+            std::lock_guard<std::mutex> lock(g_pending_mu);
+            for (auto itm = g_pending_by_tid.begin(); itm != g_pending_by_tid.end();)
+            {
+                auto &q = itm->second;
+                if (g_probe_ret_pc == 0)
+                {
+                    itm = g_pending_by_tid.erase(itm);
+                }
+                else
+                {
+                    q.erase(std::remove_if(q.begin(), q.end(), [&](const PendingEntry &e) {
+                        return e.lr != g_probe_ret_pc;
+                    }), q.end());
+                    if (q.empty())
+                        itm = g_pending_by_tid.erase(itm);
+                    else
+                        ++itm;
+                }
+            }
+        }
         errno = 0;
         g_handle_ret = driver->twt_bp_inst(
             g_bp_tid, g_target_pc, TWT_HW_BREAKPOINT_LEN_4, TWT_HW_BREAKPOINT_X,
             TWT_BP_FLAG_RECORD);
         const int rerr = errno;
+        g_ret_switch_ms = curNow;
         if (g_handle_ret == 0)
         {
             g_single_slot = true;
             g_handle = g_handle_entry;
-            EMU_LOGW("%s: switching RET candidate #%zu -> 0x%llX failed errno=%d(%s), keeping single-slot entry",
+            EMU_LOGW("%s: RET try #%zu (0x%llX) total=%llu entry=%llu ret=%llu probe_ret=%llu; switching #%zu -> 0x%llX failed errno=%d(%s), keeping single-slot entry",
                      LogTag(),
+                     prevIdx,
+                     static_cast<unsigned long long>(prevTarget),
+                     static_cast<unsigned long long>(total_entry + total_ret),
+                     static_cast<unsigned long long>(total_entry),
+                     static_cast<unsigned long long>(total_ret),
+                     static_cast<unsigned long long>(total_probe_ret),
                      g_ret_candidate_idx,
                      static_cast<unsigned long long>(g_target_pc),
                      rerr, std::strerror(rerr));
@@ -2125,10 +2925,14 @@ void Tick(int32_t pid, uint64_t libUE4)
         else
         {
             g_handle = g_handle_ret;
-            g_install_ms = NowMs();
-            EMU_LOGW("%s: entry_hits=%llu ret_hits=0; switching RET candidate #%zu -> 0x%llX(h=0x%llX)",
+            EMU_LOGW("%s: RET try #%zu (0x%llX) total=%llu entry=%llu ret=%llu probe_ret=%llu -> switching #%zu -> 0x%llX(h=0x%llX)",
                      LogTag(),
+                     prevIdx,
+                     static_cast<unsigned long long>(prevTarget),
+                     static_cast<unsigned long long>(total_entry + total_ret),
                      static_cast<unsigned long long>(total_entry),
+                     static_cast<unsigned long long>(total_ret),
+                     static_cast<unsigned long long>(total_probe_ret),
                      g_ret_candidate_idx,
                      static_cast<unsigned long long>(g_target_pc),
                      static_cast<unsigned long long>(g_handle_ret));
@@ -2146,7 +2950,7 @@ bool TryReadCoordinate(uint64_t key, float &x, float &y, float &z)
     (void)z;
     return false;
 #else
-    if ((!config.breakpoint_decrypt && !config.breakpoint_decrypt_v2) || key == 0)
+    if ((!config.breakpoint_decrypt && !config.breakpoint_decrypt_v2 && !config.breakpoint_vec) || key == 0)
         return false;
     CoordTableMatch match{};
     if (!QueryCoordinateKey(key, 2500ULL, match))

@@ -44,4 +44,6 @@ void SetLastError(const char *format, ...);
 void SetComponentHint(uint64_t component);
 // 外部模拟解密：只在 Probe 成功（paramsReady）后才真正读坐标。
 bool TryReadCoordinate(uint64_t component, float &x, float &y, float &z);
+// 该 component 在最近一次 Emu 探测中因世界坐标越界/哨兵值被拒（用于跳过重复无意义回退）。
+bool IsComponentOutOfRange(uint64_t component);
 }

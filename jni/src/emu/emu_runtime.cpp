@@ -20,8 +20,10 @@
 #include <atomic>
 #include <chrono>
 #include <dirent.h>
+#include <mutex>
 #include <thread>
 #include <unistd.h>
+#include <unordered_set>
 
 namespace
 {
@@ -55,6 +57,29 @@ bool g_plainLogged = false;
 bool g_plainLocked = false;
 uint64_t g_plainLockedComponent = 0;
 int g_plainSwapStreak = 0;
+uint64_t g_lastPlainOkMs = 0;
+std::unordered_set<uint64_t> g_rejectedHints;
+std::mutex g_hintMutex;
+
+void AddRejectedHint(uint64_t component)
+{
+	std::lock_guard<std::mutex> lock(g_hintMutex);
+	if (g_rejectedHints.size() >= 64)
+		g_rejectedHints.clear();
+	g_rejectedHints.insert(component);
+}
+
+bool IsRejectedHint(uint64_t component)
+{
+	std::lock_guard<std::mutex> lock(g_hintMutex);
+	return g_rejectedHints.find(component) != g_rejectedHints.end();
+}
+
+void ClearRejectedHints()
+{
+	std::lock_guard<std::mutex> lock(g_hintMutex);
+	g_rejectedHints.clear();
+}
 // v18: 桥扫描连续失败计数。兜底扫描很贵（要读几十 MB 代码段），
 // 连续失败到阈值就停手，不再定时重扫，只在用户点「重新探测」时重来。
 int g_scanFailStreak = 0;
@@ -354,6 +379,13 @@ uint64_t LoadComponentHint()
 			EMU_LOGW("component hint file %s 值越界或未 8 字节对齐: 0x%llX", path, value);
 			continue;
 		}
+		CoordDecrypt::EncInfo enc{};
+		if (!CoordDecrypt::ReadEncInfo(static_cast<uint64_t>(value), enc))
+		{
+			EMU_LOGW("component hint %s = 0x%llX 在当前进程不可读（旧会话残留），跳过",
+					 path, value);
+			continue;
+		}
 
 		EMU_LOGI("component hint from %s = 0x%llX", path, value);
 		FILE *ev = std::fopen("/sdcard/QingQingliyuan_dec.txt", "a");
@@ -402,9 +434,11 @@ void RunDiscovery()
 	// v24: 先把“这份 component 到底是密文还是明文”弄清楚。
 	// 旧代码直接读 +0x220 当世界坐标，从来不看 FEncHandler.Index；
 	// 真人那份 Index != 0xFFFF 时，读到的就是密文，投影出来全挤在地图中间。
+	bool encReadOk = false;
 	{
 		CoordDecrypt::EncInfo enc{};
 		const bool encOk = CoordDecrypt::ReadEncInfo(g_component, enc);
+		encReadOk = encOk;
 		CoordDecrypt::PipelineInfo pipe{};
 		const bool pipeOk = CoordDecrypt::ReadPipelineInfo(g_base, pipe);
 		const uint64_t nowMs = NowMs();
@@ -420,7 +454,7 @@ void RunDiscovery()
 						 static_cast<unsigned>(enc.index),
 						 static_cast<int>(enc.bEncrypted),
 						 static_cast<unsigned>(enc.flags),
-						 enc.index == 0xFFFF ? "明文" : "密文",
+						 (enc.index == 0xFFFF && enc.bEncrypted == 0) ? "明文" : "密文",
 						 static_cast<unsigned>(pipe.mode),
 						 static_cast<unsigned long long>(pipe.decryptFn),
 						 static_cast<unsigned long long>(pipe.auxFn),
@@ -428,12 +462,24 @@ void RunDiscovery()
 			}
 			else
 			{
-				EMU_LOGW("[enc] component=0x%llX 读不到 FEncHandler（+0x238/+0x154/+0x16C 全失败）",
+				EMU_LOGW("[enc] component=0x%llX 读不到 FEncHandler（组件已失效，清零等待重捕）",
 						 static_cast<unsigned long long>(g_component));
 			}
 		}
 		// 密文就不能走明文直读，必须进解密链路。
-		g_componentEncrypted = encOk && enc.index != 0xFFFF;
+		g_componentEncrypted = encOk && (enc.index != 0xFFFF || enc.bEncrypted != 0);
+	}
+	if (!encReadOk)
+	{
+		AddRejectedHint(g_component);
+		g_component = 0;
+		g_plainLocked = false;
+		g_plainLockedComponent = 0;
+		g_plainSwapStreak = 0;
+		g_scanFailStreak = 0;
+		g_scanGivenUp = false;
+		emu::SetLastError("组件已失效，等待活跃 Actor 重新捕获");
+		return;
 	}
 
 	// v23 P0: 明文模式已锁死且 component 没变 —— 直接返回，不读内存、
@@ -483,6 +529,19 @@ void RunDiscovery()
 				EMU_LOGI("emu mode=plain: component=0x%llX 直读 ComponentToWorld.Translation，跳过桥扫描",
 						 static_cast<unsigned long long>(g_component));
 			}
+			return;
+		}
+		if (!g_componentEncrypted)
+		{
+			// 明文标签的组件但坐标越界/无效（例如 800k 级背景实体）：不拿它跑 96MB 桥扫描，
+			// 清掉当前 hint 让下一帧活跃玩家重新接管。
+			EMU_LOGW("emu hint 0x%llX 为明文越界/无效组件，跳过桥扫描并等待有效玩家组件",
+					 static_cast<unsigned long long>(g_component));
+			AddRejectedHint(g_component);
+			g_component = 0;
+			g_plainLocked = false;
+			g_plainLockedComponent = 0;
+			g_plainSwapStreak = 0;
 			return;
 		}
 	}
@@ -558,6 +617,19 @@ void RunDiscovery()
 						 g_scanFailStreak);
 			}
 			emu::SetLastError("外部模拟：未扫到桥候选 (%s)", scan.message);
+			return;
+		}
+		if (!g_componentEncrypted)
+		{
+			// 明文标签的组件但坐标越界/无效（例如 800k 级背景实体）：不拿它跑 96MB 桥扫描，
+			// 清掉当前 hint 让下一帧活跃玩家重新接管。
+			EMU_LOGW("emu hint 0x%llX 为明文越界/无效组件，跳过桥扫描并等待有效玩家组件",
+					 static_cast<unsigned long long>(g_component));
+			AddRejectedHint(g_component);
+			g_component = 0;
+			g_plainLocked = false;
+			g_plainLockedComponent = 0;
+			g_plainSwapStreak = 0;
 			return;
 		}
 	}
@@ -799,6 +871,19 @@ void Tick(pid_t pid, uintptr_t libUE4)
 			}
 			return;
 		}
+		if (!g_componentEncrypted)
+		{
+			// 明文标签的组件但坐标越界/无效（例如 800k 级背景实体）：不拿它跑 96MB 桥扫描，
+			// 清掉当前 hint 让下一帧活跃玩家重新接管。
+			EMU_LOGW("emu hint 0x%llX 为明文越界/无效组件，跳过桥扫描并等待有效玩家组件",
+					 static_cast<unsigned long long>(g_component));
+			AddRejectedHint(g_component);
+			g_component = 0;
+			g_plainLocked = false;
+			g_plainLockedComponent = 0;
+			g_plainSwapStreak = 0;
+			return;
+		}
 	}
 
 	const uint64_t now = NowMs();
@@ -842,6 +927,9 @@ void Reset()
 	g_plainLocked = false;
 	g_plainLockedComponent = 0;
 	g_plainSwapStreak = 0;
+	g_lastPlainOkMs = 0;
+	ClearRejectedHints();
+	g_rejectedHints.clear();
 	g_unicornReady = false;
 	g_paramsReady = false;
 	g_coordOk = 0;
@@ -925,6 +1013,8 @@ void SetComponentHint(uint64_t component)
 		return;
 	if (g_component != 0)
 		return;
+	if (IsRejectedHint(component))
+		return;
 	g_component = component;
 	g_componentAuto = true;
 	EMU_LOGI("component auto-hint: 0x%llX（来自玩家 RootComponent）",
@@ -946,34 +1036,40 @@ bool TryReadCoordinate(uint64_t component, float &x, float &y, float &z)
 	CoordDecrypt::Coordinate coordinate{};
 	if (!CoordDecrypt::TryRead(component, coordinate))
 	{
-		// v23: 明文模式锁定的 component 读不到了（重生/换人），
-		// 换成当前 actor 的 component 并解除锁，下一轮 Tick 只重探明文，
-		// 不会掉进桥扫描。
-		if (g_plainLocked && component != g_plainLockedComponent)
+		// 仅当锁定的主组件自身失效（连续失败>=3次或超过3秒没有任何成功读取）时才解开明文锁；
+		// 其它无关/越界 actor 的组件失败不得覆盖 g_component，避免误触发 96MB 桥扫描。
+		if (g_plainLocked)
 		{
-			++g_plainSwapStreak;
-			if (g_plainSwapStreak >= 3)
+			const uint64_t nowMs = NowMs();
+			if (component == g_plainLockedComponent)
+				++g_plainSwapStreak;
+			const bool timedOut =
+				g_lastPlainOkMs != 0 && (nowMs - g_lastPlainOkMs) >= 3000ULL;
+			if (g_plainSwapStreak >= 3 || timedOut)
 			{
 				g_plainSwapStreak = 0;
 				g_plainLocked = false;
 				g_plainLockedComponent = 0;
-				g_component = component;
-				g_componentAuto = true;
+				g_component = 0;
 				g_lastDiscoveryMs = 0;
-				EMU_LOGW("emu plain component 切换: 0x%llX（旧组件已失效，只重探明文）",
+				EMU_LOGW("emu plain component 失效重置: old=0x%llX（等待下一个有效组件重探）",
 						 static_cast<unsigned long long>(component));
 			}
 		}
 		++g_coordFail;
 		return false;
 	}
-	g_plainSwapStreak = 0;
 	if (!std::isfinite(coordinate.x) || !std::isfinite(coordinate.y) ||
-		!std::isfinite(coordinate.z))
+		!std::isfinite(coordinate.z) ||
+		std::fabs(coordinate.x) > 100000.0f ||
+		std::fabs(coordinate.y) > 100000.0f ||
+		std::fabs(coordinate.z) > 100000.0f)
 	{
 		++g_coordFail;
 		return false;
 	}
+	g_plainSwapStreak = 0;
+	g_lastPlainOkMs = NowMs();
 	++g_coordOk;
 	x = coordinate.x;
 	y = coordinate.y;
@@ -986,5 +1082,14 @@ bool TryReadCoordinate(uint64_t component, float &x, float &y, float &z)
 				 static_cast<unsigned long long>(component));
 	}
 	return true;
+}
+
+bool IsComponentOutOfRange(uint64_t component)
+{
+	if (!EmuWanted() || !g_configured || g_probeBusy.load())
+		return false;
+	if (component < 0x10000 || (component & 0x7) != 0)
+		return false;
+	return CoordDecrypt::IsComponentOutOfRange(component);
 }
 }

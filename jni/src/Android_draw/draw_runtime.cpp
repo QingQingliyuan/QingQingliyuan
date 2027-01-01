@@ -566,18 +566,20 @@ void DrawTabDecrypt()
     // 0 = 解密关 / 1 = 坐标解密（内存直读+候选校验） / 2 = UDP 解密
     // 3 = 外部模拟解密（Unicorn 仿真，实验） / 4 = 断点解密（TwT 硬件断点）
     // 5 = 断点解密2（全量复刻：libUE4+0x200beb60 decryptFn 入口/RET + 热探针）
+    // 6 = 断点解密3（明文向量：libUE4+0x10451B58 入口 ldr q0,[x1]，x1=明文 FVector 源）
     if (qqly::ui::BeginCard("##card_dec_method", "解密方式"))
     {
         static const char *const kMethods[] = {
-            "解密关", "坐标解密", "UDP解密", "外部模拟解密", "断点解密", "断点解密2（全量复刻）"};
+            "解密关", "坐标解密", "UDP解密", "外部模拟解密", "断点解密", "断点解密2（全量复刻）", "断点解密3（明文向量）"};
         ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x * 0.62f, 160.0f));
-        if (ImGui::Combo("解密方式##method", &config.decrypt_method, kMethods, 6))
+        if (ImGui::Combo("解密方式##method", &config.decrypt_method, kMethods, 7))
         {
             config.coordinate_decrypt = (config.decrypt_method == 1);
             config.udp_decrypt = (config.decrypt_method == 2);
             config.emu_decrypt = (config.decrypt_method == 3);
             config.breakpoint_decrypt = (config.decrypt_method == 4);
             config.breakpoint_decrypt_v2 = (config.decrypt_method == 5);
+            config.breakpoint_vec = (config.decrypt_method == 6);
         }
 
         qqly::ui::ToggleRow("UDP 优先", &config.udp_priority);
@@ -596,8 +598,10 @@ void DrawTabDecrypt()
             ImGui::TextWrapped("外部模拟解密：Unicorn 仿真，失败看状态行");
         else if (config.decrypt_method == 4)
             ImGui::TextWrapped("断点解密：TwT 硬件执行断点（call-site 优先）+ 0xc220f8 数据流");
-        else
+        else if (config.decrypt_method == 5)
             ImGui::TextWrapped("断点解密2（全量复刻）：解析 libUE4 +0x200beb60 decryptFn 入口/RET + GetComponentTransform 热探针");
+        else
+            ImGui::TextWrapped("断点解密3（明文向量 · A 方案）：TwT 硬件执行断点挂 libUE4+0x10451B58（ldr q0,[x1]），入口采 x1=明文 FVector 源（回退 sp+0xE0），x0=目标组件");
         ImGui::PopStyleColor();
     }
     qqly::ui::EndCard();
@@ -909,11 +913,13 @@ void DrawTabDecrypt()
         }
         qqly::ui::EndCard();
     }
-    else if (config.decrypt_method == 4 || config.decrypt_method == 5)
+    else if (config.decrypt_method == 4 || config.decrypt_method == 5 || config.decrypt_method == 6)
     {
         const bool isBp2 = (config.decrypt_method == 5);
+        const bool isVecBp = (config.decrypt_method == 6);
         if (qqly::ui::BeginCard("##card_dec_bp",
-                                isBp2 ? "断点解密2（全量复刻 · bp2）" : "断点解密（TwT 硬件断点）"))
+                                isVecBp ? "断点解密3（明文向量 · vecbp）"
+                                        : (isBp2 ? "断点解密2（全量复刻 · bp2）" : "断点解密（TwT 硬件断点）")))
         {
             const QingQingliyuanBreakpointDecrypt::Status bs =
                 QingQingliyuanBreakpointDecrypt::GetStatus();
@@ -983,7 +989,14 @@ void DrawTabDecrypt()
                 QingQingliyuanBreakpointDecrypt::Reset();
 
             ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
-            if (isBp2)
+            if (isVecBp)
+            {
+                ImGui::TextWrapped("vecbp 明文向量（A 方案）：TwT 硬件执行断点挂在 libUE4+0x10451B58（函数入口第一条 ldr q0,[x1]，"
+                                   "安装前校验指令字 0x3DC00020）。命中时 x1 指向明文 FVector 源，直接读 3 个 float 作为世界坐标；"
+                                   "同步读 sp+0xE0 交叉校验，x1 不可信时用 sp+0xE0 兜底。结果按目标组件 x0（及 x0+0x160/0x168/0x16C/0x170/0x174）"
+                                   "写入坐标表，供 SampleCoordinate 绘制查询；8s 无命中自动轮换线程。");
+            }
+            else if (isBp2)
             {
                 ImGui::TextWrapped("bp2 全量复刻：解析 libUE4 +0x200beb60 decryptFn 入口与 RET 候选，"
                                    "附 GetComponentTransform (+0x102D20AC) 热探针自检；命中入口取 x0=FEncHandler*、"
@@ -1438,7 +1451,7 @@ void DrawTabFilter()
 {
     if (qqly::ui::BeginCard("##card_filter_player", "玩家"))
     {
-        qqly::ui::ToggleRow("队友", &config.teammate);
+        qqly::ui::ToggleRow("屏蔽队友", &config.block_teammate);
         qqly::ui::ToggleRow("忽略人机", &config.ignore_bot);
         qqly::ui::ToggleRow("靶场模式", &config.shooting_range_mode);
         qqly::ui::ToggleRow("大战场模式", &config.large_battlefield_mode);
