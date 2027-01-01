@@ -415,14 +415,13 @@ namespace
             return false;
         }
 
-        if (current <= 0.0f && maximum <= 0.0f)
-        {
-            float state =
-                driver->read<float>(
-                    health + Offset::HealthComponent::DeadState);
-            if (!std::isfinite(state) || state != 3.0f)
-                return false;
-        }
+        // v95: 旧逻辑在 current<=0 且 max<=0 时还要求 DeadState==3 才认账，否则
+        // return false -> 调用方把生命重置成 100/100，已经成盒的尸体也被当成活人绘制。
+        // 现在只要读到的当前生命是有限值且 <=0，就直接判为死亡（由调用方过滤）。
+        if (current <= 0.0f)
+            return true;
+        if (maximum <= 0.0f)
+            return false;
         return true;
     }
 
@@ -1103,7 +1102,12 @@ namespace
         constexpr std::uint32_t kVelocityGateReanchorFrames = 24;
         // 外部直通结果（外部模拟 / 断点解密）同样走速度门禁。
         dfm::coord::ExternalGatePolicy externalGate{};
-        externalGate.allowJumpSuppression = config.dfm_jump_suppress;
+        // v90: TwT 硬件断点通道（method 6/7）的坐标由内核断点直接回传，且快照约 900ms
+        // 才准备一次；旧的逐帧/12m/s 跳变门禁会把正常奔跑位移误判为瞬移并在快照
+        // 刷新时整段剔除目标，造成“漏人”。vecbp 下关闭跳变抑制，改为范围的
+        // IsReasonableCoordinate 与断点表年龄校验把关；其余解密方式保持原门禁。
+        externalGate.allowJumpSuppression =
+            config.dfm_jump_suppress;
         externalGate.allowLastGoodHold = config.dfm_last_good_hold;
         externalGate.maxSpeedCmPerSec = kVelocityGateMaxSpeedCmPerSec;
         externalGate.reanchorFrames = kVelocityGateReanchorFrames;
@@ -1172,12 +1176,28 @@ namespace
             bpReq.hold_max_frames = static_cast<std::uint32_t>(config.dfm_hold_max_frames);
             bpReq.compensation_z = static_cast<float>(config.coordinate_compensation);
             bpReq.allow_plain_fallback = !config.dfm_coord_mapping;
-            bpReq.allow_jump_suppression = config.dfm_jump_suppress;
+            // v99: 坐标映射开启时，内存明文可用的实体不走断点表（人机框被表值钉死的修复）。
+            bpReq.prefer_plain_source = config.dfm_coord_mapping;
+            bpReq.allow_jump_suppression =
+                config.dfm_jump_suppress;
             bpReq.allow_last_good_hold = config.dfm_last_good_hold;
 
             QingQingliyuanBreakpointDecrypt::SampleResult bpRes{};
             const bool bpOk = QingQingliyuanBreakpointDecrypt::SampleCoordinate(bpReq, bpRes);
             bpEncryptedDetected = bpRes.encrypted_detected;
+            if (bpRes.table_skipped_plain)
+            {
+                static std::unordered_set<uint64_t> s_tableSkippedLogged;
+                if (s_tableSkippedLogged.size() < 256)
+                {
+                    const auto inserted = s_tableSkippedLogged.insert(actor);
+                    if (inserted.second)
+                    {
+                        EMU_LOGI("bp-table-skipped-plain: actor=0x%llX (Mesh/Root 明文可用，忽略断点表记录)",
+                                 static_cast<unsigned long long>(actor));
+                    }
+                }
+            }
 
             // ---- v62: 从原始表值取锚点并推进预测（仅走过断点表的 actor 才有轨迹）----
             bool motionHaveAnchor = false;
@@ -1495,7 +1515,8 @@ namespace
             mapIn.sessionId = worldSession;
             mapIn.regionCode = config.dfm_region;
             mapIn.coordinateCompensation = static_cast<float>(config.coordinate_compensation);
-            mapIn.allowJumpSuppression = config.dfm_jump_suppress;
+            mapIn.allowJumpSuppression =
+                config.dfm_jump_suppress;
             mapIn.allowLastGoodHold = config.dfm_last_good_hold;
             mapIn.jumpThresholdCm = static_cast<float>(config.dfm_jump_threshold_cm);
             mapIn.holdMaxFrames = static_cast<std::uint32_t>(config.dfm_hold_max_frames);
@@ -1893,6 +1914,38 @@ namespace
             player.health = 100.0f;
             player.maxHealth = 100.0f;
         }
+        // v95: AGPCharacterBase::LastIsDead（actor+0xE35）。玩家被打死、尸体尚未
+        // 被拾取成盒期间，角色 actor 仍留在 ULevel 的 Actors 里且类名仍是
+        // NC_BP_DFMCharacter_C；只靠 Health 偶尔读到旧值，结果给“已经成盒的人”
+        // 继续画玩家框。这里用 LastIsDead 作为独立判死信号，命中即不进入绘制。
+        {
+            const unsigned lastIsDead =
+                static_cast<unsigned>(driver->read<uint8_t>(actor + Offset::Actor::BotIsDead));
+            static std::unordered_map<uintptr_t, unsigned> s_lastIsDeadSeen;
+            auto dit = s_lastIsDeadSeen.find(actor);
+            if (dit == s_lastIsDeadSeen.end())
+            {
+                if (s_lastIsDeadSeen.size() < 512)
+                {
+                    s_lastIsDeadSeen[actor] = lastIsDead;
+                    EMU_LOGI("dead-probe: actor=0x%llX cls=%s cur=%.2f max=%.2f lastIsDead=%u",
+                             static_cast<unsigned long long>(actor), actorRecord.className.c_str(),
+                             player.health, player.maxHealth, lastIsDead);
+                }
+            }
+            else if (dit->second != lastIsDead)
+            {
+                dit->second = lastIsDead;
+                EMU_LOGI("dead-probe-change: actor=0x%llX cls=%s cur=%.2f max=%.2f lastIsDead=%u",
+                         static_cast<unsigned long long>(actor), actorRecord.className.c_str(),
+                         player.health, player.maxHealth, lastIsDead);
+            }
+            if (lastIsDead != 0)
+            {
+                rejectLog("last-is-dead");
+                return false;
+            }
+        }
         player.playerState =
             driver->read<uintptr_t>(
                 actor + Offset::Actor::PlayerState);
@@ -2269,6 +2322,8 @@ namespace
                 player.position,
                 &player.actorPosition);
         }
+        // v93: 恢复用真实骨骼矩阵拟合卧倒/蹲姿；v92 强制站姿模板会让倒地目标
+        // 的框竖着立在空处，偏离更大。
         else if (config.bone && IsPointer(player.mesh))
         {
             const Vector3 anchor = component.Translation;
@@ -3472,7 +3527,13 @@ namespace DFMPlayerEsp
         players.erase(
             std::remove_if(players.begin(), players.end(), [&](PlayerData &p) {
                 // v80: DeathState 位在本赛季对活人也会置 1，不能作为每帧淘汰依据；
-                // 仅用 HealthComponent.CurrentHealth<=0 判定。
+                // v95: 增加 AGPCharacterBase::LastIsDead 每帧复检，Health 读到旧值时
+                // 也能在角色成盒的同一帧停画。
+                if (driver->read<uint8_t>(p.actor + Offset::Actor::BotIsDead) != 0)
+                {
+                    p.down = true;
+                    return true;
+                }
                 const uintptr_t hm = driver->read<uintptr_t>(p.actor + Offset::Actor::HealthMgrComponent);
                 const uintptr_t hb = IsPointer(hm)
                     ? driver->read<uintptr_t>(hm + Offset::HealthComponent::HealthBase) : 0;

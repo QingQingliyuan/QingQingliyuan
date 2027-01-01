@@ -38,7 +38,9 @@ inline constexpr uint32_t kStackBack = 0x500;
 inline constexpr uint64_t kPtrMask = 0x00ffffffffffffffULL;
 inline constexpr uint64_t kMinComponentPtr = 0x10000001ULL;
 inline constexpr uint64_t kMaxComponentPtr = 0xFFFFFFFFFFULL;
-inline constexpr uint32_t kHashSlots = 8192;
+// v91: 8192 槽在两分钟内被约 2000 个组件的 4 份别名键填满（stored 卡在 8056），
+// 新出现玩家的组件再也写不进坐标表 -> 解密漏人。扩容到 65536，并配合满表淘汰。
+inline constexpr uint32_t kHashSlots = 65536;
 inline constexpr uint16_t kPlainHandlerIndex = 0xFFFFU;
 inline constexpr float kMaxWorldCoordCm = 100000.0f;
 
@@ -243,6 +245,9 @@ struct SampleRequest
     uint64_t max_bp_age_ms = 2500;
     float compensation_z = 0.0f;
     bool allow_plain_fallback = true;
+    // v99: 为 true 时，若该实体自身的 Root/Mesh FEncTransform 已是明文且量级合法，
+      // 则忽略断点坐标表记录（由调用方的 Mesh/Root 映射提供每帧新鲜坐标）。
+    bool prefer_plain_source = false;
     bool allow_jump_suppression = true;
     bool allow_last_good_hold = true;
     uint64_t now_ms = 0; // 0 = 自动取系统单调时钟；非 0 用于确定性离线测试
@@ -263,6 +268,7 @@ struct SampleResult
     float raw_y = 0.0f;
     float raw_z = 0.0f;
     bool from_breakpoint_table = false;
+    bool table_skipped_plain = false; // v99: 表中有记录但因内存明文可用而主动忽略
     bool fallback_used = false;
     bool held_last_good = false;
     bool jump_suppressed = false;

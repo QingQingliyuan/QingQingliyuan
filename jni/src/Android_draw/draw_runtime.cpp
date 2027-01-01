@@ -153,6 +153,8 @@ void DrawTopBar(float fps)
         case 3: decTag = "EMU";   break;
         case 4: decTag = "BP";  break;
         case 5: decTag = "BP2"; break;
+        case 6: decTag = "TWT"; break;
+        case 7: decTag = "TWT"; break;
         default: break;
         }
         char stateBadge[48]{};
@@ -569,18 +571,31 @@ void DrawTabDecrypt()
     // 6 = 断点解密3（明文向量：libUE4+0x10451B58 入口 ldr q0,[x1]，x1=明文 FVector 源）
     if (qqly::ui::BeginCard("##card_dec_method", "解密方式"))
     {
+        // v98: 删除没用的断点解密（method 4）与断点解密2（method 5），只保留最新的两个
+        // 断点方案：断点解密3（method 6）与断点解密4（method 7）。内部数值保持 6/7 不变，
+        // 老 ini 里的 decrypt_method=6/7 继续有效；下拉索引通过 kMethodValues 映射。
         static const char *const kMethods[] = {
-            "解密关", "坐标解密", "UDP解密", "外部模拟解密", "断点解密", "断点解密2（全量复刻）", "断点解密3（明文向量）", "内存断点解密（SIGTRAP 实验）"};
-        ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x * 0.62f, 160.0f));
-        if (ImGui::Combo("解密方式##method", &config.decrypt_method, kMethods, 8))
+            "解密关", "坐标解密", "UDP解密", "外部模拟解密", "断点解密3（明文向量）", "断点解密4（TwT 硬件断点 · 稳定）"};
+        static const int kMethodValues[] = {0, 1, 2, 3, 6, 7};
+        int methodIdx = 0;
+        for (int mi = 0; mi < 6; ++mi)
         {
+            if (kMethodValues[mi] == config.decrypt_method)
+            {
+                methodIdx = mi;
+                break;
+            }
+        }
+        ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x * 0.62f, 160.0f));
+        if (ImGui::Combo("解密方式##method", &methodIdx, kMethods, 6))
+        {
+            config.decrypt_method = kMethodValues[methodIdx];
             config.coordinate_decrypt = (config.decrypt_method == 1);
             config.udp_decrypt = (config.decrypt_method == 2);
             config.emu_decrypt = (config.decrypt_method == 3);
-            config.breakpoint_decrypt = (config.decrypt_method == 4);
-            config.breakpoint_decrypt_v2 = (config.decrypt_method == 5);
-            config.breakpoint_vec = (config.decrypt_method == 6);
-            config.breakpoint_sigtrap = (config.decrypt_method == 7);
+            config.breakpoint_decrypt = false;
+            config.breakpoint_decrypt_v2 = false;
+            config.breakpoint_vec = (config.decrypt_method == 6 || config.decrypt_method == 7);
         }
 
         qqly::ui::ToggleRow("UDP 优先", &config.udp_priority);
@@ -597,14 +612,12 @@ void DrawTabDecrypt()
             ImGui::TextWrapped("UDP解密：TwT 抓包 + RC4 + 33 进制校验");
         else if (config.decrypt_method == 3)
             ImGui::TextWrapped("外部模拟解密：Unicorn 仿真，失败看状态行");
-        else if (config.decrypt_method == 4)
-            ImGui::TextWrapped("断点解密：TwT 硬件执行断点（call-site 优先）+ 0xc220f8 数据流");
-        else if (config.decrypt_method == 5)
-            ImGui::TextWrapped("断点解密2（全量复刻）：解析 libUE4 +0x200beb60 decryptFn 入口/RET + GetComponentTransform 热探针");
         else if (config.decrypt_method == 6)
-            ImGui::TextWrapped("断点解密3（明文向量 · A 方案）：TwT 硬件执行断点挂 libUE4+0x10451B58（ldr q0,[x1]），入口采 x1=明文 FVector 源（回退 sp+0xE0），x0=目标组件");
+            ImGui::TextWrapped("断点解密3（明文向量）：TwT 硬件执行断点挂 libUE4+0x10451E40（B decryptFn 返回点），命中时取 x20=目标组件、Q0 解密向量，写入 root/mesh 组件坐标表供绘制查询");
+        else if (config.decrypt_method == 7)
+            ImGui::TextWrapped("断点解密4（TwT 硬件断点 · 稳定）：与断点解密3 共用同一套已验证的解密向量采集链路（libUE4+0x10451E40），全程由 TwT 内核 BP_* 子系统挂载/回传；不改游戏代码页，不走 PTRACE/SIGTRAP");
         else
-            ImGui::TextWrapped("内存断点解密（实验）：PTRACE 在 libUE4 向量入口写入内存 BRK，SIGTRAP 取 x20/Q0 并按原 B 指令跳转；不复用 TwT 硬件断点槽");
+            ImGui::TextWrapped("解密方式未识别");
         ImGui::PopStyleColor();
     }
     qqly::ui::EndCard();
@@ -916,13 +929,14 @@ void DrawTabDecrypt()
         }
         qqly::ui::EndCard();
     }
-    else if (config.decrypt_method == 4 || config.decrypt_method == 5 || config.decrypt_method == 6)
+    else if (config.decrypt_method == 6 || config.decrypt_method == 7)
     {
-        const bool isBp2 = (config.decrypt_method == 5);
-        const bool isVecBp = (config.decrypt_method == 6);
+        // v98: 只保留最新的两套断点方案（3=method 6、4=method 7），二者共用同一条 vecbp 管线。
+        const bool isBp2 = false;
+        const bool isVecBp = true;
         if (qqly::ui::BeginCard("##card_dec_bp",
-                                isVecBp ? "断点解密3（明文向量 · vecbp）"
-                                        : (isBp2 ? "断点解密2（全量复刻 · bp2）" : "断点解密（TwT 硬件断点）")))
+                                config.decrypt_method == 7 ? "断点解密4（TwT 硬件断点 · vecbp）"
+                                                           : "断点解密3（明文向量 · vecbp）"))
         {
             const QingQingliyuanBreakpointDecrypt::Status bs =
                 QingQingliyuanBreakpointDecrypt::GetStatus();
@@ -994,21 +1008,10 @@ void DrawTabDecrypt()
             ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
             if (isVecBp)
             {
-                ImGui::TextWrapped("vecbp 明文向量（A 方案）：TwT 硬件执行断点挂在 libUE4+0x10451B58（函数入口第一条 ldr q0,[x1]，"
-                                   "安装前校验指令字 0x3DC00020）。命中时 x1 指向明文 FVector 源，直接读 3 个 float 作为世界坐标；"
-                                   "同步读 sp+0xE0 交叉校验，x1 不可信时用 sp+0xE0 兜底。结果按目标组件 x0（及 x0+0x160/0x168/0x16C/0x170/0x174）"
-                                   "写入坐标表，供 SampleCoordinate 绘制查询；8s 无命中自动轮换线程。");
-            }
-            else if (isBp2)
-            {
-                ImGui::TextWrapped("bp2 全量复刻：解析 libUE4 +0x200beb60 decryptFn 入口与 RET 候选，"
-                                   "附 GetComponentTransform (+0x102D20AC) 热探针自检；命中入口取 x0=FEncHandler*、"
-                                   "命中 RET 取 Q0 明文写入 8192 槽哈希表供 SampleCoordinate 查询，8s 无命中自动轮换线程。");
-            }
-            else
-            {
-                ImGui::TextWrapped("自动：解析 libUE4 +0x200beb60 解密入口与 RET，并附 libUE4+0x90F3410 调用点/返回地址双探针；"
-                                   "采集 x0=FEncHandler* 与 Q0 明文坐标，未命中时按 FEncHandler 校验回退与 Last-Good Hold。");
+                ImGui::TextWrapped("vecbp 明文向量（TwT 硬件执行断点）：断点挂在 libUE4+0x10451E40（B decryptFn 返回点，安装前校验指令字 0x17FFFFB8）。"
+                                   "命中时取 x20=目标组件、Q0 的 3 个 float 作为解密世界坐标，按组件 +0x238/+0x220/+0x210 及组件基址写入坐标表，"
+                                   "供 SampleCoordinate 绘制查询；仅当实体自身 Mesh/Root 变换已加密时才使用表值，内存明文可用（人机/未加密目标）时始终用每帧新鲜坐标。"
+                                   "8s 无命中自动轮换线程。method 7 与 method 6 共用这条已验证的 TwT 稳定管线。");
             }
             ImGui::PopStyleColor();
         }

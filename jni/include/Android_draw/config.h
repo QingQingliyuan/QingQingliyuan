@@ -100,7 +100,7 @@ struct Config {
     bool frame_unlock = false;          // 脱框时打开
 
     // ---- 解密方式（0=关闭 1=内存直读 2=UDP 3=外部模拟 4=断点解密 5=断点解密2） ----
-    int decrypt_method = 0;             // 0 关闭 / 1 内存直读+候选校验 / 2 UDP / 3 外部模拟 / 4 断点解密 / 5 断点解密2（全量复刻） / 6 断点解密3（明文向量）
+    int decrypt_method = 0;             // 0 关闭 / 1 内存直读+候选校验 / 2 UDP / 3 外部模拟 / 4 断点解密 / 5 断点解密2（全量复刻） / 6 断点解密3（明文向量） / 7 TwT硬件断点（稳定通道）
     // UDP 优先：开启时先用 UDP 坐标，命中不到再回落内存直读；
     // 关闭时反过来，只用内存坐标并顺便把 UDP 样本与 actor 就近绑定。
     bool udp_priority = true;
@@ -117,8 +117,6 @@ struct Config {
     // （函数入口第一条 ldr q0,[x1]），入口处 x1 指向明文 FVector 源、x0 指向写入目标组件
     // （明文写 x0+0x168、handler 在 x0+0x174）；命中即采 x1 的三浮点，读失败/不可信时回退 sp+0xE0。
     bool breakpoint_vec = false;
-    // experiment: decrypt_method==7 -> external PTRACE software (in-memory BRK) breakpoint.
-    bool breakpoint_sigtrap = false;
 
     // ---- v11 类名过滤 / 类名日志（追加在末尾，保证旧 ini 偏移不变）----
     bool class_filter_enable = false;   // 自定义类名过滤开关（默认关 = 全画）
@@ -522,6 +520,11 @@ public:
             config.decrypt_method = 0;
         else if (config.decrypt_method > 7)
             config.decrypt_method = 0;
+        else if (config.decrypt_method == 4 || config.decrypt_method == 5)
+            config.decrypt_method = 0; // v98: 断点解密1/2 已从主路删除，旧 ini 自动迁回“解密关”
+        if (config.decrypt_method != 6 && config.decrypt_method != 7 && methodInFile &&
+            config.decrypt_method >= 4 && config.decrypt_method <= 5)
+            config.decrypt_method = 0;
         // 旧 ini 没有 decrypt_method 时，从两个旧开关反推单选值，避免丢配置
         if (!methodInFile) {
             if (config.udp_decrypt)
@@ -538,14 +541,14 @@ public:
             config.decrypt_method = 0;
             config.config_revision = 1;
         }
-        // 单选组 → 开关，保持旧字段语义一致（0 关 / 1 坐标 / 2 UDP / 3 外部模拟 / 4 断点 / 5 断点2）
+        // 单选组 → 开关（v98: 只保留 0 关 / 1 坐标 / 2 UDP / 3 外部模拟 / 6 断点解密3 / 7 断点解密4）
         config.coordinate_decrypt = (config.decrypt_method == 1);
         config.udp_decrypt = (config.decrypt_method == 2);
         config.emu_decrypt = (config.decrypt_method == 3);
-        config.breakpoint_decrypt = (config.decrypt_method == 4);
-        config.breakpoint_decrypt_v2 = (config.decrypt_method == 5);
-        config.breakpoint_vec = (config.decrypt_method == 6);
-        config.breakpoint_sigtrap = (config.decrypt_method == 7);
+        config.breakpoint_decrypt = false;
+        config.breakpoint_decrypt_v2 = false;
+        // method 7 走 TwT 硬件执行断点稳定通道（与 method 6 同一套 vecbp 管线）。
+        config.breakpoint_vec = (config.decrypt_method == 6 || config.decrypt_method == 7);
 
         // QingQingliyuan DFM 移植字段 clamp
         if (config.dfm_run_mode < 0 || config.dfm_run_mode > 2)

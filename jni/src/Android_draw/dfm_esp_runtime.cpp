@@ -1108,6 +1108,28 @@ namespace
         }
         frame.team = tmTeam != 0 ? tmTeam : psTeam;
         frame.camp = tmCamp != 0 ? tmCamp : psCamp;
+        // v99: 队伍/阵营读取瞬时失败（pawn 刚切换、PlayerState 尚未复制）时 frame.team=0，
+        // 队友过滤会整帧失效（真机日志出现 selfTeam=0 + psTeam=101 + hide=0）。
+        // 同一个 World 内沿用上一次读到的非零队伍/阵营；World 变化时清空。
+        {
+            static uintptr_t s_teamWorld = 0;
+            static int s_lastTeam = 0;
+            static int s_lastCamp = 0;
+            if (frame.world != s_teamWorld)
+            {
+                s_teamWorld = frame.world;
+                s_lastTeam = 0;
+                s_lastCamp = 0;
+            }
+            if (frame.team != 0)
+                s_lastTeam = frame.team;
+            else if (s_lastTeam != 0)
+                frame.team = s_lastTeam;
+            if (frame.camp != 0)
+                s_lastCamp = frame.camp;
+            else if (s_lastCamp != 0)
+                frame.camp = s_lastCamp;
+        }
 
         // v10：POV 解析顺序
         //   1) 扫描缓存偏移（贴近 Pawn 的 POV）

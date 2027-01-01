@@ -11,14 +11,6 @@
 #include "driver/driver.h"
 #include "emu/emu_log.h"
 #include <dirent.h>
-#include <linux/elf.h>
-#include <signal.h>
-#include <sys/ptrace.h>
-#include <sys/syscall.h>
-#include <sys/uio.h>
-#include <sys/wait.h>
-#include <thread>
-#include <unistd.h>
 #endif
 
 #include <algorithm>
@@ -232,8 +224,14 @@ char g_last_error[160] = "-";
 //        明文路径为 str d0,[x0,#0x168] / add x8,x0,#0x170 / st1 {v0.s}[2],[x8]），
 //   x1 = 源 FVector 指针（入口瞬间已是明文，读 [x1] 三个 float 即可）。
 // 指令字静态已核：3dc00020(ldr q0,[x1]) b007e368 4e1c1fe0 396da108 7100091f 36000282。
+// v99: 采集点回到 libUE4+0x10451E40（B decryptFn 返回后，x20=目标组件、Q0=解密结果）。
+// v96–v98 曾改用函数入口 0x10451B58（ldr q0,[x1]）并按 x0/x1 取值：该入口对所有组件的
+// FEncVector(+0x160) 拷贝都会触发，其中明文组件（handler=0xFFFF）拷进来的往往不是变换平移
+// （真机日志出现 (0,0,21034.3)、(-9827,0,0) 等同值落到多个 actor 的 root 键上），
+// 写进坐标表后把人机原本每帧新鲜的 Mesh 坐标覆盖成 85~130 米外的定值——即“框不跟人”。
+// 解密分支（B 点）只对加密组件触发，Q0 才是真正的明文变换，故恢复为唯一采集点。
 constexpr uint64_t kVecBpEntryOff = 0x10451E40ULL;
-constexpr uint32_t kVecBpEntryInsn = 0x17FFFFB8U; // v52: b 0x10451d20?decryptFn ???????Q0=??????
+constexpr uint32_t kVecBpEntryInsn = 0x17FFFFB8U; // b decryptFn
 constexpr uint64_t kVecBpStackOff = 0xE0ULL;       // 命中瞬间栈上明文 FVector 交叉校验点
 constexpr uint64_t kVecBpVecOff = 0x168ULL;        // 目标组件明文向量落点
 constexpr uint64_t kVecBpHandlerOff = 0x174ULL;    // 目标组件 handler Index
@@ -1116,6 +1114,7 @@ void ProcessVecHit(const twt_bp_hit_item &it, uint64_t expected_pc)
 {
     (void)expected_pc;
     const twt_bp_user_pt_regs &r = it.regs_info;
+    // B 点：x20=目标组件，Q0=解密后的明文向量（12 字节）。
     const uint64_t comp = r.regs[20] & kPtrMask;
     const uint64_t pc = r.pc & kPtrMask;
     ++g_vec_hits;
@@ -1153,13 +1152,13 @@ void ProcessVecHit(const twt_bp_hit_item &it, uint64_t expected_pc)
     std::memcpy(d.vec3_b, q0v, sizeof(q0v));
     std::memcpy(d.vec3_a, q0v, sizeof(q0v));
 
-    // ?? component+0x238?root_tf_handler / mesh_tf_handler?? BuildCoordinateKeys ????
-    // ?? component+0x220 / +0x210 / component ???root_direct / mesh_direct??
+    // 写入 BuildCoordinateKeys 实际查询的四份键：+0x238 handler（root_tf_handler /
+    // mesh_tf_handler）、+0x220 translation、+0x210 transform base、组件基址。
     const uint64_t storeOffsets[] = {
         kCompTransformHandlerOff, // 0x238 handler
         kCompTranslationOff,      // 0x220 translation
         kCompTransformOff,        // 0x210 transform base
-        0ULL,                     // component ??
+        0ULL,                     // component base
     };
     bool storedAny = false;
     for (size_t i = 0; i < sizeof(storeOffsets) / sizeof(storeOffsets[0]); ++i)
@@ -1174,342 +1173,6 @@ void ProcessVecHit(const twt_bp_hit_item &it, uint64_t expected_pc)
     if (!storedAny)
         ++g_vec_dropped;
 }
-
-#ifdef __ANDROID__
-// ===== experiment: external PTRACE software (in-memory BRK) breakpoint =====
-// Based on origin/feat/breakpoint-decrypt notes: replace the target instruction with
-// BRK #0, receive the thread's SIGTRAP in our own tracer thread, sample Q0/x20, then
-// emulate the original unconditional branch by setting PC. The kernel text is never
-// patched; only this process' private executable page is changed through PTRACE_POKEDATA.
-struct SigTrapGpr
-{
-    uint64_t regs[31]{};
-    uint64_t sp = 0;
-    uint64_t pc = 0;
-    uint64_t pstate = 0;
-};
-struct alignas(16) SigTrapFpsimd
-{
-    unsigned __int128 vregs[32]{};
-    uint32_t fpsr = 0;
-    uint32_t fpcr = 0;
-    uint32_t reserved = 0;
-} __attribute__((aligned(16)));
-struct SigTrapRuntime
-{
-    std::thread worker;
-    std::atomic<bool> stop{false};
-    std::atomic<bool> running{false};
-    std::atomic<bool> attached{false};
-    std::atomic<bool> gotHit{false};
-    std::atomic<uint64_t> hits{0};
-    std::atomic<uint64_t> dropped{0};
-    std::atomic<int> lastErrno{0};
-    std::atomic<int32_t> tid{0};
-    uint64_t pid = 0;
-    uint64_t bpPc = 0;
-    uint64_t origWord = 0;
-    uint64_t startMs = 0;
-    std::mutex hitMu;
-    std::vector<twt_bp_hit_item> pending;
-};
-SigTrapRuntime g_sigtrap;
-uint64_t g_sigtrap_lastTryMs = 0;
-
-int32_t FindGameThreadTid(int32_t pid)
-{
-    char dir[80]{};
-    std::snprintf(dir, sizeof(dir), "/proc/%d/task", pid);
-    DIR *d = opendir(dir);
-    if (!d)
-        return 0;
-    int32_t fallback = 0;
-    int32_t best = 0;
-    dirent *e = nullptr;
-    while ((e = readdir(d)) != nullptr)
-    {
-        if (e->d_name[0] < '0' || e->d_name[0] > '9')
-            continue;
-        const int32_t tid = std::atoi(e->d_name);
-        if (tid <= 0)
-            continue;
-        if (fallback == 0)
-            fallback = tid;
-        char cp[112]{};
-        std::snprintf(cp, sizeof(cp), "/proc/%d/task/%d/comm", pid, tid);
-        FILE *f = std::fopen(cp, "r");
-        if (!f)
-            continue;
-        char name[64]{};
-        if (std::fgets(name, sizeof(name), f))
-        {
-            std::string s(name);
-            while (!s.empty() && (s.back() == '\n' || s.back() == '\r'))
-                s.pop_back();
-            if (s == "GameThread")
-                best = tid;
-        }
-        std::fclose(f);
-        if (best != 0)
-            break;
-    }
-    closedir(d);
-    return best != 0 ? best : fallback;
-}
-
-bool SigTrapGetRegs(int32_t tid, SigTrapGpr &gpr, SigTrapFpsimd &fp)
-{
-    iovec iov{&gpr, sizeof(gpr)};
-    if (ptrace(PTRACE_GETREGSET, tid, reinterpret_cast<void *>(NT_PRSTATUS), &iov) != 0)
-        return false;
-    iovec fiov{&fp, sizeof(fp)};
-    if (ptrace(PTRACE_GETREGSET, tid, reinterpret_cast<void *>(NT_PRFPREG), &fiov) != 0)
-        return false;
-    return true;
-}
-
-void SigTrapWorker(int32_t pid, int32_t tid, uint64_t bpPc, uint32_t originalInsn)
-{
-    auto fail = [&](const char *stage) {
-        const int e = errno;
-        g_sigtrap.lastErrno.store(e);
-        EMU_LOGW("sigtrap: %s failed tid=%d pid=%d errno=%d(%s)", stage, tid, pid, e, std::strerror(e));
-        g_sigtrap.running.store(false);
-    };
-    errno = 0;
-    if (ptrace(PTRACE_ATTACH, tid, nullptr, nullptr) != 0)
-    {
-        fail("PTRACE_ATTACH");
-        return;
-    }
-    int status = 0;
-    if (waitpid(tid, &status, __WALL) != tid || !WIFSTOPPED(status))
-    {
-        fail("waitpid attach");
-        ptrace(PTRACE_DETACH, tid, nullptr, nullptr);
-        g_sigtrap.running.store(false);
-        return;
-    }
-    errno = 0;
-    const long word = ptrace(PTRACE_PEEKDATA, tid, reinterpret_cast<void *>(bpPc), nullptr);
-    if (errno != 0)
-    {
-        fail("PTRACE_PEEKDATA");
-        ptrace(PTRACE_DETACH, tid, nullptr, nullptr);
-        g_sigtrap.running.store(false);
-        return;
-    }
-    const uint32_t insn = static_cast<uint32_t>(static_cast<uint64_t>(word) & 0xffffffffULL);
-    if (insn != originalInsn)
-    {
-        errno = EINVAL;
-        EMU_LOGW("sigtrap: unexpected insn at 0x%llX got=0x%08X want=0x%08X",
-                 static_cast<unsigned long long>(bpPc), insn, originalInsn);
-        fail("instruction check");
-        ptrace(PTRACE_DETACH, tid, nullptr, nullptr);
-        g_sigtrap.running.store(false);
-        return;
-    }
-    g_sigtrap.pid = static_cast<uint64_t>(pid);
-    g_sigtrap.bpPc = bpPc;
-    g_sigtrap.origWord = static_cast<uint64_t>(word);
-    const uint64_t patched = (static_cast<uint64_t>(word) & 0xffffffff00000000ULL) | 0xD4200000ULL; // BRK #0
-    if (ptrace(PTRACE_POKEDATA, tid, reinterpret_cast<void *>(bpPc), reinterpret_cast<void *>(patched)) != 0)
-    {
-        fail("PTRACE_POKEDATA insert BRK");
-        ptrace(PTRACE_DETACH, tid, nullptr, nullptr);
-        g_sigtrap.running.store(false);
-        return;
-    }
-    g_sigtrap.attached.store(true);
-    g_sigtrap.lastErrno.store(0);
-    EMU_LOGI("sigtrap: armed tid=%d pid=%d pc=0x%llX orig=0x%08X -> BRK#0 (software memory breakpoint, no TwT slot)",
-             tid, pid, static_cast<unsigned long long>(bpPc), originalInsn);
-    if (ptrace(PTRACE_CONT, tid, nullptr, nullptr) != 0)
-    {
-        fail("PTRACE_CONT initial");
-        goto cleanup;
-    }
-    for (;;)
-    {
-        if (g_sigtrap.stop.load())
-            break;
-        const pid_t w = waitpid(tid, &status, __WALL);
-        if (w != tid)
-        {
-            if (w < 0 && errno == EINTR)
-                continue;
-            if (!g_sigtrap.stop.load())
-                fail("waitpid trap");
-            break;
-        }
-        if (WIFEXITED(status) || WIFSIGNALED(status))
-        {
-            EMU_LOGW("sigtrap: target thread %d ended", tid);
-            break;
-        }
-        if (!WIFSTOPPED(status))
-            continue;
-        const int sig = WSTOPSIG(status);
-        if (sig == SIGTRAP)
-        {
-            SigTrapGpr gpr{};
-            SigTrapFpsimd fp{};
-            if (SigTrapGetRegs(tid, gpr, fp))
-            {
-                twt_bp_hit_item item{};
-                item.task_id = static_cast<uint64_t>(tid);
-                item.hit_addr = bpPc;
-                item.hit_time = NowMs();
-                for (int i = 0; i < 31; ++i)
-                    item.regs_info.regs[i] = gpr.regs[i];
-                item.regs_info.sp = gpr.sp;
-                item.regs_info.pc = gpr.pc;
-                item.regs_info.pstate = gpr.pstate;
-                std::memcpy(item.regs_info.vregs, fp.vregs, sizeof(fp.vregs));
-                {
-                    std::lock_guard<std::mutex> lock(g_sigtrap.hitMu);
-                    if (g_sigtrap.pending.size() < 512)
-                        g_sigtrap.pending.push_back(item);
-                    else
-                        g_sigtrap.dropped.fetch_add(1);
-                }
-                g_sigtrap.hits.fetch_add(1);
-                // 0x17FFFFB8 = b #-0x120. BRK consumed the PC; redirect to the original branch target.
-                int32_t imm26 = static_cast<int32_t>(originalInsn & 0x03ffffffU);
-                if (imm26 & 0x02000000)
-                    imm26 |= static_cast<int32_t>(0xFC000000U); // sign-extend imm26
-                const int64_t disp = static_cast<int64_t>(imm26) * 4LL;
-                gpr.pc = bpPc + static_cast<uint64_t>(disp);
-                iovec oiov{&gpr, sizeof(gpr)};
-                if (ptrace(PTRACE_SETREGSET, tid, reinterpret_cast<void *>(NT_PRSTATUS), &oiov) != 0)
-                    fail("PTRACE_SETREGSET pc redirect");
-            }
-            else
-            {
-                fail("PTRACE_GETREGSET");
-            }
-            if (ptrace(PTRACE_CONT, tid, nullptr, nullptr) != 0)
-            {
-                fail("PTRACE_CONT after trap");
-                break;
-            }
-            continue;
-        }
-        if (sig == SIGSTOP && g_sigtrap.stop.load())
-            break;
-        // SIGSTOP from an external source: resume it; other signals are forwarded to the tracee.
-        if (ptrace(PTRACE_CONT, tid, nullptr, reinterpret_cast<void *>(static_cast<intptr_t>(sig == SIGSTOP ? 0 : sig))) != 0)
-        {
-            fail("PTRACE_CONT signal");
-            break;
-        }
-    }
-cleanup:
-    if (g_sigtrap.attached.exchange(false))
-    {
-        const uint64_t restore = g_sigtrap.origWord;
-        if (restore != 0)
-            ptrace(PTRACE_POKEDATA, tid, reinterpret_cast<void *>(bpPc), reinterpret_cast<void *>(restore));
-        ptrace(PTRACE_DETACH, tid, nullptr, nullptr);
-        syscall(SYS_tgkill, pid, tid, SIGCONT);
-        EMU_LOGI("sigtrap: detach tid=%d restored orig instruction", tid);
-    }
-    g_sigtrap.running.store(false);
-}
-
-void StopSigTrap()
-{
-    if (!g_sigtrap.worker.joinable())
-        return;
-    g_sigtrap.stop.store(true);
-    if (g_sigtrap.attached.load())
-    {
-        const int32_t tid = g_sigtrap.tid.load();
-        if (tid > 0)
-            syscall(SYS_tgkill, static_cast<int32_t>(g_sigtrap.pid), tid, SIGSTOP);
-    }
-    g_sigtrap.worker.join();
-    g_sigtrap.running.store(false);
-    g_sigtrap.attached.store(false);
-    g_sigtrap.stop.store(false);
-    std::lock_guard<std::mutex> lock(g_sigtrap.hitMu);
-    g_sigtrap.pending.clear();
-}
-
-void TickSigTrap(int32_t pid, uint64_t libUE4)
-{
-    const uint64_t now = NowMs();
-    const uint64_t pc = libUE4 + kVecBpEntryOff;
-    const bool targetChanged = g_sigtrap.pid != 0 &&
-        (g_sigtrap.pid != static_cast<uint64_t>(pid) || g_sigtrap.bpPc != pc);
-    if (targetChanged || !g_sigtrap.running.load())
-    {
-        if (g_sigtrap.worker.joinable())
-            StopSigTrap();
-        if (now - g_sigtrap_lastTryMs < 2500 && !targetChanged)
-        {
-            std::snprintf(g_phase, sizeof(g_phase), "SIGTRAP attach失败");
-            return;
-        }
-        g_sigtrap_lastTryMs = now;
-        const int32_t tid = FindGameThreadTid(pid);
-        if (tid <= 0)
-        {
-            std::snprintf(g_phase, sizeof(g_phase), "找不到GameThread");
-            return;
-        }
-        g_sigtrap.stop.store(false);
-        g_sigtrap.pid = static_cast<uint64_t>(pid);
-        g_sigtrap.bpPc = pc;
-        g_sigtrap.tid.store(tid);
-        g_sigtrap.lastErrno.store(0);
-        g_sigtrap.startMs = now;
-        g_bp_tid = tid;
-        std::snprintf(g_bp_tid_name, sizeof(g_bp_tid_name), "GameThread/SIGTRAP");
-        g_vec_pc = pc;
-        g_vec_handle = 0;
-        g_vec_hits = 0;
-        g_vec_dropped = 0;
-        g_logged_vec_hits = 0;
-        std::snprintf(g_phase, sizeof(g_phase), "SIGTRAP armed");
-        g_sigtrap.running.store(true);
-        g_sigtrap.worker = std::thread([pid, tid, pc]() { SigTrapWorker(pid, tid, pc, kVecBpEntryInsn); });
-        EMU_LOGI("sigtrap: start pid=%d tid=%d pc=0x%llX", pid, tid, static_cast<unsigned long long>(pc));
-    }
-    std::vector<twt_bp_hit_item> batch;
-    {
-        std::lock_guard<std::mutex> lock(g_sigtrap.hitMu);
-        batch.swap(g_sigtrap.pending);
-    }
-    for (const twt_bp_hit_item &it : batch)
-        ProcessVecHit(it, pc);
-    g_entry_hits = g_vec_hits;
-    g_ret_hits = 0;
-    g_probe_hits = 0;
-    g_probe_ret_hits = 0;
-    g_total_hits = g_vec_hits;
-    g_pending = 0;
-    g_installed = g_sigtrap.attached.load();
-    const uint64_t elapsed = now >= g_sigtrap.startMs ? now - g_sigtrap.startMs : 0;
-    if (now - g_last_stats_log_ms >= 1000)
-    {
-        g_last_stats_log_ms = now;
-        const SampleStats gs = GlobalSampleContext().GetStats();
-        EMU_LOGI("sigtrap: progress phase=%s tid=%d pc=0x%llX elapsed=%llums traps=%llu entry=%llu stored=%llu hits=%llu miss=%llu fb=%llu hold=%llu errno=%d",
-                 g_phase, g_bp_tid, static_cast<unsigned long long>(pc),
-                 static_cast<unsigned long long>(elapsed),
-                 static_cast<unsigned long long>(g_sigtrap.hits.load()),
-                 static_cast<unsigned long long>(g_vec_hits),
-                 static_cast<unsigned long long>(gs.stored),
-                 static_cast<unsigned long long>(gs.table_hits),
-                 static_cast<unsigned long long>(gs.table_misses),
-                 static_cast<unsigned long long>(gs.fallback_hits),
-                 static_cast<unsigned long long>(gs.hold_hits),
-                 g_sigtrap.lastErrno.load());
-    }
-}
-#endif // __ANDROID__
 
 void ProcessHit(const twt_bp_hit_item &it, uint64_t expected_pc)
 {
@@ -2034,26 +1697,42 @@ bool StoreHitRecordIn(SampleContext &ctx, const HitDecoded &decoded, uint64_t ti
     const uint64_t ts = timestamp_ms != 0 ? timestamp_ms : NowMs();
     std::lock_guard<std::mutex> lock(impl->table_mu);
     const uint32_t idx = HashSlot(normKey);
+    uint32_t chosen = 0;
+    bool found = false;
+    uint32_t victimSlot = 0;
+    uint64_t victimSeq = UINT64_MAX;
     for (uint32_t probe = 0; probe < 64; ++probe)
     {
-        Slot &s = impl->slots[(idx + probe) & (kHashSlots - 1)];
-        if (!s.used || s.key == normKey)
+        const uint32_t slotIndex = (idx + probe) & (kHashSlots - 1);
+        const Slot &candidate = impl->slots[slotIndex];
+        if (!candidate.used || candidate.key == normKey)
         {
-            s.used = true;
-            s.key = normKey;
-            s.tag = decoded.tag;
-            std::memcpy(s.a, decoded.vec3_a, sizeof(s.a));
-            std::memcpy(s.b, decoded.vec3_b, sizeof(s.b));
-            s.seq = ++impl->seq;
-            s.ts_ms = ts;
-            s.src_base = decoded.src_base;
-            s.store_off = decoded.src_store_off;
-            impl->stored.fetch_add(1, std::memory_order_relaxed);
-            return true;
+            chosen = slotIndex;
+            found = true;
+            break;
+        }
+        // v91: 表满时淘汰局部探测窗口里最久未更新的槽，不再静默丢弃新玩家。
+        if (candidate.seq < victimSeq)
+        {
+            victimSeq = candidate.seq;
+            victimSlot = slotIndex;
         }
     }
-    impl->dropped.fetch_add(1, std::memory_order_relaxed);
-    return false;
+    if (!found)
+        chosen = victimSlot;
+
+    Slot &s = impl->slots[chosen];
+    s.used = true;
+    s.key = normKey;
+    s.tag = decoded.tag;
+    std::memcpy(s.a, decoded.vec3_a, sizeof(s.a));
+    std::memcpy(s.b, decoded.vec3_b, sizeof(s.b));
+    s.seq = ++impl->seq;
+    s.ts_ms = ts;
+    s.src_base = decoded.src_base;
+    s.store_off = decoded.src_store_off;
+    impl->stored.fetch_add(1, std::memory_order_relaxed);
+    return true;
 }
 
 bool StoreHitRecord(const HitDecoded &decoded, uint64_t timestamp_ms)
@@ -2200,6 +1879,36 @@ bool SampleCoordinateIn(SampleContext &ctx, const SampleRequest &req, SampleResu
     CoordTableMatch bpMatch{};
     const bool bpAny = QueryCoordinateTableIn(
         ctx, cleanActor, cleanRoot, cleanMesh, req.max_bp_age_ms, bpMatch, nowMs);
+
+    // v99: 内存里已是明文的实体（人机 / 未加密目标）每帧都能读到新鲜的 Mesh/Root 平移，
+    // 不能再被断点表记录覆盖。真机日志证明表记录存在键错配：多个 actor 的 root 键上出现
+    // 同一个定值（如 (0,0,21034.3)），覆盖后人机框被钉在 85~130 米外，即“框不跟人”。
+    // 只有 Root/Mesh 变换加密或不可读时才允许使用表值。
+    bool bpAnyUsable = bpAny;
+    if (bpAny && req.prefer_plain_source)
+    {
+        FEncTransformData plainTf{};
+        bool plainOk = false;
+        if (IsValidUserPtr(cleanMesh) &&
+            ReadFEncTransform(cleanMesh + kCompTransformOff, plainTf, req.read_mem, req.read_ctx) &&
+            !plainTf.handler.IsEncrypted() && IsValidWorldCoord(plainTf.translation))
+        {
+            plainOk = true;
+        }
+        if (!plainOk && IsValidUserPtr(cleanRoot) &&
+            ReadFEncTransform(cleanRoot + kCompTransformOff, plainTf, req.read_mem, req.read_ctx) &&
+            !plainTf.handler.IsEncrypted() && IsValidWorldCoord(plainTf.translation))
+        {
+            plainOk = true;
+        }
+        if (plainOk)
+        {
+            out.table_skipped_plain = true;
+            // 直接返回“无外部采样”：既不取表值，也不进入 Last-Good Hold，
+            // 否则上一帧的表值会以 hold 形式继续覆盖调用方读到的每帧新鲜 Mesh 坐标。
+            return false;
+        }
+    }
 
     bool haveCandidate = false;
     SampleSource candSource = SampleSource::None;
@@ -2391,7 +2100,18 @@ bool SampleCoordinateIn(SampleContext &ctx, const SampleRequest &req, SampleResu
     EntitySampleHistory &hist = impl->sample_history[entityKey];
     hist.last_seen_frame = req.frame_index;
 
-    const float thresholdCm = std::max(10.0f, req.jump_threshold_cm);
+    // v90: 人物快照约 900ms 才准备一次（120fps 下 frame_index 间隔约 108）。
+    // 跳变阈值按帧数线性放宽：正常奔跑 900ms 位移约 450~600cm，旧逻辑仍按
+    // 单帧 100cm 比较，会把正在跑动的角色误判为瞬移并在快照刷新时整段漏掉。
+    // 采样间隔越大允许位移越大；逐帧采样时仍保持原阈值。
+    const uint32_t sampleFrameGap =
+        (hist.has_last_good && req.frame_index >= hist.last_good_frame)
+            ? (req.frame_index - hist.last_good_frame)
+            : 0;
+    const float jumpFrameScale =
+        static_cast<float>(std::max<uint32_t>(1, sampleFrameGap));
+    const float thresholdCm =
+        std::max(10.0f, req.jump_threshold_cm * std::min(8.0f, jumpFrameScale * 0.25f));
     const uint32_t maxHold = std::max<uint32_t>(1, req.hold_max_frames);
     const bool holdWindowOk =
         hist.has_last_good &&
@@ -2643,27 +2363,8 @@ void Tick(int32_t pid, uint64_t libUE4)
     (void)libUE4;
     return;
 #else
-    if (config.breakpoint_sigtrap)
-    {
-        if (pid <= 0 || libUE4 == 0)
-            return;
-        if (g_active_mode != 0 && g_active_mode != 4)
-            Reset();
-        g_active_mode = 4;
-        g_was_wanted = true;
-        g_pid = pid;
-        g_base = libUE4;
-        if (g_start_ms == 0)
-            g_start_ms = NowMs();
-        TickSigTrap(pid, libUE4);
-        return;
-    }
-    if (g_sigtrap.worker.joinable())
-        StopSigTrap();
-    const int wantMode =
-        config.breakpoint_vec ? 3
-                              : (config.breakpoint_decrypt_v2 ? 2
-                                                              : (config.breakpoint_decrypt ? 1 : 0));
+    // v98: 主路只保留 vecbp（断点解密3=m6 / 断点解密4=m7）；旧的 mode1/mode2 断点解密不再启用。
+    const int wantMode = config.breakpoint_vec ? 3 : 0;
     if (wantMode == 0)
     {
         if (g_was_wanted)
