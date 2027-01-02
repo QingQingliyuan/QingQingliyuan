@@ -2,9 +2,9 @@
 //
 // 运行模型：
 //   渲染线程  Tick()        只改共享的 pid/libUE4/gen 与开关，按需起停工作线程；
-//   采样线程  bp_sample.cpp 把需要解密的组件指针塞进固定槽队列（EnqueueEncryptedComponent）；
-//   工作线程  WorkerLoop()  每 40ms 取一批组件 -> 读 handler/密文 -> Unicorn 跑 decryptFn -> 写坐标表。
-// Unicorn 引擎、懒映射页表与结果缓存全部只在工作线程访问；统计量为原子量，供 HUD/心跳读取。
+//   ESP 循环  EnqueueComponent() 把需要解密的组件指针塞进本方式自己的固定槽队列，Lookup() 查结果表；
+//   工作线程  WorkerLoop()  每 40ms 取一批组件 -> 读 handler/密文 -> Unicorn 跑 decryptFn -> 写结果表。
+// Unicorn 引擎、懒映射页表与结果缓存全部只在工作线程访问；登记队列与结果表用互斥锁保护；统计量为原子量。
 //
 // Unicorn 侧沿用本仓库 method=3 已验证过的原语：
 //   - 懒映射：目标页按需经驱动读入（数据页每轮失效、代码页保留）；
@@ -17,7 +17,7 @@
 
 #include "config.h"
 #include "coord_driver_bridge.h"
-#include "decrypt/breakpoint_decrypt.h"
+#include "decrypt/fenc_fields.h"
 #include "emu_log.h"
 #include "emu_runtime.h"
 #include "pauth_helper.h"
@@ -78,7 +78,7 @@ struct Counters
 {
     std::atomic<uint64_t> runs{0}, ok{0}, cacheHits{0}, fail{0}, failTimeout{0}, failUnmapped{0},
         failInvalid{0}, failOther{0}, plainSkips{0}, stored{0}, codePages{0}, pacgaCount{0},
-        svcCount{0}, emuTotalUs{0};
+        svcCount{0}, emuTotalUs{0}, lookups{0}, lookupHits{0};
     std::atomic<uint32_t> queued{0}, backoff{0};
 };
 
@@ -131,6 +131,35 @@ struct WorkerState
 };
 WorkerState g_w;           // 仅工作线程访问
 bool g_returned = false;   // 仅工作线程（hook）访问
+
+// ---------------------------------------------------------------- 登记队列 + 结果表（本方式自有，不借用任何其它解密方式）
+constexpr size_t kQueueSlots = 256;
+constexpr size_t kResultSlots = 256;
+std::mutex g_ioMu;
+uint64_t g_queue[kQueueSlots] = {};
+
+struct ResultSlot
+{
+    uint64_t comp = 0;
+    float xyz[3] = {0.0f, 0.0f, 0.0f};
+    uint64_t ts = 0;
+    uint16_t index = 0;
+};
+ResultSlot g_results[kResultSlots];
+
+inline uint32_t SlotHash(uint64_t key) noexcept
+{
+    key ^= key >> 29;
+    key *= 0xBF58476D1CE4E5B9ULL;
+    key ^= key >> 32;
+    return static_cast<uint32_t>(key) & static_cast<uint32_t>(kResultSlots - 1);
+}
+
+void StoreResult(uint64_t comp, uint16_t index, const float xyz[3], uint64_t ts)
+{
+    std::lock_guard<std::mutex> lock(g_ioMu);
+    g_results[SlotHash(comp)] = ResultSlot{comp, {xyz[0], xyz[1], xyz[2]}, ts, index};
+}
 
 enum Reason : int
 {
@@ -547,7 +576,7 @@ Reason RunDecrypt(uint64_t comp, const uint8_t cipher[16], float out[3])
     const uint64_t zero = 0;
     for (uint64_t i = 1; i <= 28; ++i)
         uc_reg_write(uc, UC_ARM64_REG_X0 + static_cast<int>(i), &zero);
-    uint64_t x0 = comp + QingQingliyuanBreakpointDecrypt::kCompTransformHandlerOff; // &handler（Index/bEnc/flags）
+    uint64_t x0 = comp + QingQingliyuanFEnc::kCompTransformHandlerOff; // &handler（Index/bEnc/flags）
     uint64_t lr = kTrampoline;
     uint64_t sp = kStackSp;
     uint64_t tls = g_w.tls;
@@ -575,7 +604,7 @@ Reason RunDecrypt(uint64_t comp, const uint8_t cipher[16], float out[3])
     uint8_t q0[16];
     uc_reg_read(uc, UC_ARM64_REG_Q0, q0);
     std::memcpy(out, q0, 12);
-    if (!QingQingliyuanBreakpointDecrypt::IsValidWorldCoord(out))
+    if (!QingQingliyuanFEnc::IsValidWorldCoord(out))
         return DK_INVALID;
     return DK_OK;
 }
@@ -589,15 +618,15 @@ bool ProcessComponent(uint64_t comp)
 
     uint32_t rawHandler = 0;
     uint8_t cipher[16];
-    if (!CoordDriverBridge::Read(comp + QingQingliyuanBreakpointDecrypt::kCompTransformHandlerOff, &rawHandler, sizeof(rawHandler)) ||
-        !CoordDriverBridge::Read(comp + QingQingliyuanBreakpointDecrypt::kCompTranslationOff, cipher, sizeof(cipher)))
+    if (!CoordDriverBridge::Read(comp + QingQingliyuanFEnc::kCompTransformHandlerOff, &rawHandler, sizeof(rawHandler)) ||
+        !CoordDriverBridge::Read(comp + QingQingliyuanFEnc::kCompTranslationOff, cipher, sizeof(cipher)))
     {
         g_c.failOther.fetch_add(1, std::memory_order_relaxed);
         g_c.fail.fetch_add(1, std::memory_order_relaxed);
         return false;
     }
-    const QingQingliyuanBreakpointDecrypt::FEncHandler h =
-        QingQingliyuanBreakpointDecrypt::DecodeFEncHandler(rawHandler);
+    const QingQingliyuanFEnc::FEncHandler h =
+        QingQingliyuanFEnc::DecodeFEncHandler(rawHandler);
     if (!h.IsEncrypted())
     {
         g_c.plainSkips.fetch_add(1, std::memory_order_relaxed);
@@ -660,8 +689,10 @@ bool ProcessComponent(uint64_t comp)
         g_c.ok.fetch_add(1, std::memory_order_relaxed);
     }
 
-    if (QingQingliyuanBreakpointDecrypt::StoreEmulatedCoordinate(comp, h.index, plain, now))
+    StoreResult(comp, h.index, plain, now);
+    {
         g_c.stored.fetch_add(1, std::memory_order_relaxed);
+    }
     if (fresh)
     {
         const uint64_t ok = g_c.ok.load(std::memory_order_relaxed);
@@ -694,7 +725,18 @@ void WorkerLoop()
         if (ResolvePipeline())
         {
             uint64_t comps[kMaxPerCycle];
-            const size_t n = QingQingliyuanBreakpointDecrypt::DrainEncryptedComponents(comps, kMaxPerCycle);
+            size_t n = 0;
+            {
+                std::lock_guard<std::mutex> lock(g_ioMu);
+                for (size_t i = 0; i < kQueueSlots && n < kMaxPerCycle; ++i)
+                {
+                    if (g_queue[i] != 0)
+                    {
+                        comps[n++] = g_queue[i];
+                        g_queue[i] = 0;
+                    }
+                }
+            }
             g_c.queued.store(static_cast<uint32_t>(n), std::memory_order_relaxed);
             uint32_t backoff = 0;
             for (size_t i = 0; i < n; ++i)
@@ -749,11 +791,54 @@ void StopWorker()
     CloseEngine(); // 工作线程已退出，引擎可在此释放
     g_w.cache.clear();
     g_w.gen = 0;
+    {
+        std::lock_guard<std::mutex> lock(g_ioMu);
+        for (size_t i = 0; i < kQueueSlots; ++i)
+            g_queue[i] = 0;
+        for (size_t i = 0; i < kResultSlots; ++i)
+            g_results[i] = ResultSlot{};
+    }
     g_attached.store(false, std::memory_order_relaxed);
     g_pipelineOk.store(false, std::memory_order_relaxed);
 }
 
 } // namespace
+
+void EnqueueComponent(uint64_t component) noexcept
+{
+    constexpr uint64_t kPtrMask = 0x00FFFFFFFFFFFFFFULL;
+    const uint64_t clean = component & kPtrMask;
+    if (clean < 0x10000001ULL || clean > 0xFFFFFFFFFFULL || (clean & 7ULL) != 0ULL)
+        return;
+    // 固定槽：同一组件反复登记只占一槽；哈希冲突时后到者覆盖，前者下一帧会被再次登记。
+    const uint32_t idx = SlotHash(clean) & static_cast<uint32_t>(kQueueSlots - 1);
+    std::lock_guard<std::mutex> lock(g_ioMu);
+    g_queue[idx] = clean;
+}
+
+bool Lookup(uint64_t component, float out[3], uint64_t maxAgeMs, uint64_t *ageMs) noexcept
+{
+    constexpr uint64_t kPtrMask = 0x00FFFFFFFFFFFFFFULL;
+    const uint64_t clean = component & kPtrMask;
+    if (out == nullptr || clean == 0)
+        return false;
+    const uint64_t now = NowMs();
+    ResultSlot slot{};
+    {
+        std::lock_guard<std::mutex> lock(g_ioMu);
+        slot = g_results[SlotHash(clean)];
+    }
+    g_c.lookups.fetch_add(1, std::memory_order_relaxed);
+    if (slot.comp != clean || slot.ts == 0 || now < slot.ts || now - slot.ts > maxAgeMs)
+        return false;
+    out[0] = slot.xyz[0];
+    out[1] = slot.xyz[1];
+    out[2] = slot.xyz[2];
+    if (ageMs != nullptr)
+        *ageMs = now - slot.ts;
+    g_c.lookupHits.fetch_add(1, std::memory_order_relaxed);
+    return true;
+}
 
 void Tick(bool enabled, pid_t pid, uint64_t libUE4)
 {
@@ -830,6 +915,8 @@ Status GetStatus()
     s.svcCount = g_c.svcCount.load(std::memory_order_relaxed);
     s.queued = g_c.queued.load(std::memory_order_relaxed);
     s.backoff = g_c.backoff.load(std::memory_order_relaxed);
+    s.lookups = g_c.lookups.load(std::memory_order_relaxed);
+    s.lookupHits = g_c.lookupHits.load(std::memory_order_relaxed);
     s.avgEmuUs = s.runs != 0 ? g_c.emuTotalUs.load(std::memory_order_relaxed) / s.runs : 0;
     return s;
 }

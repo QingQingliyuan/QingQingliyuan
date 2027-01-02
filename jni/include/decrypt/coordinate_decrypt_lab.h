@@ -3,11 +3,10 @@
 // ============================================================================
 //  coordinate_decrypt_lab.h —— 四路坐标解密统一测试实验室
 //
-//  汇总并暴露四路坐标解密/解码能力，并提供完全离线的合成测试向量自检：
+//  汇总并暴露三路坐标解密/解码能力的离线合成测试向量自检（v107: 旧外部模拟指纹轨随 BridgeLocator 一并删除）：
 //    1. UDP 解密（KeyProvider 4 跳链 + Decoder RC4/33进制/Deflate + CoordinateTable）
 //    2. 断点解密（FEnc 门禁 + 栈切片 + SampleContext 隔离哈希表 + 合成 ReadMemFn + Hold）
-//    3. 外部模拟（SimulationCoordinateRuntime 状态机 + MappingEngine 四档仲裁与隔离）
-//    4. 纯算法解码（PureCoordinateDecoder：字节切片/RingPool RPN/Algorithm2/边界声明）
+//    3. 纯算法解码（PureCoordinateDecoder：字节切片/RingPool RPN/Algorithm2/边界声明）
 //
 //  约束：所有自检均基于离线合成测试向量（is_synthetic = true），不接触驱动、不运行游戏，
 //        绝不污染全局运行态或伪造真机解密成功结论。
@@ -32,11 +31,10 @@ enum class TrackId : std::uint8_t
 {
     Udp = 0,
     Breakpoint = 1,
-    ExternalSim = 2,
-    PureAlgorithm = 3,
+    PureAlgorithm = 2,
 };
 
-constexpr std::size_t kTrackCount = 4;
+constexpr std::size_t kTrackCount = 3;
 
 struct CaseResult
 {
@@ -83,7 +81,6 @@ public:
     // 按单路独立运行，便于 CLI 精准过滤或单独复现
     static TrackReport RunUdpTrack();
     static TrackReport RunBreakpointTrack();
-    static TrackReport RunExternalSimTrack();
     static TrackReport RunPureAlgorithmTrack();
 };
 

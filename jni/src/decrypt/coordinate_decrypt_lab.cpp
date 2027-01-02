@@ -1,6 +1,5 @@
 #include "decrypt/coordinate_decrypt_lab.h"
 
-#include "decrypt/arm64_bridge_pattern.h"
 #include "decrypt/udp_self_test.h"
 
 #ifdef __ANDROID__
@@ -320,7 +319,6 @@ const char *TrackName(TrackId id) noexcept
     {
     case TrackId::Udp: return "1. UDP 解密";
     case TrackId::Breakpoint: return "2. 断点解密";
-    case TrackId::ExternalSim: return "3. 外部模拟";
     case TrackId::PureAlgorithm: return "4. 纯算法解码";
     }
     return "未知";
@@ -768,254 +766,6 @@ TrackReport CoordinateDecryptLab::RunBreakpointTrack()
     return tr;
 }
 
-TrackReport CoordinateDecryptLab::RunExternalSimTrack()
-{
-    ScopedTimer timer;
-    TrackReport tr{};
-    tr.id = TrackId::ExternalSim;
-    tr.name = TrackName(TrackId::ExternalSim);
-
-    using namespace dfm::coord;
-
-    // Case 1: SimulationCoordinateRuntime 生命周期状态机（API30 / Alloc / Busy / UdpUnavailable / Ready）
-    {
-        MappingEngine engine;
-        SimulationCoordinateRuntime rt;
-        MappingInput base{};
-        base.actor = 0x6000001000ULL;
-        base.root = 0x6000002000ULL;
-        base.mesh = 0x6000003000ULL;
-        base.observer = {100.0f, 200.0f, 50.0f};
-        base.frameIndex = 1;
-        base.sessionId = 100;
-        base.udpEnabled = true;
-        base.coordInterpEnabled = true;
-        base.enableCoordLog = false;
-
-        SimulationSnapshot snap{};
-        snap.active = true;
-        snap.actor = base.actor;
-        snap.sessionId = base.sessionId;
-        snap.position = {4500.0f, 6500.0f, 180.0f};
-        snap.basisValid = true;
-
-        SimulationConfig cfg{};
-        cfg.simulatedApiLevel = 29;
-        rt.Configure(cfg);
-        (void)rt.Evaluate(engine, base, snap);
-        const bool api29Blocked = rt.GetCoordInterpreterState() == InterpreterState::Api30Required;
-
-        cfg.simulatedApiLevel = 33;
-        cfg.simulateAllocFailure = true;
-        rt.Configure(cfg);
-        ++base.frameIndex;
-        const MappingResult allocRes = rt.Evaluate(engine, base, snap);
-        const bool allocBlocked = rt.GetCoordInterpreterState() == InterpreterState::AllocFailed &&
-                                  allocRes.status == CoordinateStatus::AllocationFailed;
-
-        cfg.simulateAllocFailure = false;
-        cfg.simulateBusy = true;
-        rt.Configure(cfg);
-        ++base.frameIndex;
-        const MappingResult busyRes = rt.Evaluate(engine, base, snap);
-        const bool busyBlocked = rt.GetCoordInterpreterState() == InterpreterState::Busy &&
-                                 busyRes.status == CoordinateStatus::ContextMismatch;
-
-        cfg.simulateBusy = false;
-        cfg.simulateUdpAvailable = false;
-        rt.Configure(cfg);
-        ++base.frameIndex;
-        const MappingResult readyRes = rt.Evaluate(engine, base, snap);
-        const bool readyOk = rt.GetCoordInterpreterState() == InterpreterState::Ready &&
-                             rt.GetUdpInterpreterState() == InterpreterState::UdpUnavailable &&
-                             readyRes.valid &&
-                             readyRes.source == CoordinateSource::CoordinateDfmInterpreter &&
-                             Near(readyRes.position.x, 4500.0f);
-
-        const bool ok = api29Blocked && allocBlocked && busyBlocked && readyOk;
-        RecordCase(tr, "SimRuntime_LifecycleStates", ok,
-                   ok ? "API<30 -> AllocFailed -> Busy -> UdpUnavailable+CoordReady verified"
-                      : "SimulationCoordinateRuntime lifecycle state mismatch");
-    }
-
-    // Case 2: 连续 InstructionFailed 自动熔断 Quarantined 及恢复
-    {
-        MappingEngine engine;
-        SimulationCoordinateRuntime rt;
-        SimulationConfig cfg{};
-        cfg.simulatedApiLevel = 33;
-        cfg.quarantineThreshold = 3;
-        rt.Configure(cfg);
-
-        MappingInput base{};
-        base.actor = 0x6100001000ULL;
-        base.observer = {0.0f, 0.0f, 0.0f};
-        base.sessionId = 200;
-        base.coordInterpEnabled = true;
-        base.enableCoordLog = false;
-
-        SimulationSnapshot snap{};
-        snap.active = true;
-        snap.actor = base.actor;
-        snap.position = {8200.0f, -3100.0f, 90.0f};
-        snap.faultStatus = CoordinateStatus::ExecutionFailed;
-
-        for (int i = 1; i <= 3; ++i)
-        {
-            base.frameIndex = static_cast<std::uint64_t>(i);
-            (void)rt.Evaluate(engine, base, snap);
-        }
-        const bool quarantined = rt.IsQuarantined() && rt.ConsecutiveFailures() == 3;
-
-        // 即使故障清零，隔离态期间仍拒出 CoordinateDfmInterpreter
-        snap.faultStatus = CoordinateStatus::Ok;
-        base.frameIndex = 4;
-        const MappingResult blocked = rt.Evaluate(engine, base, snap);
-
-        rt.ClearQuarantine();
-        base.frameIndex = 5;
-        const MappingResult recovered = rt.Evaluate(engine, base, snap);
-
-        const bool ok = quarantined && !blocked.valid &&
-                        recovered.valid && recovered.source == CoordinateSource::CoordinateDfmInterpreter &&
-                        Near(recovered.position.x, 8200.0f);
-        RecordCase(tr, "SimRuntime_Quarantine_And_Recovery", ok,
-                   ok ? "3x ExecutionFailed -> Quarantined -> ClearQuarantine -> Ready"
-                      : "Quarantine threshold or recovery failed");
-    }
-
-    // Case 3: 四档优先级仲裁（Mode 0/1/2/3）
-    {
-        MappingEngine engine;
-        SimulationCoordinateRuntime rt;
-        SimulationConfig cfg{};
-        cfg.simulatedApiLevel = 33;
-        cfg.simulateUdpAvailable = true;
-        rt.Configure(cfg);
-
-        MappingInput base{};
-        base.actor = 0x6200001000ULL;
-        base.root = 0x6200002000ULL;
-        base.mesh = 0x6200003000ULL;
-        base.sessionId = 300;
-        base.udpEnabled = true;
-        base.coordInterpEnabled = true;
-        base.enableCoordLog = false;
-        base.replicatedMovement = {true, {1100.0f, 2100.0f, 100.0f}, false};
-        base.rootComponent = {true, {1110.0f, 2110.0f, 100.0f}, true};
-        base.meshComponent = {true, {1120.0f, 2120.0f, 100.0f}, true};
-
-        SimulationSnapshot snap{};
-        snap.active = true;
-        snap.actor = base.actor;
-        snap.udpPacketFresh = true;
-        snap.udpPosition = {1130.0f, 2130.0f, 100.0f};
-        snap.position = {1140.0f, 2140.0f, 100.0f};
-
-        base.frameIndex = 1; base.sourcePriorityMode = 0;
-        const MappingResult m0 = rt.Evaluate(engine, base, snap);
-        base.frameIndex = 2; base.sourcePriorityMode = 1;
-        const MappingResult m1 = rt.Evaluate(engine, base, snap);
-        base.frameIndex = 3; base.sourcePriorityMode = 2;
-        const MappingResult m2 = rt.Evaluate(engine, base, snap);
-        base.frameIndex = 4; base.sourcePriorityMode = 3; snap.udpPacketFresh = false;
-        const MappingResult m3 = rt.Evaluate(engine, base, snap);
-
-        const bool ok = m0.valid && m0.source == CoordinateSource::DfmUdpInterpreter &&
-                        m1.valid && m1.source == CoordinateSource::MeshComponentToWorld &&
-                        m2.valid && m2.source == CoordinateSource::ReplicatedMovement &&
-                        m3.valid && m3.source == CoordinateSource::CoordinateDfmInterpreter;
-        RecordCase(tr, "SimRuntime_PriorityModes_0_to_3", ok,
-                   ok ? "Mode0=UDP Mode1=Mesh Mode2=RepMovement Mode3=CoordInterp"
-                      : "Priority mode arbitration mismatch");
-    }
-
-    // Case 4: 100cm 抗跳变 + WindowUnchanged Hold + SessionReplaced 重置历史
-    {
-        MappingEngine engine;
-        SimulationCoordinateRuntime rt;
-        SimulationConfig cfg{};
-        rt.Configure(cfg);
-
-        MappingInput base{};
-        base.actor = 0x6300001000ULL;
-        base.sessionId = 400;
-        base.coordInterpEnabled = true;
-        base.jumpThresholdCm = 100.0f;
-        base.holdMaxFrames = 5;
-        base.enableCoordLog = false;
-
-        SimulationSnapshot snap{};
-        snap.active = true;
-        snap.actor = base.actor;
-        snap.position = {5000.0f, 5000.0f, 100.0f};
-
-        base.frameIndex = 1;
-        const MappingResult r1 = rt.Evaluate(engine, base, snap);
-
-        // 跳变 250cm -> LastGoodHold + WindowUnchanged
-        base.frameIndex = 2;
-        snap.position = {5250.0f, 5000.0f, 100.0f};
-        const MappingResult r2 = rt.Evaluate(engine, base, snap);
-
-        // 切换 sessionId=401 -> 清除旧历史，新位置立刻 accept
-        base.frameIndex = 3;
-        base.sessionId = 401;
-        snap.sessionId = 401;
-        const MappingResult r3 = rt.Evaluate(engine, base, snap);
-        const MappingDiagnostics diag = engine.GetDiagnostics();
-
-        const bool ok = r1.valid && r1.source == CoordinateSource::CoordinateDfmInterpreter &&
-                        r2.valid && r2.jumpSuppressed && r2.heldLastGood &&
-                        r2.status == CoordinateStatus::WindowUnchanged && Near(r2.position.x, 5000.0f) &&
-                        r3.valid && !r3.heldLastGood && Near(r3.position.x, 5250.0f) &&
-                        diag.totalJumpSuppressed >= 1 && diag.totalLastGoodHold >= 1;
-        RecordCase(tr, "SimRuntime_JumpSuppress_Hold_SessionReset", ok,
-                   ok ? "100cm jump suppressed -> WindowUnchanged hold -> session reset accept"
-                      : "Jump suppress / hold / session reset failed");
-    }
-
-    // 5. BridgeLocator/FindDec 指令指纹回归：排除 MUL/SMULL(Ra=31) 与 LDP/无关栈槽，匹配 MADD+STR[sp]
-    {
-        using namespace coord_dec::pattern;
-        const uint32_t mulOnly[] = {
-            0x9B0A7D28U, // MUL X8, X9, X10 (MADD XZR)
-            0x9B2A7D28U, // SMULL X8, W9, W10 (SMADDL XZR)
-            0xF9000BE8U, // STR X8, [SP, #0x10]
-            0xD65F03C0U, // RET
-        };
-        const uint32_t fuobjectNoSpill[] = {
-            0x9B2A2D28U, // SMADDL X8, W9, W10, X11
-            0x9B2A2D28U, // SMADDL X8, W9, W10, X11
-            0xA94127E8U, // LDP X8, X9, [SP, #0x10] (load, not store)
-            0xF9000BECU, // STR X12, [SP, #0x10] (unrelated reg)
-            0xD65F03C0U, // RET
-        };
-        const uint32_t validHashSpill[] = {
-            0x9B0A2D28U, // MADD X8, X9, X10, X11
-            0xF9000BE8U, // STR X8, [SP, #0x10]
-            0xD65F03C0U, // RET
-        };
-
-        const EntryFingerprint fpMul = FingerprintCodeBuffer(
-            reinterpret_cast<const uint8_t *>(mulOnly), sizeof(mulOnly));
-        const EntryFingerprint fpObj = FingerprintCodeBuffer(
-            reinterpret_cast<const uint8_t *>(fuobjectNoSpill), sizeof(fuobjectNoSpill));
-        const EntryFingerprint fpValid = FingerprintCodeBuffer(
-            reinterpret_cast<const uint8_t *>(validHashSpill), sizeof(validHashSpill));
-
-        const bool ok = (fpMul.madd == 0 && !HasAlgorithmShape(fpMul)) &&
-                        (fpObj.madd == 2 && fpObj.secondMadd && !fpObj.stackStore && !HasAlgorithmShape(fpObj)) &&
-                        (fpValid.madd == 1 && fpValid.stackStore && HasAlgorithmShape(fpValid));
-        RecordCase(tr, "BridgePattern_MulRejection_And_SpillChain", ok,
-                   ok ? "MUL/SMULL(Ra=31) + FUObjectArray/LDP rejected; MADD+STR[sp] matched"
-                      : "Bridge pattern fingerprint mismatch");
-    }
-
-    FinalizeTrack(tr, timer);
-    return tr;
-}
-
 TrackReport CoordinateDecryptLab::RunPureAlgorithmTrack()
 {
     ScopedTimer timer;
@@ -1150,8 +900,7 @@ LabReport CoordinateDecryptLab::RunSelfTests()
     report.has_run = true;
     report.tracks[0] = RunUdpTrack();
     report.tracks[1] = RunBreakpointTrack();
-    report.tracks[2] = RunExternalSimTrack();
-    report.tracks[3] = RunPureAlgorithmTrack();
+    report.tracks[2] = RunPureAlgorithmTrack();
 
     report.all_passed = true;
     for (const TrackReport &t : report.tracks)
@@ -1170,13 +919,12 @@ LabReport CoordinateDecryptLab::RunSelfTests()
     }
 
 #ifdef __ANDROID__
-    EMU_LOGI("decrypt-lab: %s (%d/%d cases, %.2f ms) | UDP=%s BP=%s EMU=%s PURE=%s [synthetic]",
+    EMU_LOGI("decrypt-lab: %s (%d/%d cases, %.2f ms) | UDP=%s BP=%s PURE=%s [synthetic]",
              report.all_passed ? "PASS" : "FAIL",
              report.passed_cases, report.total_cases, report.total_elapsed_ms,
              report.tracks[0].summary.c_str(),
              report.tracks[1].summary.c_str(),
-             report.tracks[2].summary.c_str(),
-             report.tracks[3].summary.c_str());
+             report.tracks[2].summary.c_str());
 #endif
     return report;
 }

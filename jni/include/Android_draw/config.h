@@ -117,10 +117,8 @@ struct Config {
     // （函数入口第一条 ldr q0,[x1]），入口处 x1 指向明文 FVector 源、x0 指向写入目标组件
     // （明文写 x0+0x168、handler 在 x0+0x174）；命中即采 x1 的三浮点，读失败/不可信时回退 sp+0xE0。
     bool breakpoint_vec = false;
-    // v106: 外部模拟解密·动态取钥（decrypt_method == 8）—— 不装任何硬件断点：读 libUE4+0x200beb60 的
-    // decryptFn，用 Unicorn 按真实调用约定（X0=组件+0x238，Q0=密文）离线解密，结果写入断点解密3
-    // 同一张坐标表。开关由 decrypt_method 派生；BIND_BOOL 只用于 ini 往返。
-    bool emu_dynkey = false;
+    // v107: 外部模拟解密 = 动态取钥版（decrypt_method == 3，emu_decrypt），旧 BridgeLocator 版已删除；
+    // 与断点解密3 之间无数据依赖（自带组件登记队列与结果表）。
 
     // ---- v11 类名过滤 / 类名日志（追加在末尾，保证旧 ini 偏移不变）----
     bool class_filter_enable = false;   // 自定义类名过滤开关（默认关 = 全画）
@@ -282,7 +280,6 @@ private:
         BIND_BOOL(breakpoint_decrypt);
         BIND_BOOL(breakpoint_decrypt_v2);
         BIND_BOOL(breakpoint_vec);
-        BIND_BOOL(emu_dynkey);
         BIND_INT(config_revision);
         BIND_BOOL(class_filter_enable);
         BIND_STRING(class_filter);
@@ -527,12 +524,16 @@ public:
             config.touch_mode = 2;
         if (config.decrypt_method < 0)
             config.decrypt_method = 0;
-        else if (config.decrypt_method > 8)
-            config.decrypt_method = 0;
+        else if (config.decrypt_method == 1)
+            config.decrypt_method = 0; // v107: 「坐标解密」只读明文、解不出加密坐标，已移除
         else if (config.decrypt_method == 4 || config.decrypt_method == 5)
             config.decrypt_method = 0; // v98: 断点解密1/2 已从主路删除，旧 ini 自动迁回“解密关”
         else if (config.decrypt_method == 7)
             config.decrypt_method = 6; // v103: 断点解密4 已移除，旧 ini 的 7 迁到断点解密3
+        else if (config.decrypt_method == 8)
+            config.decrypt_method = 3; // v107: v106 的动态取钥(8) 并入「外部模拟解密」(3)
+        else if (config.decrypt_method > 6)
+            config.decrypt_method = 0;
         if (config.decrypt_method != 6 && config.decrypt_method != 7 && methodInFile &&
             config.decrypt_method >= 4 && config.decrypt_method <= 5)
             config.decrypt_method = 0;
@@ -540,8 +541,6 @@ public:
         if (!methodInFile) {
             if (config.udp_decrypt)
                 config.decrypt_method = 2;
-            else if (config.coordinate_decrypt)
-                config.decrypt_method = 1;
             else
                 config.decrypt_method = 0;
         }
@@ -552,14 +551,13 @@ public:
             config.decrypt_method = 0;
             config.config_revision = 1;
         }
-        // 单选组 → 开关（v103: 只保留 0 关 / 1 坐标 / 2 UDP / 3 外部模拟 / 6 断点解密3）
-        config.coordinate_decrypt = (config.decrypt_method == 1);
+        // 单选组 → 开关（v107: 只保留 0 关 / 2 UDP / 3 外部模拟(动态取钥) / 6 断点解密3；各方式互不借数据）
+        config.coordinate_decrypt = false; // v107: 「坐标解密」已移除，字段仅为旧 ini 兼容
         config.udp_decrypt = (config.decrypt_method == 2);
         config.emu_decrypt = (config.decrypt_method == 3);
         config.breakpoint_decrypt = false;
         config.breakpoint_decrypt_v2 = false;
         config.breakpoint_vec = (config.decrypt_method == 6);
-        config.emu_dynkey = (config.decrypt_method == 8);
 
         // QingQingliyuan DFM 移植字段 clamp
         if (config.dfm_run_mode < 0 || config.dfm_run_mode > 2)

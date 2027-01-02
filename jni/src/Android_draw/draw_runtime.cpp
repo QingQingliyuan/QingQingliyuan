@@ -575,13 +575,13 @@ void DrawTabDecrypt()
         // v98: 删除没用的断点解密（method 4）与断点解密2（method 5）。
         // v103: 断点解密4（method 7）与断点解密3 共用同一条 TwT vecbp 管线，按要求移除；
         // 下拉只剩断点解密3（method 6）。老 ini 的 decrypt_method=7 加载时自动迁到 6。
-        // v106: 新增「外部模拟解密·动态取钥（无断点）」（method 8）。
+        // v107: 「坐标解密」(1) 与旧「外部模拟解密」(BridgeLocator 版) 已删除；
+        // 「外部模拟解密」现为动态取钥版（method 3，无断点）；各方式互不借用数据。老 ini 的 1→0、7→6、8→3。
         static const char *const kMethods[] = {
-            "解密关", "坐标解密", "UDP解密", "外部模拟解密", "断点解密3（TwT 硬件断点 · 明文向量）",
-            "外部模拟·动态取钥（无断点）"};
-        static const int kMethodValues[] = {0, 1, 2, 3, 6, 8};
+            "解密关", "UDP解密", "外部模拟解密（动态取钥 · 无断点）", "断点解密3（TwT 硬件断点 · 明文向量）"};
+        static const int kMethodValues[] = {0, 2, 3, 6};
         int methodIdx = 0;
-        for (int mi = 0; mi < 6; ++mi)
+        for (int mi = 0; mi < 4; ++mi)
         {
             if (kMethodValues[mi] == config.decrypt_method)
             {
@@ -589,19 +589,16 @@ void DrawTabDecrypt()
                 break;
             }
         }
-        if (config.decrypt_method == 7)
-            methodIdx = 4; // 旧 ini 的 7 等价于断点解密3
         ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x * 0.62f, 160.0f));
-        if (ImGui::Combo("解密方式##method", &methodIdx, kMethods, 6))
+        if (ImGui::Combo("解密方式##method", &methodIdx, kMethods, 4))
         {
             config.decrypt_method = kMethodValues[methodIdx];
-            config.coordinate_decrypt = (config.decrypt_method == 1);
+            config.coordinate_decrypt = false;
             config.udp_decrypt = (config.decrypt_method == 2);
             config.emu_decrypt = (config.decrypt_method == 3);
             config.breakpoint_decrypt = false;
             config.breakpoint_decrypt_v2 = false;
             config.breakpoint_vec = (config.decrypt_method == 6);
-            config.emu_dynkey = (config.decrypt_method == 8);
         }
 
         qqly::ui::ToggleRow("UDP 优先", &config.udp_priority);
@@ -612,14 +609,10 @@ void DrawTabDecrypt()
         ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
         if (config.decrypt_method == 0)
             ImGui::TextWrapped("解密已关闭：坐标与 UDP 都不走");
-        else if (config.decrypt_method == 1)
-            ImGui::TextWrapped("坐标解密：A/B 候选矩阵 + 状态位放宽 + 帧间连续");
         else if (config.decrypt_method == 2)
             ImGui::TextWrapped("UDP解密：TwT 抓包 + RC4 + 33 进制校验");
         else if (config.decrypt_method == 3)
-            ImGui::TextWrapped("外部模拟解密：Unicorn 仿真，失败看状态行");
-        else if (config.decrypt_method == 8)
-            ImGui::TextWrapped("外部模拟·动态取钥（无断点）：不装任何硬件断点。读 libUE4+0x200beb60 的 decryptFn，用 Unicorn 按真实调用约定（X0=组件+0x238，Q0=密文）离线解密，结果写入断点解密3 同一张坐标表；只读游戏内存");
+            ImGui::TextWrapped("外部模拟解密（动态取钥 · 无断点）：不装任何硬件断点，不借用其它解密方式的数据。读 libUE4+0x200beb60 的 decryptFn，用 Unicorn 按真实调用约定（X0=组件+0x238，Q0=密文）离线解密，结果写入自己的结果表供绘制查询；只读游戏内存");
         else if (config.decrypt_method == 6)
             ImGui::TextWrapped("断点解密3（明文向量）：TwT 硬件执行断点挂 libUE4+0x10451E40（B decryptFn 返回点），命中时取 x20=目标组件、Q0 解密向量，写入 root/mesh 组件坐标表供绘制查询");
         else
@@ -838,106 +831,7 @@ void DrawTabDecrypt()
     }
     else if (config.decrypt_method == 3)
     {
-        if (qqly::ui::BeginCard("##card_dec_emu", "外部模拟"))
-        {
-            qqly::ui::ToggleRow("首次定位后 Dump Shellcode", &config.emu_dump_shellcode);
-            if (qqly::ui::GhostButton("重新探测##emuret", ImVec2(-FLT_MIN, 0.0f)))
-                emu::RetryNow();
-
-            ImGui::Dummy(ImVec2(0.0f, 4.0f));
-            const emu::Status es = emu::GetStatus();
-            char buf[224]{};
-
-            std::snprintf(buf, sizeof(buf),
-                          "%s | 桥 %s | 候选 %d | Probe %s",
-                          es.wanted ? "开" : "关",
-                          es.bridgeReady ? "就绪" : "未就绪",
-                          es.candidates,
-                          es.probeOk ? "成功" : "失败");
-            qqly::ui::KpiRow("外部模拟", buf);
-
-            qqly::ui::KpiRow(
-                "模式",
-                es.mode == 1 ? "明文直读 (ComponentToWorld)"
-                             : (es.mode == 2 ? "桥仿真 (Unicorn)" : "未就绪"));
-
-            std::snprintf(buf, sizeof(buf),
-                          "%s | 参数 %s | key=0x%llX ring=0x%llX",
-                          es.unicornReady ? "OK" : "FAIL",
-                          es.paramsReady ? "OK" : "FAIL",
-                          static_cast<unsigned long long>(es.keyOffset),
-                          static_cast<unsigned long long>(es.ringOffset));
-            qqly::ui::KpiRow("Unicorn", buf);
-
-            std::snprintf(buf, sizeof(buf),
-                          "0x%llX (%s) | 扫描 %d 次",
-                          static_cast<unsigned long long>(es.componentHint),
-                          es.autoHint ? "自动抓取" : "文件/未就绪",
-                          es.probeAttempts);
-            qqly::ui::KpiRow("组件入口", buf);
-
-            std::snprintf(buf, sizeof(buf),
-                          "%llu | 失败 %llu | PACGA %llu/%llu",
-                          static_cast<unsigned long long>(es.coordOk),
-                          static_cast<unsigned long long>(es.coordFail),
-                          static_cast<unsigned long long>(es.pacgaOk),
-                          static_cast<unsigned long long>(es.pacgaFail));
-            qqly::ui::KpiRow("坐标成功", buf);
-
-            if (es.lastError[0] != '\0' && std::strcmp(es.lastError, "-") != 0)
-                qqly::ui::KpiRow("最近错误", es.lastError, &dangerCol);
-
-            static char emuHint[32]{};
-            static bool emuHintInvalid = false;
-            ImGui::Dummy(ImVec2(0.0f, 4.0f));
-            ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x * 0.68f, 160.0f));
-            if (ImGui::InputText("组件地址##emuhint", emuHint, sizeof(emuHint)))
-                emuHintInvalid = false;
-            if (qqly::ui::GhostButton("应用组件##emuhint_apply"))
-            {
-                const char *p = emuHint;
-                while (*p != '\0' && std::isspace(static_cast<unsigned char>(*p)))
-                    ++p;
-                char *end = nullptr;
-                errno = 0;
-                const unsigned long long v = (*p != '\0') ? std::strtoull(p, &end, 16) : 0ULL;
-                if (end != nullptr)
-                {
-                    while (*end != '\0' && std::isspace(static_cast<unsigned char>(*end)))
-                        ++end;
-                }
-                const bool valid =
-                    (*p != '\0') &&
-                    errno == 0 &&
-                    end != nullptr &&
-                    end != p &&
-                    *end == '\0' &&
-                    v >= 0x10000000ULL &&
-                    v <= 0x0000FFFFFFFFFFFFULL &&
-                    (v & 0x7ULL) == 0ULL;
-                if (valid)
-                {
-                    emuHintInvalid = false;
-                    emu::SetLastError("应用组件: 0x%llX", v);
-                    emu::SetComponentHint(static_cast<uint64_t>(v));
-                    emu::RetryNow();
-                }
-                else
-                {
-                    emuHintInvalid = true;
-                }
-            }
-            if (emuHintInvalid)
-            {
-                ImGui::SameLine(0.0f, 8.0f);
-                qqly::ui::Badge("地址无效", qqly::ui::Danger());
-            }
-        }
-        qqly::ui::EndCard();
-    }
-    else if (config.decrypt_method == 8)
-    {
-        if (qqly::ui::BeginCard("##card_dec_dynkey", "外部模拟·动态取钥（无断点）"))
+        if (qqly::ui::BeginCard("##card_dec_dynkey", "外部模拟解密（动态取钥 · 无断点）"))
         {
             const emu::dynkey::Status ds = emu::dynkey::GetStatus();
             char buf[256]{};
@@ -955,11 +849,13 @@ void DrawTabDecrypt()
                           ds.tls != 0 ? "OK" : "0(需 TwT)");
             qqly::ui::KpiRow("引擎", buf);
 
-            std::snprintf(buf, sizeof(buf), "解出 %llu | 缓存 %llu | 失败 %llu | 入表 %llu",
+            std::snprintf(buf, sizeof(buf), "解出 %llu | 缓存 %llu | 失败 %llu | 入表 %llu | 查询命中 %llu/%llu",
                           static_cast<unsigned long long>(ds.ok),
                           static_cast<unsigned long long>(ds.cacheHits),
                           static_cast<unsigned long long>(ds.fail),
-                          static_cast<unsigned long long>(ds.stored));
+                          static_cast<unsigned long long>(ds.stored),
+                          static_cast<unsigned long long>(ds.lookupHits),
+                          static_cast<unsigned long long>(ds.lookups));
             qqly::ui::KpiRow("坐标成功", buf);
 
             std::snprintf(buf, sizeof(buf), "超时 %llu | 读页失败 %llu | 结果无效 %llu | 其它 %llu | 均耗时 %lluus",

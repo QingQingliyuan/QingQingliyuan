@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <memory>
 
+#include "decrypt/fenc_fields.h"
+
 namespace QingQingliyuanBreakpointDecrypt
 {
 // STATE = 0x13969d8（.data，0x80158 B）—— 原 0xc220f8 状态体的静态布局常量。
@@ -41,22 +43,24 @@ inline constexpr uint64_t kMaxComponentPtr = 0xFFFFFFFFFFULL;
 // v91: 8192 槽在两分钟内被约 2000 个组件的 4 份别名键填满（stored 卡在 8056），
 // 新出现玩家的组件再也写不进坐标表 -> 解密漏人。扩容到 65536，并配合满表淘汰。
 inline constexpr uint32_t kHashSlots = 65536;
-inline constexpr uint16_t kPlainHandlerIndex = 0xFFFFU;
-inline constexpr float kMaxWorldCoordCm = 100000.0f;
-// v106: 动态取钥（无断点外部模拟）——坐标表记录超过该时长就重新登记组件给模拟线程（约 8~10Hz 刷新）。
-inline constexpr uint64_t kDynkeyRefreshMs = 120;
 
-// DFM 组件加密偏移常量（与 Offsets.h / NOTES_v24.md 一致）
-inline constexpr uint64_t kRepLocationAbs = 0xB4ULL;
-inline constexpr uint64_t kRepHandlerAbs = 0xC0ULL;
-inline constexpr uint64_t kCompEncVectorOff = 0x148ULL;
-inline constexpr uint64_t kCompEncVectorHandlerOff = 0x154ULL;
-inline constexpr uint64_t kCompCopyOff = 0x160ULL;
-inline constexpr uint64_t kCompCopyHandlerOff = 0x16CULL;
-inline constexpr uint64_t kCompCopyAltHandlerOff = 0x174ULL;
-inline constexpr uint64_t kCompTransformOff = 0x210ULL;
-inline constexpr uint64_t kCompTranslationOff = 0x220ULL;
-inline constexpr uint64_t kCompTransformHandlerOff = 0x238ULL;
+// v107: 字段偏移 / FEncHandler / IsValidWorldCoord 移到中立的 fenc_fields.h（纯格式定义，
+// 各解密方式共用；数据采集互不借用）。这里保留原名，调用方无需改动。
+using QingQingliyuanFEnc::kPlainHandlerIndex;
+using QingQingliyuanFEnc::kMaxWorldCoordCm;
+using QingQingliyuanFEnc::kRepLocationAbs;
+using QingQingliyuanFEnc::kRepHandlerAbs;
+using QingQingliyuanFEnc::kCompEncVectorOff;
+using QingQingliyuanFEnc::kCompEncVectorHandlerOff;
+using QingQingliyuanFEnc::kCompCopyOff;
+using QingQingliyuanFEnc::kCompCopyHandlerOff;
+using QingQingliyuanFEnc::kCompCopyAltHandlerOff;
+using QingQingliyuanFEnc::kCompTransformOff;
+using QingQingliyuanFEnc::kCompTranslationOff;
+using QingQingliyuanFEnc::kCompTransformHandlerOff;
+using QingQingliyuanFEnc::FEncHandler;
+using QingQingliyuanFEnc::DecodeFEncHandler;
+using QingQingliyuanFEnc::IsValidWorldCoord;
 
 // 指针规范化与组件合法性校验
 inline uint64_t ClearPointerTag(uint64_t raw) noexcept
@@ -70,36 +74,6 @@ inline bool IsValidComponentPtr(uint64_t ptr) noexcept
            ptr <= kMaxComponentPtr &&
            (ptr & 0x7ULL) == 0ULL;
 }
-
-// 坐标合法性校验（有限值 / 非零 / 反原点哨兵 / 反 100 哨兵 / 世界范围 / 反共线密文）
-bool IsValidWorldCoord(const float v[3]) noexcept;
-
-// FEncHandler（4B）：+0x0 uint16 Index(0xFFFF=明文), +0x2 int8 bEncrypted, +0x3 uint8 flags
-struct FEncHandler
-{
-    bool read_ok = false;
-    uint16_t index = kPlainHandlerIndex;
-    int8_t b_encrypted = 0;
-    uint8_t flags = 0;
-    uint32_t raw_u32 = 0;
-
-    bool IsPlain() const noexcept
-    {
-        return read_ok && index == kPlainHandlerIndex && b_encrypted == 0;
-    }
-    bool IsEncrypted() const noexcept
-    {
-        return read_ok &&
-               (b_encrypted != 0 ||
-                (index != kPlainHandlerIndex && (index != 0 || flags != 0)));
-    }
-    bool IsUnmarkedZero() const noexcept
-    {
-        return read_ok && raw_u32 == 0;
-    }
-    bool IsDynamic() const noexcept { return (flags & 0x01u) != 0; }
-    bool IsShareKey() const noexcept { return (flags & 0x02u) != 0; }
-};
 
 struct FEncVectorData
 {
@@ -120,7 +94,6 @@ struct FEncTransformData
 
 using ReadMemFn = bool (*)(uint64_t addr, void *buf, size_t len, void *ctx);
 
-FEncHandler DecodeFEncHandler(uint32_t raw) noexcept;
 bool DecodeFEncVector(const uint8_t buf[16], FEncVectorData &out) noexcept;
 bool DecodeFEncTransform(const uint8_t buf[48], FEncTransformData &out) noexcept;
 
@@ -255,9 +228,6 @@ struct SampleRequest
     uint64_t now_ms = 0; // 0 = 自动取系统单调时钟；非 0 用于确定性离线测试
     ReadMemFn read_mem = nullptr;
     void *read_ctx = nullptr;
-    // v106: 为 true 时，把坐标表无记录 / 记录已老（> kDynkeyRefreshMs）的 Root/Mesh 组件登记给
-    // 动态取钥模拟线程（EnqueueEncryptedComponent），由它离线解密后写回同一张坐标表。
-    bool request_dynkey = false;
 };
 
 struct SampleResult
@@ -348,14 +318,6 @@ bool SampleCoordinateIn(SampleContext &ctx, const SampleRequest &req, SampleResu
 //   2) 未命中/过期时按 FEncHandler 校验回退 RepMovement -> Root -> Mesh
 //   3) 100cm 跳变抑制与 Last-Good Hold 断帧保持
 bool SampleCoordinate(const SampleRequest &req, SampleResult &out);
-
-// ---- v106: 动态取钥（无断点外部模拟，emu/dynkey_decrypt.cpp）与采样层之间的接口 ----
-// 固定槽登记队列（按组件指针哈希落槽，重复登记自动合并）。
-void EnqueueEncryptedComponent(uint64_t component) noexcept;
-size_t DrainEncryptedComponents(uint64_t *out, size_t cap) noexcept;
-void ClearEncryptedComponents() noexcept;
-// 把离线解出的明文按断点解密3 同一套键（+0x238/+0x220/+0x210/组件基址）写入坐标表。
-bool StoreEmulatedCoordinate(uint64_t component, uint32_t tag, const float vec[3], uint64_t timestamp_ms);
 
 const char *SampleSourceName(SampleSource src) noexcept;
 const char *KeyKindName(KeyKind kind) noexcept;

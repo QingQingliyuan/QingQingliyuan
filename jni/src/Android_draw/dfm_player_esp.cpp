@@ -16,6 +16,7 @@
 #include "decrypt/udp_coordinate_table.h"
 #include "emu/emu_log.h"
 #include "emu/emu_runtime.h"
+#include "emu/dynkey_decrypt.h"
 
 #include <algorithm>
 #include <array>
@@ -1269,13 +1270,27 @@ namespace
         externalGate.holdMaxFrames =
             static_cast<std::uint32_t>(config.dfm_hold_max_frames);
 
-        // 外部模拟解密（Unicorn）：按 RootComponent 查坐标环。
+        // v107: 外部模拟解密（动态取钥 · 无断点）——独立取数：组件由本循环直接登记给 dynkey，
+        // 明文从 dynkey 自己的结果表取，不经过断点解密的采样器 / 坐标表，也不装断点。
         if (config.emu_decrypt && rootPointerValid)
         {
-            emu::SetComponentHint(root);
-            float ex = 0.0f, ey = 0.0f, ez = 0.0f;
-            if (emu::TryReadCoordinate(root, ex, ey, ez))
+            constexpr uint64_t kDynkeyRefreshMs = 120; // 结果超过此年龄就登记刷新（约 8~10Hz）
+            float dynXyz[3] = {0.0f, 0.0f, 0.0f};
+            uint64_t dynAge = 0;
+            bool dynHit = mesh != 0 && emu::dynkey::Lookup(mesh, dynXyz, 1500, &dynAge);
+            if (!dynHit && root != 0)
+                dynHit = emu::dynkey::Lookup(root, dynXyz, 1500, &dynAge);
+            if (!dynHit || dynAge > kDynkeyRefreshMs)
             {
+                // 工作线程自己读 handler，只对密文态组件跑 decryptFn；明文组件会被跳过。
+                if (root != 0)
+                    emu::dynkey::EnqueueComponent(root);
+                if (mesh != 0)
+                    emu::dynkey::EnqueueComponent(mesh);
+            }
+            if (dynHit)
+            {
+                const float ex = dynXyz[0], ey = dynXyz[1], ez = dynXyz[2];
                 const float finalZ = ez + static_cast<float>(config.coordinate_compensation);
                 const dfm::coord::MappingResult mapped =
                     dfm::coord::SharedMapping().RecordExternalResult(
@@ -1316,8 +1331,7 @@ namespace
 
         // 断点解密优先（非驱动采样管线：坐标表命中 -> FEnc 门禁 -> 跳变抑制/Last-Good Hold）。
         bool bpEncryptedDetected = false;
-        if (config.breakpoint_decrypt || config.breakpoint_decrypt_v2 || config.breakpoint_vec ||
-            config.emu_dynkey)
+        if (config.breakpoint_vec)
         {
             QingQingliyuanBreakpointDecrypt::SampleRequest bpReq{};
             bpReq.actor = actor;
@@ -1337,8 +1351,6 @@ namespace
             bpReq.allow_jump_suppression =
                 config.dfm_jump_suppress;
             bpReq.allow_last_good_hold = config.dfm_last_good_hold;
-            // v106: 动态取钥（无断点外部模拟）——登记密文组件给模拟线程，解出后写回同一张坐标表。
-            bpReq.request_dynkey = config.emu_dynkey;
 
             QingQingliyuanBreakpointDecrypt::SampleResult bpRes{};
             const bool bpOk = QingQingliyuanBreakpointDecrypt::SampleCoordinate(bpReq, bpRes);
@@ -1486,19 +1498,9 @@ namespace
                     }
                     else if (mapped.source == dfm::coord::CoordinateSource::BreakpointDecrypt)
                     {
-                        if (config.emu_dynkey)
-                        {
-                            // v106: 表值来自 Unicorn 离线解密（无断点），按外部模拟来源统计/显示。
-                            ++g_espStats.coordEmu;
-                            g_coordinateDiagnostics.lastSource =
-                                QingQingliyuanCoordinates::Source::Emu;
-                        }
-                        else
-                        {
-                            ++g_espStats.coordBp;
-                            g_coordinateDiagnostics.lastSource =
-                                QingQingliyuanCoordinates::Source::Breakpoint;
-                        }
+                        ++g_espStats.coordBp;
+                        g_coordinateDiagnostics.lastSource =
+                            QingQingliyuanCoordinates::Source::Breakpoint;
                     }
                     else
                     {
@@ -1662,15 +1664,6 @@ namespace
         const bool repTranslationOk =
             repReadOk &&
             dfm::coord::IsReasonableCoordinate({repPos.x, repPos.y, repPos.z});
-        if (config.emu_decrypt && rootPointerValid &&
-            emu::IsComponentOutOfRange(root) &&
-            !meshTranslationOk && !rootTranslationOk && !repTranslationOk)
-        {
-            ++g_espStats.coordFail;
-            ++g_coordinateDiagnostics.failed;
-            return false;
-        }
-
         // 优先走 DFM 坐标管线（不再用 V14 的旧 candidate 覆盖）
         if (config.dfm_coord_mapping)
         {

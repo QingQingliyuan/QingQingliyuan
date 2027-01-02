@@ -517,14 +517,12 @@ int main()
                 config.dfm_radar_port,
                 config.dfm_radar_telemetry);
 
-            emu::Tick(gameReady ? game_pid : 0,
-                      gameReady ? libUE4 : 0);
             QingQingliyuanBreakpointDecrypt::Tick(
                 gameReady ? static_cast<int32_t>(game_pid) : 0,
                 gameReady ? static_cast<uint64_t>(libUE4) : 0);
-            // v106: 外部模拟解密·动态取钥（无断点）——只在解密页选了 method 8 时启动工作线程。
+            // v107: 外部模拟解密（动态取钥，无断点）——只在解密页选了「外部模拟解密」(method 3) 时启动工作线程。
             emu::dynkey::Tick(
-                gameReady && config.emu_dynkey,
+                gameReady && config.emu_decrypt,
                 gameReady ? game_pid : 0,
                 gameReady ? static_cast<uint64_t>(libUE4) : 0);
 
@@ -550,9 +548,9 @@ int main()
             const DFMPlayerEsp::Stats esp = DFMPlayerEsp::GetStats();
             const QingQingliyuanBreakpointDecrypt::Status bp =
                 QingQingliyuanBreakpointDecrypt::GetStatus();
-            // v106: method 8（动态取钥，无断点）时心跳改显示 dynkey 统计：
+            // v107: method 3（外部模拟·动态取钥，无断点）时心跳改显示 dynkey 统计：
             //   tid=GameThread  rot=mode/2  p=缓存命中  e=解出  r=失败  s=入表  h=队列
-            const bool dynkeyMode = config.decrypt_method == 8;
+            const bool dynkeyMode = config.decrypt_method == 3;
             const emu::dynkey::Status dk = dynkeyMode ? emu::dynkey::GetStatus() : emu::dynkey::Status{};
             EMU_LOGI("loop: fps=%.1f ready=%d world=0x%llX actors=%d "
                      "prep=%d tf=%d/%d drawn=%d screen=%d bone=%d/%d "

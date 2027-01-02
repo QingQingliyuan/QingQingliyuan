@@ -26,43 +26,6 @@ bool CandidateAcceptedByHandler(const FEncHandler &h) noexcept
 
 } // namespace
 
-bool IsValidWorldCoord(const float v[3]) noexcept
-{
-    if (v == nullptr || !AllFiniteNonZero(v))
-        return false;
-    if (std::fabs(v[0]) <= 1.0f &&
-        std::fabs(v[1]) <= 1.0f &&
-        std::fabs(v[2]) <= 1.0f)
-    {
-        return false;
-    }
-    if (std::fabs(v[0] - 100.0f) < 2.0f &&
-        std::fabs(v[1] - 100.0f) < 2.0f)
-    {
-        return false;
-    }
-    // NOTES_v24 §4：被标量密文广播的假坐标特征 y == -x
-    if (std::fabs(v[0]) > 10.0f &&
-        std::fabs(v[0] + v[1]) < 0.05f)
-    {
-        return false;
-    }
-    return std::fabs(v[0]) <= kMaxWorldCoordCm &&
-           std::fabs(v[1]) <= kMaxWorldCoordCm &&
-           std::fabs(v[2]) <= kMaxWorldCoordCm;
-}
-
-FEncHandler DecodeFEncHandler(uint32_t raw) noexcept
-{
-    FEncHandler h{};
-    h.read_ok = true;
-    h.raw_u32 = raw;
-    h.index = static_cast<uint16_t>(raw & 0xFFFFU);
-    h.b_encrypted = static_cast<int8_t>((raw >> 16) & 0xFFU);
-    h.flags = static_cast<uint8_t>((raw >> 24) & 0xFFU);
-    return h;
-}
-
 bool DecodeFEncVector(const uint8_t buf[16], FEncVectorData &out) noexcept
 {
     out = {};
@@ -190,16 +153,6 @@ bool SampleCoordinateIn(SampleContext &ctx, const SampleRequest &req, SampleResu
     CoordTableMatch bpMatch{};
     const bool bpAny = QueryCoordinateTableIn(
         ctx, cleanActor, cleanRoot, cleanMesh, req.max_bp_age_ms, bpMatch, nowMs);
-
-    // v106: 动态取钥（无断点外部模拟）——坐标表没有本实体的记录，或记录已超过 kDynkeyRefreshMs，
-    // 就把 Root/Mesh 组件登记给模拟线程；线程自己读 handler，只对密文组件运行 decryptFn。
-    if (req.request_dynkey && (!bpAny || bpMatch.age_ms > kDynkeyRefreshMs))
-    {
-        if (IsValidUserPtr(cleanRoot))
-            EnqueueEncryptedComponent(cleanRoot);
-        if (IsValidUserPtr(cleanMesh))
-            EnqueueEncryptedComponent(cleanMesh);
-    }
 
     // v99: 内存里已是明文的实体（人机 / 未加密目标）每帧都能读到新鲜的 Mesh/Root 平移，
     // 不能再被断点表记录覆盖。真机日志证明表记录存在键错配：多个 actor 的 root 键上出现
