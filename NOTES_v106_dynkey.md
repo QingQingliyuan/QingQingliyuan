@@ -33,13 +33,17 @@
    `0x4A4178` 解析的包格式：**20B 头（BE32@+8、+0xC、+0x10=payload 长度）+ payload + 4B BE 尾**，payload ≤ 0x7FFE；密码层在 `0x4A42F4`，256 项表流式，密钥来自 `ctx`。
 3. **但第 13 把真机原始流（`qql_udp_raw2_m13a/b.bin`，12,820 + 28,300 条）里这种格式命中率 0%**（主数据流 43447↔39401、辅助流 48314↔10096 均为 0）。
    旧 `udp_packet_decoder` 的 `0x00000B00` 头 + libapollo RC4 密钥链在本版同样为 0（`magic=0 key=none`）。→ **libtersafe / libapollo 取钥路线在本版不成立。**
-4. **主数据流 s2c（39401→43447）是明文 UE4 复制流，不需要密钥**：按字节位置统计，pos 6/7/13/14/15 熵为 0、pos 12 熵 0.81、pos 8 熵 3.0，
-   0x00 占比 10%，`fe ff ff ff`/`ff ff ff` 这类「全确认」ack 历史字随处可见——即 `FNetPacketNotify` 包头 + 原始 bunch，没有加密。
-   c2s（43447→39401）字节 1..23 熵 7.98、0x00 占比 0.6%，首字节低 5 位恒 0——客户端上行是高熵（加密/压缩），ESP 不需要它。
-5. 因此 UDP 路线在本版 = **纯协议解析（纯算法）**：`FNetPacketNotify` 包头 → bunch 头 → `UChannel`/ActorChannel → `FRepLayout` 属性 →
-   `AActor::ReplicatedMovement`（`actor+0x9C`，Location `+0xB4`，handler `+0xC0`）。注意真人玩家的 RepMovement 在内存里**仍是 ACE 密文形态**
-   （`(-a,+a,-(a+816))`，emu_v26 实测），拿到后仍要走解密——可直接复用路径一的 dynkey 单元（对 `x0=actor+0xC0`、Q0=`[actor+0xB4]` 跑 `decryptFn`）。
-6. 可选的只读加速点（允许断点时）：`AActor::OnRep_ReplicatedMovement` 位于 `libUE4+0x1043F744`（v24 静态），硬件执行断点命中时 `x0=actor`，
+4. **方向判定（纠正，按 meta[1]=sll_pkttype：0=PACKET_HOST 收，4=PACKET_OUTGOING 发）**：`43447→39401`（pkttype=0）是**服务器→客户端**，
+   `39401→43447`（pkttype=4）是客户端→服务器。此前把两者标反，得出过「s2c 明文、无需密钥」的错误结论，已作废。
+5. **服务器→客户端坐标复制流是高熵密文**：按大小分类，200B 以上 7149 条包体 [16:] 熵 8.00、0x00 占比 0.5%，最大 3876B；
+   首字节 ∈ {00,20,40,…,E0}（低 5 位恒 0，3 位标志字段），尾 5 字节形如 `0a 00 00 00 0c`。客户端→服务器（11538 条，≤865B）是低熵明文（ack/移动）。
+   → 本版 UDP 坐标流确实加密、**需要 key**；旧 `0x00000B00`+RC4 头与 libtersafe tss 20B 头均 0 命中，是另一套封装。
+6. 只读取钥路线（不写内存）：(a) 硬件断点挂 libc `recvfrom`（dynsym 解析），记录 `lr` 得到 libUE4 的 `FSocketBSD::RecvFrom`/`UIpConnection::LowLevelRecv` 调用点；
+   (b) 在 `UNetConnection::ReceivedRawPacket` 入口挂断点，对比 recv 时与该入口时的缓冲区内容，确定解密发生在哪一层；
+   (c) 对解密函数入口挂断点，记录 `x0..x7/sp` 并只读读取指针参数 → key 指针/长度 + 「密文→明文」对照样本；
+   (d) 先复用路径一的 Unicorn 框架直接运行该函数，再用对照样本做纯算法复刻；明文按 UE4 复制流解析（PacketNotify → bunch → ActorChannel → RepMovement），
+   真人 RepMovement 在内存仍是 ACE 密文（`(-a,+a,-(a+816))`），该层继续复用路径一 dynkey（`x0=actor+0xC0`、Q0=`[actor+0xB4]`）。
+7. 可选的只读加速点（允许断点时）：`AActor::OnRep_ReplicatedMovement` 位于 `libUE4+0x1043F744`（v24 静态），硬件执行断点命中时 `x0=actor`，
    读 `actor+0xB4/+0xC0` 即得「密文 + handler」，再交 dynkey 解密；全程不写内存。
 
 ## 三、只读约束审计
