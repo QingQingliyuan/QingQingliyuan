@@ -123,8 +123,12 @@ bool bp_detail::StoreSlotLocked(SampleContext::Impl &impl, uint64_t normKey, uin
     s.used = true;
     s.key = normKey;
     s.tag = tag;
-    std::memcpy(s.a, vec, sizeof(s.a));
-    std::memcpy(s.b, vec, sizeof(s.b));
+    s.a[0] = 0.0f;
+    s.a[1] = 0.0f;
+    s.a[2] = 0.0f;
+    s.b[0] = vec[0];
+    s.b[1] = vec[1];
+    s.b[2] = vec[2];
     s.seq = ++impl.seq;
     s.ts_ms = ts;
     s.src_base = srcBase;

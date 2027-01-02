@@ -237,7 +237,6 @@ long long SteadyNowMs()
 }
 
 const char *const kWorldOffsetFiles[] = {
-    "/sdcard/QingQingliyuan_gworld.txt",
     "/data/adb/AXIOM/config/qingqingliyuan_gworld.txt",
 };
 

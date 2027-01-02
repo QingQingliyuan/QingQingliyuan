@@ -332,7 +332,6 @@ uint64_t LoadComponentHint()
 {
 	static const char *kPaths[] = {
 		"/data/adb/AXIOM/config/emu_component.txt",
-		"/sdcard/emu_component.txt",
 	};
 	for (const char *path : kPaths)
 	{
@@ -388,7 +387,7 @@ uint64_t LoadComponentHint()
 		}
 
 		EMU_LOGI("component hint from %s = 0x%llX", path, value);
-		FILE *ev = std::fopen("/sdcard/QingQingliyuan_dec.txt", "a");
+		FILE *ev = std::fopen("/data/local/tmp/dfm_dec.txt", "a");
 		if (ev)
 		{
 			std::fprintf(ev, "[hint] path=%s value=0x%llX\n", path, value);
@@ -401,7 +400,7 @@ uint64_t LoadComponentHint()
 
 void SaveComponentHint(uint64_t component)
 {
-	const char *path = "/sdcard/emu_component.txt";
+	const char *path = "/data/adb/AXIOM/config/emu_component.txt";
 	FILE *file = std::fopen(path, "w");
 	if (!file)
 	{
@@ -769,7 +768,7 @@ void SetLastError(const char *format, ...)
 	va_end(args);
 	// v36: 错误同时落主日志（同一句话 30 s 内只记一次）。
 	// 旧实现只改面板状态行，日志里查不到「外部模拟为什么失败」，
-	// 只能去 /sdcard/QingQingliyuan_dec.txt 的 [stage] 行逐条倒推。
+	// 只能去 /data/local/tmp/dfm_dec.txt 的 [stage] 行逐条倒推。
 	static uint64_t lastLogMs = 0;
 	static char lastLogged[160] = {};
 	const uint64_t now = NowMs();
@@ -956,7 +955,7 @@ void RetryNow()
 		g_plainLockedComponent = 0;
 		g_plainSwapStreak = 0;
 		SaveComponentHint(g_component);
-		FILE *ev = std::fopen("/sdcard/QingQingliyuan_dec.txt", "a");
+		FILE *ev = std::fopen("/data/local/tmp/dfm_dec.txt", "a");
 		if (ev)
 		{
 			std::fprintf(ev, "[hint] path=ui_input value=0x%llX\n",

@@ -109,7 +109,7 @@ static volatile u64 g_total;
 static volatile u64 g_other;
 static volatile int g_hook_installed;
 static volatile u64 g_dbg_total;
-static volatile int g_log_ctl = 1;
+static volatile int g_log_ctl = 0;
 static hook_err_t g_hook_err = HOOK_NO_ERR;
 
 /*
@@ -734,9 +734,11 @@ static long tw_init(const char *args, const char *event, void *__user reserved)
     g_other = 0;
     g_dbg_total = 0;
     g_hook_installed = 0;
-    pr_info("twt-hwbp: ready args=%s ts=%d se=%d base=%px top=%px\n",
-            args ? args : "-", thread_size, stack_end_offset,
-            (void *)get_current_stack(), (void *)stack_top());
+    if (g_log_ctl) {
+        pr_info("twt-hwbp: ready args=%s ts=%d se=%d base=%px top=%px\n",
+                args ? args : "-", thread_size, stack_end_offset,
+                (void *)get_current_stack(), (void *)stack_top());
+    }
     return 0;
 }
 
@@ -750,7 +752,8 @@ static long tw_exit(void *__user reserved)
     for (i = 0; i < MAX_SLOTS; i++)
         if (g_slots[i].used)
             do_disarm(i);
-    pr_info("twt-hwbp: unloaded\n");
+    if (g_log_ctl)
+        pr_info("twt-hwbp: unloaded\n");
     return 0;
 }
 

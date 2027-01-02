@@ -29,7 +29,26 @@ if ! dmesg 2>/dev/null | grep -q "TwT\]: module init success"; then
   f=$(find /data/adb -maxdepth 4 -name "TwTLoader*" 2>/dev/null | head -n 1)
   [ -n "$f" ] || { echo "loader not found"; exit 2; }
   cp "$f" "$D/twtloader_copy.sh"; chmod 755 "$D/twtloader_copy.sh"
-  setenforce 0; "$Q/twt_pty" "$D/twt_pty_boot.log"; setenforce 1
+  # 优先注入最小 sepolicy 规则后直接加载，避免切换全局 SELinux 状态 (setenforce 0/1)
+  # ksud sepolicy patch 每次只接受一条规则，逐条注入。
+  for rule in "allow su kernel system module_load" "allow su shell_data_file file execute"; do
+    if command -v ksud >/dev/null 2>&1; then
+      ksud sepolicy patch "$rule" >/dev/null 2>&1 || true
+    elif command -v magiskpolicy >/dev/null 2>&1; then
+      magiskpolicy --live "$rule" >/dev/null 2>&1 || true
+    fi
+  done
+  "$Q/twt_pty" "$D/twt_pty_boot.log"
+  if ! dmesg 2>/dev/null | grep -q "TwT\]: module init success"; then
+    # sepolicy 规则未放行时回退到短暂的 setenforce 0/1（默认开启，保证可用；设
+    # QQLY_NO_SETENFORCE_FALLBACK=1 可强制不走回退）。
+    if [ "${QQLY_NO_SETENFORCE_FALLBACK:-0}" != "1" ]; then
+      echo "qql_boot: twt_pty load failed under enforcing SELinux, falling back to setenforce toggle"
+      setenforce 0; "$Q/twt_pty" "$D/twt_pty_boot.log"; setenforce 1
+    else
+      echo "qql_boot: twt_pty load failed under enforcing SELinux (QQLY_NO_SETENFORCE_FALLBACK=1)"
+    fi
+  fi
   dmesg | grep -E "TwT\]: (module init success|success)" | tail -2
 fi
 cp -f "$Q/QingQingliyuan.sh" "$D/QingQingliyuan.sh"; chmod 755 "$D/QingQingliyuan.sh"

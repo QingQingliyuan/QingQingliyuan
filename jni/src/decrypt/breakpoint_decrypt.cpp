@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <errno.h>
 #include <mutex>
@@ -122,6 +123,42 @@ std::vector<VecExtraHandle> g_vec_extras;
 // GameThread，期间 entry=0、B=0，真人框拿不到断点锚点。
 int32_t g_vec_pin_tid = 0;
 int g_vec_pin_fails = 0;
+
+// 自适应额外断点参数：主断点固定在 GameThread，仅在主线程连续 N 秒零命中时才安装额外线程，
+// 安装后连续 M 秒零命中或主线程恢复命中即卸载，避免对局内长期占用多个 BRP 槽位。
+// 主线程零命中多久才挂额外线程：要略大于采样层的停摆 Hold 窗口（1.5s），否则每次主线程
+// 短暂停摆都会先丢 1 段覆盖再补挂；2s 让覆盖缺口不超过 0.5s。
+constexpr uint64_t kExtraArmIdleMs = 2000ULL;
+constexpr uint64_t kExtraDisarmIdleMs = 5000ULL;
+constexpr uint64_t kExtraRearmCooldownMs = 15000ULL;
+constexpr uint64_t kAdaptiveLogIntervalMs = 5000ULL;
+
+uint64_t g_primary_last_total = 0;
+uint64_t g_primary_last_hit_ms = 0;
+uint64_t g_extras_last_total = 0;
+uint64_t g_extras_last_hit_ms = 0;
+uint64_t g_extras_cooldown_until_ms = 0;
+uint64_t g_last_adaptive_log_ms = 0;
+
+size_t MaxHitsPerHandlePerFrame() noexcept
+{
+#ifdef __ANDROID__
+    static const size_t kLimit = []() -> size_t {
+        constexpr size_t kDefault = 1024; // 沿用现状：64 轮 * 16 条
+        const char *env = std::getenv("QQLY_BP_MAX_HITS_PER_FRAME");
+        if (env == nullptr || env[0] == '\0')
+            return kDefault;
+        char *end = nullptr;
+        const unsigned long val = std::strtoul(env, &end, 10);
+        if (end == env || val == 0)
+            return kDefault;
+        return std::clamp<size_t>(static_cast<size_t>(val), 16, 4096);
+    }();
+    return kLimit;
+#else
+    return 1024;
+#endif
+}
 
 const char *LogTag() noexcept
 {
@@ -370,6 +407,40 @@ bool PickVecPinnedCandidate(ThreadCandidate &out)
     return false;
 }
 
+void UninstallExtraBreakpoints(const char *reason = nullptr, uint64_t nowMs = 0)
+{
+    const size_t count = g_vec_extras.size();
+    if (driver != nullptr)
+    {
+        for (const VecExtraHandle &e : g_vec_extras)
+        {
+            if (e.handle == 0)
+                continue;
+            errno = 0;
+            if (!driver->twt_bp_uninst(e.handle))
+            {
+                const int err = errno;
+                EMU_LOGW("%s: extra twt_bp_uninst(0x%llX) tid=%d(%s) failed errno=%d(%s)",
+                         LogTag(),
+                         static_cast<unsigned long long>(e.handle),
+                         e.tid, e.name, err, std::strerror(err));
+            }
+        }
+    }
+    g_vec_extras.clear();
+    g_extras_last_total = 0;
+    g_extras_last_hit_ms = 0;
+    if (reason != nullptr && count > 0 &&
+        (nowMs == 0 || g_last_adaptive_log_ms == 0 ||
+         (nowMs >= g_last_adaptive_log_ms && nowMs - g_last_adaptive_log_ms >= kAdaptiveLogIntervalMs)))
+    {
+        if (nowMs != 0)
+            g_last_adaptive_log_ms = nowMs;
+        EMU_LOGI("%s: adaptive extra breakpoints disarmed (%zu -> 0, reason=%s)",
+                 LogTag(), count, reason);
+    }
+}
+
 void UninstallBreakpoints()
 {
     if (driver)
@@ -386,22 +457,8 @@ void UninstallBreakpoints()
                          g_bp_tid, g_bp_tid_name, err, std::strerror(err));
             }
         }
-        for (const VecExtraHandle &e : g_vec_extras)
-        {
-            if (e.handle == 0)
-                continue;
-            errno = 0;
-            if (!driver->twt_bp_uninst(e.handle))
-            {
-                const int err = errno;
-                EMU_LOGW("%s: vecbp: extra twt_bp_uninst(0x%llX) tid=%d(%s) failed errno=%d(%s)",
-                         LogTag(),
-                         static_cast<unsigned long long>(e.handle),
-                         e.tid, e.name, err, std::strerror(err));
-            }
-        }
     }
-    g_vec_extras.clear();
+    UninstallExtraBreakpoints();
     g_vec_handle = 0;
     g_handle = 0;
     g_installed = false;
@@ -531,6 +588,11 @@ bool InstallVecBreakpointForTid(int32_t targetTid, const char *tidName)
     g_handle = h;
     g_installed = true;
     g_install_ms = NowMs();
+    g_primary_last_total = 0;
+    g_primary_last_hit_ms = g_install_ms;
+    g_extras_last_total = 0;
+    g_extras_last_hit_ms = 0;
+    g_extras_cooldown_until_ms = 0;
     g_install_fail_ms = 0;
     g_install_cooldown_ms = 0;
     g_last_install_errno = 0;
@@ -542,7 +604,6 @@ bool InstallVecBreakpointForTid(int32_t targetTid, const char *tidName)
              static_cast<unsigned long long>(kVecBpEntryOff),
              insn,
              static_cast<unsigned long long>(h), g_num_brps);
-    InstallVecExtraBreakpoints(targetTid, pc);
     return true;
 }
 
@@ -587,11 +648,7 @@ void ProcessVecHit(const twt_bp_hit_item &it, uint64_t expected_pc)
     }
     ++g_vec_from_x1;
 
-    HitDecoded d{};
-    d.valid = true;
-    d.tag = idxReadable ? static_cast<uint32_t>(handlerIdx) : 0U;
-    std::memcpy(d.vec3_b, q0v, sizeof(q0v));
-    std::memcpy(d.vec3_a, q0v, sizeof(q0v));
+    const uint32_t tag = idxReadable ? static_cast<uint32_t>(handlerIdx) : 0U;
 
     // 写入 BuildCoordinateKeys 实际查询的四份键：+0x238 handler（root_tf_handler /
     // mesh_tf_handler）、+0x220 translation、+0x210 transform base、组件基址。
@@ -615,7 +672,7 @@ void ProcessVecHit(const twt_bp_hit_item &it, uint64_t expected_pc)
                 continue;
             }
             // v104: 统一走坐标表单元的 StoreSlotLocked（调用方已持有 table_mu）。
-            if (StoreSlotLocked(*impl, normKey, d.tag, q0v, ts, comp,
+            if (StoreSlotLocked(*impl, normKey, tag, q0v, ts, comp,
                                   static_cast<uint32_t>(storeOffsets[i])))
             {
                 storedAny = true;
@@ -708,6 +765,12 @@ void Reset()
     g_last_idle_log_ms = 0;
     g_vec_pin_tid = 0;
     g_vec_pin_fails = 0;
+    g_primary_last_total = 0;
+    g_primary_last_hit_ms = 0;
+    g_extras_last_total = 0;
+    g_extras_last_hit_ms = 0;
+    g_extras_cooldown_until_ms = 0;
+    g_last_adaptive_log_ms = 0;
     SetError("-");
 }
 
@@ -882,9 +945,12 @@ void Tick(int32_t pid, uint64_t libUE4)
         // v104：每个句柄的累计命中数只累加一次（旧实现每轮都加，pending>16 时 entry 虚高），
         //       并统计已处理条数；累计数减去已处理数即驱动环形缓冲溢出丢失的命中数。
         uint64_t total_vec = 0, pending_vec = 0;
-        auto pollVecHandle = [&](uint64_t handle) {
+        const size_t maxPerFrame = MaxHitsPerHandlePerFrame();
+        auto pollVecHandle = [&](uint64_t handle) -> uint64_t {
             uint64_t total = 0, pending = 0;
-            for (int round = 0; round < 64; ++round)
+            size_t processedThisHandle = 0;
+            twt_bp_hit_item items[16];
+            while (processedThisHandle < maxPerFrame)
             {
                 if (!driver->twt_bp_get_hit_count(handle, &total, &pending))
                 {
@@ -895,30 +961,84 @@ void Tick(int32_t pid, uint64_t libUE4)
                 }
                 if (pending == 0)
                     break;
-                twt_bp_hit_item items[16]{};
-                const size_t want = static_cast<size_t>(std::min<uint64_t>(pending, 16));
+                const size_t remaining = maxPerFrame - processedThisHandle;
+                const size_t want = static_cast<size_t>(
+                    std::min<uint64_t>(pending, std::min<uint64_t>(16ULL, static_cast<uint64_t>(remaining))));
                 const size_t n = driver->twt_bp_get_hit_items(handle, items, want);
                 if (n == 0)
                     break;
                 for (size_t i = 0; i < n; ++i)
                     ProcessVecHit(items[i], g_vec_pc);
                 g_vec_processed += n;
-                if (n < 16)
+                processedThisHandle += n;
+                if (n < want)
                     break;
             }
             total_vec += total;
             pending_vec += pending;
+            return total;
         };
-        pollVecHandle(g_vec_handle);
+        const uint64_t primaryTotal = pollVecHandle(g_vec_handle);
+        uint64_t extrasTotal = 0;
         for (const VecExtraHandle &e : g_vec_extras)
         {
             if (e.handle != 0)
-                pollVecHandle(e.handle);
+                extrasTotal += pollVecHandle(e.handle);
         }
         g_vec_lost = total_vec > g_vec_processed ? total_vec - g_vec_processed : 0;
         g_entry_hits = total_vec;
         g_total_hits = total_vec;
         g_pending = pending_vec;
+
+        // 自适应额外断点调度：主线程有命中时只保留 1 个断点；主线程连续 N 秒零命中才安装额外线程，
+        // 额外线程连续 M 秒零命中即卸载并进入冷却。
+        const uint64_t pollNow = NowMs();
+        const bool primaryGotHits = (primaryTotal > g_primary_last_total);
+        if (primaryGotHits)
+        {
+            g_primary_last_total = primaryTotal;
+            g_primary_last_hit_ms = pollNow;
+        }
+        if (!g_vec_extras.empty())
+        {
+            if (extrasTotal > g_extras_last_total)
+            {
+                g_extras_last_total = extrasTotal;
+                g_extras_last_hit_ms = pollNow;
+            }
+            if (primaryGotHits)
+            {
+                UninstallExtraBreakpoints("primary-active", pollNow);
+            }
+            else if (g_extras_last_hit_ms != 0 &&
+                     pollNow >= g_extras_last_hit_ms &&
+                     (pollNow - g_extras_last_hit_ms) >= kExtraDisarmIdleMs)
+            {
+                g_extras_cooldown_until_ms = pollNow + kExtraRearmCooldownMs;
+                UninstallExtraBreakpoints("extra-idle-timeout", pollNow);
+            }
+        }
+        else if (g_primary_last_hit_ms != 0 &&
+                 pollNow >= g_primary_last_hit_ms &&
+                 (pollNow - g_primary_last_hit_ms) >= kExtraArmIdleMs &&
+                 pollNow >= g_extras_cooldown_until_ms)
+        {
+            InstallVecExtraBreakpoints(g_bp_tid, g_vec_pc);
+            g_extras_last_total = 0;
+            g_extras_last_hit_ms = pollNow;
+            if (g_last_adaptive_log_ms == 0 ||
+                (pollNow >= g_last_adaptive_log_ms &&
+                 (pollNow - g_last_adaptive_log_ms) >= kAdaptiveLogIntervalMs))
+            {
+                g_last_adaptive_log_ms = pollNow;
+                EMU_LOGI("%s: adaptive extra breakpoints armed (primary_idle=%llums extras=%zu)",
+                         LogTag(),
+                         static_cast<unsigned long long>(pollNow - g_primary_last_hit_ms),
+                         g_vec_extras.size());
+            }
+            if (g_vec_extras.empty())
+                g_extras_cooldown_until_ms = pollNow + kExtraRearmCooldownMs;
+        }
 
         // v104: 采集停摆告警（5s 限速）。断点已安装但坐标表 5s 内没有任何新写入时，加密实体
         // 只能靠 Last-Good Hold 维持 kIdleHoldMs，之后消失——这正是“解密不完全”的直接表现。

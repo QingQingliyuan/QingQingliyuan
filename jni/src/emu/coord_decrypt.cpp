@@ -235,7 +235,7 @@ std::vector<uint8_t> g_cachedShellcode;
 
 // v16 诊断：find_dec 失败时把候选方法的反汇编 + component 结构落盘，
 // 供离线补 finder 模式（每把加密不同，只能靠真机样本迭代）。
-constexpr const char *kEvidenceDisasmPath = "/sdcard/QingQingliyuan_dec.txt";
+constexpr const char *kEvidenceDisasmPath = "/data/local/tmp/dfm_dec.txt";
 int g_evidenceCandidates = 0;
 bool g_componentDumped = false;
 std::unordered_set<uint64_t> g_dumpedComponents;
@@ -1071,7 +1071,7 @@ bool TryInitFromBridge(uint64_t context, uint64_t entry, uint64_t component)
 						   methodInsns,
 						   maddCount);
 		// 面板状态行只有 160 字节，中文原因会被截断；这里给短结论，
-		// 完整原因看 QingQingliyuan_emu.log 与 dec.txt 的 find_dec reason 行。
+		// 完整原因看 QingQingliyuan_emu.log 与 dfm_dec.txt 的 find_dec reason 行。
 		emu::SetLastError("外部模拟：find_dec 失败 madd=%u，原因见日志 find_dec reason",
 						  maddCount);
 		if (g_evidenceCandidates < 6 &&

@@ -83,7 +83,6 @@ void InitLog(const char *path)
 		if (!opened)
 		{
 			static const char *kCandidates[] = {
-				"/sdcard/QingQingliyuan_emu.log",
 				"/data/local/tmp/QingQingliyuan_emu.log",
 				"/data/adb/QingQingliyuan_emu.log",
 			};
