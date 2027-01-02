@@ -8,6 +8,7 @@
 #include "driver/driver.h"
 #include "emu/emu_log.h"
 #include "emu/emu_runtime.h"
+#include "emu/dynkey_decrypt.h"
 #include "decrypt/breakpoint_decrypt.h"
 #include "frame_pacer.h"
 #include "native_surface/ANativeWindowCreator.h"
@@ -521,6 +522,11 @@ int main()
             QingQingliyuanBreakpointDecrypt::Tick(
                 gameReady ? static_cast<int32_t>(game_pid) : 0,
                 gameReady ? static_cast<uint64_t>(libUE4) : 0);
+            // v106: 外部模拟解密·动态取钥（无断点）——只在解密页选了 method 8 时启动工作线程。
+            emu::dynkey::Tick(
+                gameReady && config.emu_dynkey,
+                gameReady ? game_pid : 0,
+                gameReady ? static_cast<uint64_t>(libUE4) : 0);
 
             graphics->NewFrame();
             Layout_tick_UI();
@@ -544,6 +550,10 @@ int main()
             const DFMPlayerEsp::Stats esp = DFMPlayerEsp::GetStats();
             const QingQingliyuanBreakpointDecrypt::Status bp =
                 QingQingliyuanBreakpointDecrypt::GetStatus();
+            // v106: method 8（动态取钥，无断点）时心跳改显示 dynkey 统计：
+            //   tid=GameThread  rot=mode/2  p=缓存命中  e=解出  r=失败  s=入表  h=队列
+            const bool dynkeyMode = config.decrypt_method == 8;
+            const emu::dynkey::Status dk = dynkeyMode ? emu::dynkey::GetStatus() : emu::dynkey::Status{};
             EMU_LOGI("loop: fps=%.1f ready=%d world=0x%llX actors=%d "
                      "prep=%d tf=%d/%d drawn=%d screen=%d bone=%d/%d "
                      "coord=%d/%d [M%d R%d U%d E%d B%d] "
@@ -569,16 +579,16 @@ int main()
                      esp.coordRootValid,
                      esp.coordMeshValid,
                      config.decrypt_method,
-                     bp.mode == 3 ? "vecbp" : (bp.mode == 2 ? "bp2" : "bp"),
-                     bp.bp_tid,
-                     bp.bp_tid_name[0] ? bp.bp_tid_name : "-",
-                     bp.thread_idx,
-                     bp.thread_count,
-                     static_cast<unsigned long long>(bp.probe_hits),
-                     static_cast<unsigned long long>(bp.entry_hits),
-                     static_cast<unsigned long long>(bp.ret_hits),
-                     static_cast<unsigned long long>(bp.stored),
-                     static_cast<unsigned long long>(bp.table_hits),
+                     dynkeyMode ? "dynkey" : (bp.mode == 3 ? "vecbp" : (bp.mode == 2 ? "bp2" : "bp")),
+                     dynkeyMode ? static_cast<int>(dk.gameThreadTid) : bp.bp_tid,
+                     dynkeyMode ? "GameThread" : (bp.bp_tid_name[0] ? bp.bp_tid_name : "-"),
+                     dynkeyMode ? static_cast<int>(dk.pipelineMode) : bp.thread_idx,
+                     dynkeyMode ? 2 : bp.thread_count,
+                     static_cast<unsigned long long>(dynkeyMode ? dk.cacheHits : bp.probe_hits),
+                     static_cast<unsigned long long>(dynkeyMode ? dk.ok : bp.entry_hits),
+                     static_cast<unsigned long long>(dynkeyMode ? dk.fail : bp.ret_hits),
+                     static_cast<unsigned long long>(dynkeyMode ? dk.stored : bp.stored),
+                     static_cast<unsigned long long>(dynkeyMode ? dk.queued : bp.table_hits),
                      DFMEspRuntime::Status());
             nextHeartbeat = now + std::chrono::seconds(2);
         }

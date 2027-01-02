@@ -732,6 +732,7 @@ void Reset()
 {
     UninstallBreakpoints();
     GlobalSampleContext().Reset();
+    ClearEncryptedComponents();
     g_pid = 0;
     g_base = 0;
     g_active_mode = 0;

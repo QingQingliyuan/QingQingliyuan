@@ -20,6 +20,7 @@
 #include "decrypt/breakpoint_decrypt.h"
 #include "emu/emu_log.h"
 #include "emu/emu_runtime.h"
+#include "emu/dynkey_decrypt.h"
 
 #include <algorithm>
 #include <android/log.h>
@@ -574,11 +575,13 @@ void DrawTabDecrypt()
         // v98: 删除没用的断点解密（method 4）与断点解密2（method 5）。
         // v103: 断点解密4（method 7）与断点解密3 共用同一条 TwT vecbp 管线，按要求移除；
         // 下拉只剩断点解密3（method 6）。老 ini 的 decrypt_method=7 加载时自动迁到 6。
+        // v106: 新增「外部模拟解密·动态取钥（无断点）」（method 8）。
         static const char *const kMethods[] = {
-            "解密关", "坐标解密", "UDP解密", "外部模拟解密", "断点解密3（TwT 硬件断点 · 明文向量）"};
-        static const int kMethodValues[] = {0, 1, 2, 3, 6};
+            "解密关", "坐标解密", "UDP解密", "外部模拟解密", "断点解密3（TwT 硬件断点 · 明文向量）",
+            "外部模拟·动态取钥（无断点）"};
+        static const int kMethodValues[] = {0, 1, 2, 3, 6, 8};
         int methodIdx = 0;
-        for (int mi = 0; mi < 5; ++mi)
+        for (int mi = 0; mi < 6; ++mi)
         {
             if (kMethodValues[mi] == config.decrypt_method)
             {
@@ -589,7 +592,7 @@ void DrawTabDecrypt()
         if (config.decrypt_method == 7)
             methodIdx = 4; // 旧 ini 的 7 等价于断点解密3
         ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x * 0.62f, 160.0f));
-        if (ImGui::Combo("解密方式##method", &methodIdx, kMethods, 5))
+        if (ImGui::Combo("解密方式##method", &methodIdx, kMethods, 6))
         {
             config.decrypt_method = kMethodValues[methodIdx];
             config.coordinate_decrypt = (config.decrypt_method == 1);
@@ -598,6 +601,7 @@ void DrawTabDecrypt()
             config.breakpoint_decrypt = false;
             config.breakpoint_decrypt_v2 = false;
             config.breakpoint_vec = (config.decrypt_method == 6);
+            config.emu_dynkey = (config.decrypt_method == 8);
         }
 
         qqly::ui::ToggleRow("UDP 优先", &config.udp_priority);
@@ -614,6 +618,8 @@ void DrawTabDecrypt()
             ImGui::TextWrapped("UDP解密：TwT 抓包 + RC4 + 33 进制校验");
         else if (config.decrypt_method == 3)
             ImGui::TextWrapped("外部模拟解密：Unicorn 仿真，失败看状态行");
+        else if (config.decrypt_method == 8)
+            ImGui::TextWrapped("外部模拟·动态取钥（无断点）：不装任何硬件断点。读 libUE4+0x200beb60 的 decryptFn，用 Unicorn 按真实调用约定（X0=组件+0x238，Q0=密文）离线解密，结果写入断点解密3 同一张坐标表；只读游戏内存");
         else if (config.decrypt_method == 6)
             ImGui::TextWrapped("断点解密3（明文向量）：TwT 硬件执行断点挂 libUE4+0x10451E40（B decryptFn 返回点），命中时取 x20=目标组件、Q0 解密向量，写入 root/mesh 组件坐标表供绘制查询");
         else
@@ -926,6 +932,54 @@ void DrawTabDecrypt()
                 ImGui::SameLine(0.0f, 8.0f);
                 qqly::ui::Badge("地址无效", qqly::ui::Danger());
             }
+        }
+        qqly::ui::EndCard();
+    }
+    else if (config.decrypt_method == 8)
+    {
+        if (qqly::ui::BeginCard("##card_dec_dynkey", "外部模拟·动态取钥（无断点）"))
+        {
+            const emu::dynkey::Status ds = emu::dynkey::GetStatus();
+            char buf[256]{};
+            std::snprintf(buf, sizeof(buf), "%s | %s | 管线 %s | mode=%u",
+                          ds.wanted ? "开" : "关",
+                          ds.attached ? "已附加" : "未附加",
+                          ds.pipelineOk ? "OK" : "未就绪",
+                          static_cast<unsigned>(ds.pipelineMode));
+            qqly::ui::KpiRow("动态取钥", buf);
+
+            std::snprintf(buf, sizeof(buf), "%s | decryptFn=0x%llX | GameThread=%llu | TLS=%s",
+                          ds.engineReady ? "Unicorn OK" : "Unicorn 未建",
+                          static_cast<unsigned long long>(ds.decryptFn),
+                          static_cast<unsigned long long>(ds.gameThreadTid),
+                          ds.tls != 0 ? "OK" : "0(需 TwT)");
+            qqly::ui::KpiRow("引擎", buf);
+
+            std::snprintf(buf, sizeof(buf), "解出 %llu | 缓存 %llu | 失败 %llu | 入表 %llu",
+                          static_cast<unsigned long long>(ds.ok),
+                          static_cast<unsigned long long>(ds.cacheHits),
+                          static_cast<unsigned long long>(ds.fail),
+                          static_cast<unsigned long long>(ds.stored));
+            qqly::ui::KpiRow("坐标成功", buf);
+
+            std::snprintf(buf, sizeof(buf), "超时 %llu | 读页失败 %llu | 结果无效 %llu | 其它 %llu | 均耗时 %lluus",
+                          static_cast<unsigned long long>(ds.failTimeout),
+                          static_cast<unsigned long long>(ds.failUnmapped),
+                          static_cast<unsigned long long>(ds.failInvalid),
+                          static_cast<unsigned long long>(ds.failOther),
+                          static_cast<unsigned long long>(ds.avgEmuUs));
+            qqly::ui::KpiRow("失败明细", buf);
+
+            std::snprintf(buf, sizeof(buf), "队列 %u | 退避 %u | 代码页 %llu | PACGA %llu | SVC %llu | 明文跳过 %llu",
+                          ds.queued, ds.backoff,
+                          static_cast<unsigned long long>(ds.codePages),
+                          static_cast<unsigned long long>(ds.pacgaCount),
+                          static_cast<unsigned long long>(ds.svcCount),
+                          static_cast<unsigned long long>(ds.plainSkips));
+            qqly::ui::KpiRow("运行", buf);
+
+            if (ds.lastError[0] != '\0')
+                qqly::ui::KpiRow("最近错误", ds.lastError, &dangerCol);
         }
         qqly::ui::EndCard();
     }

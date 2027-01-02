@@ -43,6 +43,8 @@ inline constexpr uint64_t kMaxComponentPtr = 0xFFFFFFFFFFULL;
 inline constexpr uint32_t kHashSlots = 65536;
 inline constexpr uint16_t kPlainHandlerIndex = 0xFFFFU;
 inline constexpr float kMaxWorldCoordCm = 100000.0f;
+// v106: 动态取钥（无断点外部模拟）——坐标表记录超过该时长就重新登记组件给模拟线程（约 8~10Hz 刷新）。
+inline constexpr uint64_t kDynkeyRefreshMs = 120;
 
 // DFM 组件加密偏移常量（与 Offsets.h / NOTES_v24.md 一致）
 inline constexpr uint64_t kRepLocationAbs = 0xB4ULL;
@@ -253,6 +255,9 @@ struct SampleRequest
     uint64_t now_ms = 0; // 0 = 自动取系统单调时钟；非 0 用于确定性离线测试
     ReadMemFn read_mem = nullptr;
     void *read_ctx = nullptr;
+    // v106: 为 true 时，把坐标表无记录 / 记录已老（> kDynkeyRefreshMs）的 Root/Mesh 组件登记给
+    // 动态取钥模拟线程（EnqueueEncryptedComponent），由它离线解密后写回同一张坐标表。
+    bool request_dynkey = false;
 };
 
 struct SampleResult
@@ -343,6 +348,14 @@ bool SampleCoordinateIn(SampleContext &ctx, const SampleRequest &req, SampleResu
 //   2) 未命中/过期时按 FEncHandler 校验回退 RepMovement -> Root -> Mesh
 //   3) 100cm 跳变抑制与 Last-Good Hold 断帧保持
 bool SampleCoordinate(const SampleRequest &req, SampleResult &out);
+
+// ---- v106: 动态取钥（无断点外部模拟，emu/dynkey_decrypt.cpp）与采样层之间的接口 ----
+// 固定槽登记队列（按组件指针哈希落槽，重复登记自动合并）。
+void EnqueueEncryptedComponent(uint64_t component) noexcept;
+size_t DrainEncryptedComponents(uint64_t *out, size_t cap) noexcept;
+void ClearEncryptedComponents() noexcept;
+// 把离线解出的明文按断点解密3 同一套键（+0x238/+0x220/+0x210/组件基址）写入坐标表。
+bool StoreEmulatedCoordinate(uint64_t component, uint32_t tag, const float vec[3], uint64_t timestamp_ms);
 
 const char *SampleSourceName(SampleSource src) noexcept;
 const char *KeyKindName(KeyKind kind) noexcept;

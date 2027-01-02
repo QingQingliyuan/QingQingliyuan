@@ -117,6 +117,10 @@ struct Config {
     // （函数入口第一条 ldr q0,[x1]），入口处 x1 指向明文 FVector 源、x0 指向写入目标组件
     // （明文写 x0+0x168、handler 在 x0+0x174）；命中即采 x1 的三浮点，读失败/不可信时回退 sp+0xE0。
     bool breakpoint_vec = false;
+    // v106: 外部模拟解密·动态取钥（decrypt_method == 8）—— 不装任何硬件断点：读 libUE4+0x200beb60 的
+    // decryptFn，用 Unicorn 按真实调用约定（X0=组件+0x238，Q0=密文）离线解密，结果写入断点解密3
+    // 同一张坐标表。开关由 decrypt_method 派生；BIND_BOOL 只用于 ini 往返。
+    bool emu_dynkey = false;
 
     // ---- v11 类名过滤 / 类名日志（追加在末尾，保证旧 ini 偏移不变）----
     bool class_filter_enable = false;   // 自定义类名过滤开关（默认关 = 全画）
@@ -278,6 +282,7 @@ private:
         BIND_BOOL(breakpoint_decrypt);
         BIND_BOOL(breakpoint_decrypt_v2);
         BIND_BOOL(breakpoint_vec);
+        BIND_BOOL(emu_dynkey);
         BIND_INT(config_revision);
         BIND_BOOL(class_filter_enable);
         BIND_STRING(class_filter);
@@ -522,7 +527,7 @@ public:
             config.touch_mode = 2;
         if (config.decrypt_method < 0)
             config.decrypt_method = 0;
-        else if (config.decrypt_method > 7)
+        else if (config.decrypt_method > 8)
             config.decrypt_method = 0;
         else if (config.decrypt_method == 4 || config.decrypt_method == 5)
             config.decrypt_method = 0; // v98: 断点解密1/2 已从主路删除，旧 ini 自动迁回“解密关”
@@ -554,6 +559,7 @@ public:
         config.breakpoint_decrypt = false;
         config.breakpoint_decrypt_v2 = false;
         config.breakpoint_vec = (config.decrypt_method == 6);
+        config.emu_dynkey = (config.decrypt_method == 8);
 
         // QingQingliyuan DFM 移植字段 clamp
         if (config.dfm_run_mode < 0 || config.dfm_run_mode > 2)

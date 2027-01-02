@@ -780,6 +780,19 @@ void SetLastError(const char *format, ...)
 	}
 }
 
+bool ConfigureDriverBridge(pid_t pid)
+{
+	if (pid <= 0 || driver == nullptr)
+		return false;
+	Configure(pid);
+	return CoordDriverBridge::IsConfigured();
+}
+
+pid_t FindGameThreadTid(pid_t pid)
+{
+	return FindMainThread(pid);
+}
+
 void Tick(pid_t pid, uintptr_t libUE4)
 {
 	if (!EmuWanted())

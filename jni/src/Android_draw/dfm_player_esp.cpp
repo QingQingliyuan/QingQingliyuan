@@ -1316,7 +1316,8 @@ namespace
 
         // 断点解密优先（非驱动采样管线：坐标表命中 -> FEnc 门禁 -> 跳变抑制/Last-Good Hold）。
         bool bpEncryptedDetected = false;
-        if (config.breakpoint_decrypt || config.breakpoint_decrypt_v2 || config.breakpoint_vec)
+        if (config.breakpoint_decrypt || config.breakpoint_decrypt_v2 || config.breakpoint_vec ||
+            config.emu_dynkey)
         {
             QingQingliyuanBreakpointDecrypt::SampleRequest bpReq{};
             bpReq.actor = actor;
@@ -1336,6 +1337,8 @@ namespace
             bpReq.allow_jump_suppression =
                 config.dfm_jump_suppress;
             bpReq.allow_last_good_hold = config.dfm_last_good_hold;
+            // v106: 动态取钥（无断点外部模拟）——登记密文组件给模拟线程，解出后写回同一张坐标表。
+            bpReq.request_dynkey = config.emu_dynkey;
 
             QingQingliyuanBreakpointDecrypt::SampleResult bpRes{};
             const bool bpOk = QingQingliyuanBreakpointDecrypt::SampleCoordinate(bpReq, bpRes);
@@ -1483,9 +1486,19 @@ namespace
                     }
                     else if (mapped.source == dfm::coord::CoordinateSource::BreakpointDecrypt)
                     {
-                        ++g_espStats.coordBp;
-                        g_coordinateDiagnostics.lastSource =
-                            QingQingliyuanCoordinates::Source::Breakpoint;
+                        if (config.emu_dynkey)
+                        {
+                            // v106: 表值来自 Unicorn 离线解密（无断点），按外部模拟来源统计/显示。
+                            ++g_espStats.coordEmu;
+                            g_coordinateDiagnostics.lastSource =
+                                QingQingliyuanCoordinates::Source::Emu;
+                        }
+                        else
+                        {
+                            ++g_espStats.coordBp;
+                            g_coordinateDiagnostics.lastSource =
+                                QingQingliyuanCoordinates::Source::Breakpoint;
+                        }
                     }
                     else
                     {

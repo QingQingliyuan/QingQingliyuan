@@ -37,6 +37,10 @@ void Tick(pid_t pid, uintptr_t libUE4);
 void Reset();
 // 手动重试：清掉扫描退避与缓存，下一次 Tick 立即重新 BridgeLocator + Probe。
 void RetryNow();
+// v106 动态取钥（无断点外部模拟）复用：把驱动读取 / GameThread TLS / PACGA 回调注册到
+// CoordDriverBridge；以及查 GameThread 的 tid。不安装任何断点。
+bool ConfigureDriverBridge(pid_t pid);
+pid_t FindGameThreadTid(pid_t pid);
 Status GetStatus();
 void SetLastError(const char *format, ...);
 // 玩家 Actor 的 RootComponent：第一次拿到有效指针时自动作为解密入口，

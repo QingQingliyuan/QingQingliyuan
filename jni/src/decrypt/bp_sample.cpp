@@ -191,6 +191,16 @@ bool SampleCoordinateIn(SampleContext &ctx, const SampleRequest &req, SampleResu
     const bool bpAny = QueryCoordinateTableIn(
         ctx, cleanActor, cleanRoot, cleanMesh, req.max_bp_age_ms, bpMatch, nowMs);
 
+    // v106: 动态取钥（无断点外部模拟）——坐标表没有本实体的记录，或记录已超过 kDynkeyRefreshMs，
+    // 就把 Root/Mesh 组件登记给模拟线程；线程自己读 handler，只对密文组件运行 decryptFn。
+    if (req.request_dynkey && (!bpAny || bpMatch.age_ms > kDynkeyRefreshMs))
+    {
+        if (IsValidUserPtr(cleanRoot))
+            EnqueueEncryptedComponent(cleanRoot);
+        if (IsValidUserPtr(cleanMesh))
+            EnqueueEncryptedComponent(cleanMesh);
+    }
+
     // v99: 内存里已是明文的实体（人机 / 未加密目标）每帧都能读到新鲜的 Mesh/Root 平移，
     // 不能再被断点表记录覆盖。真机日志证明表记录存在键错配：多个 actor 的 root 键上出现
     // 同一个定值（如 (0,0,21034.3)），覆盖后人机框被钉在 85~130 米外，即“框不跟人”。

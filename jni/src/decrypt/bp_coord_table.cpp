@@ -4,6 +4,7 @@
 
 #include "decrypt/bp_internal.h"
 
+#include <mutex>
 #include <cstring>
 #include <memory>
 
@@ -382,6 +383,73 @@ const char *KeyKindName(KeyKind kind) noexcept
     case KeyKind::ActorDirect: return "actor_direct";
     }
     return "unknown";
+}
+
+// ---------------------------------------------------------------- v106: 动态取钥（无断点外部模拟）接口
+namespace
+{
+constexpr size_t kEncQueueSlots = 256;
+std::mutex g_encQueueMu;
+uint64_t g_encQueue[kEncQueueSlots] = {};
+} // namespace
+
+void EnqueueEncryptedComponent(uint64_t component) noexcept
+{
+    const uint64_t clean = ClearPointerTag(component);
+    if (!IsValidUserPtr(clean))
+        return;
+    // 固定槽：同一组件反复登记只占一槽；哈希冲突时后到者覆盖，前者下一帧会被再次登记。
+    const uint32_t idx = HashSlot(clean) & static_cast<uint32_t>(kEncQueueSlots - 1);
+    std::lock_guard<std::mutex> lock(g_encQueueMu);
+    g_encQueue[idx] = clean;
+}
+
+size_t DrainEncryptedComponents(uint64_t *out, size_t cap) noexcept
+{
+    size_t n = 0;
+    if (out == nullptr || cap == 0)
+        return 0;
+    std::lock_guard<std::mutex> lock(g_encQueueMu);
+    for (size_t i = 0; i < kEncQueueSlots && n < cap; ++i)
+    {
+        if (g_encQueue[i] != 0)
+        {
+            out[n++] = g_encQueue[i];
+            g_encQueue[i] = 0;
+        }
+    }
+    return n;
+}
+
+void ClearEncryptedComponents() noexcept
+{
+    std::lock_guard<std::mutex> lock(g_encQueueMu);
+    for (size_t i = 0; i < kEncQueueSlots; ++i)
+        g_encQueue[i] = 0;
+}
+
+bool StoreEmulatedCoordinate(uint64_t component, uint32_t tag, const float vec[3], uint64_t timestamp_ms)
+{
+    SampleContext::Impl *impl = GlobalSampleContext().RawImpl();
+    if (impl == nullptr || vec == nullptr)
+        return false;
+    const uint64_t comp = ClearPointerTag(component);
+    if (!IsValidUserPtr(comp))
+        return false;
+    // 与 ProcessVecHit 完全相同的四份键，保证 BuildCoordinateKeys / QueryCoordinateKey 的所有查询路径都能命中。
+    const uint64_t storeOffsets[] = {kCompTransformHandlerOff, kCompTranslationOff, kCompTransformOff, 0ULL};
+    const uint64_t ts = timestamp_ms != 0 ? timestamp_ms : NowMs();
+    bool any = false;
+    std::lock_guard<std::mutex> lock(impl->table_mu);
+    for (const uint64_t off : storeOffsets)
+    {
+        const uint64_t key = ClearPointerTag(comp + off);
+        if (!IsValidUserPtr(key))
+            continue;
+        if (StoreSlotLocked(*impl, key, tag, vec, ts, comp, static_cast<uint32_t>(off)))
+            any = true;
+    }
+    return any;
 }
 
 } // namespace QingQingliyuanBreakpointDecrypt
