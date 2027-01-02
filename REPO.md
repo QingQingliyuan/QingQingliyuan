@@ -2,7 +2,7 @@
 
 - 仓库：https://github.com/QingQingliyuan/QingQingliyuan
 - 默认分支：main
-- 最近集成分支：feat/breakpoint-decrypt-run（v107 新支路）；main 仍为主之路 v86（断点解密3，8cf38e6）
+- 最近集成分支：feat/breakpoint-decrypt-run（v107 新支路 @ 40e4658）；main 仍为主之路 v86（断点解密3，8cf38e6）
 - 最近更新：2027-01-02（v107；Release v107-20270102 含 main-v86(bp3) 与 v107 新支路(bp4) 双版本）
 - 当前版本要点：
   - v107 解密页只剩 4 项：解密关 / UDP解密(2) / 外部模拟解密·动态取钥·无断点(3) / 断点解密3(6)。删除「坐标解密」(1) 与旧 BridgeLocator 外部模拟及其 capstone；各方式互不借数据（dynkey 自带登记队列+结果表，不再用断点解密的采样器/坐标表），只共用 fenc_fields.h 纯格式定义与坐标层校验；旧 ini 1→0、7→6、8→3。详见 NOTES_v107_cleanup.md。
@@ -13,7 +13,7 @@
   - v99 要点仍有效：采集点 libUE4+0x10451E40（x20/Q0）；Mesh/Root 明文可用时不走断点表；65536 槽坐标表；死亡过滤；队伍粘滞。
 - 可观测足迹审计（反重力 Hydrogen Medium 产出）：E:\dsh\_work\df_decrypt_20261226\ag_stealth\report.md（adb_enabled/开发者选项、/dev/uinput 虚拟输入设备、SurfaceFlinger 图层名、进程名等为剩余高/中风险项）。
 - 本地工程目录：E:\dsh\_work\df_decrypt_20261226\repo_sigtrap（新支路）；repo_qing（main）
-- 成品二进制：C:\Users\a'd'mie\Downloads\QingQingliyuan.tf.v106（动态取钥 method=8 新支路，13,115,520 B，sha256 029a18c0b003c5bce1746480c97f5f99d81d940121a0f575ac54bd41dc449551）、QingQingliyuan.tf.v105、QingQingliyuan.tf.main-v86（不入库，Release 可下载）
+- 成品二进制：C:\Users\a'd'mie\Downloads\QingQingliyuan.tf.v107（解密页清理版新支路，11,646,016 B，sha256 bd27fe6508629c429767393b4372a05ef40a29e154d42cb2fb6d9593b0bba52e）、QingQingliyuan.tf.v106、QingQingliyuan.tf.v105、QingQingliyuan.tf.main-v86（不入库，Release 可下载）
 - 构建：powershell -ExecutionPolicy Bypass -File .\build.ps1 -NdkRoot E:\dsh\tools\android-ndk\android-ndk-r27d
 - 主机自测：g++ -std=c++17 -Ijni/include -Ijni/src tests/bp_idle_hold_test.cpp jni/src/decrypt/bp_coord_table.cpp jni/src/decrypt/bp_sample.cpp（mingw：E:\dsh\tools\mingw64\bin）
 - CI 发布：gh workflow run android-native.yml --ref feat/breakpoint-decrypt-run -f release_tag=v<N>-<yyyyMMdd>
