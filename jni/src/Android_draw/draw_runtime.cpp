@@ -12,7 +12,6 @@
 #include "dfm_web_radar.h"
 #include "physx_los.h"
 #include "Android_draw/coordinate_diagnostics.h"
-#include "decrypt/coordinate_decrypt_lab.h"
 #include "decrypt/dfm_coordinate_mapping.h"
 #include "decrypt/udp_coordinate_table.h"
 #include "decrypt/udp_self_test.h"
@@ -565,18 +564,14 @@ void DrawTabSystem()
 void DrawTabDecrypt()
 {
     const ImVec4 dangerCol = qqly::ui::Danger();
+    const ImVec4 okCol = qqly::ui::Ok();
+    const ImVec4 warnCol = qqly::ui::Warn();
 
-    // 0 = 解密关 / 1 = 坐标解密（内存直读+候选校验） / 2 = UDP 解密
-    // 3 = 外部模拟解密（Unicorn 仿真，实验） / 4 = 断点解密（TwT 硬件断点）
-    // 5 = 断点解密2（全量复刻：libUE4+0x200beb60 decryptFn 入口/RET + 热探针）
-    // 6 = 断点解密3（明文向量：libUE4+0x10451E40 B decryptFn 返回点，x20/Q0）
+    // v108: 解密页只保留与当前方式相关的控制 + 一张解密日志卡；旧「测试解密」实验室、
+    // DFM 坐标解释器开关、常态显示的 UDP 抓包/密钥链/坐标表诊断全部收起或删除。
+    // 方式：0 关 / 2 UDP解密 / 3 外部模拟解密（动态取钥·无断点）/ 6 断点解密3；各方式互不借用数据。
     if (qqly::ui::BeginCard("##card_dec_method", "解密方式"))
     {
-        // v98: 删除没用的断点解密（method 4）与断点解密2（method 5）。
-        // v103: 断点解密4（method 7）与断点解密3 共用同一条 TwT vecbp 管线，按要求移除；
-        // 下拉只剩断点解密3（method 6）。老 ini 的 decrypt_method=7 加载时自动迁到 6。
-        // v107: 「坐标解密」(1) 与旧「外部模拟解密」(BridgeLocator 版) 已删除；
-        // 「外部模拟解密」现为动态取钥版（method 3，无断点）；各方式互不借用数据。老 ini 的 1→0、7→6、8→3。
         static const char *const kMethods[] = {
             "解密关", "UDP解密", "外部模拟解密（动态取钥 · 无断点）", "断点解密3（TwT 硬件断点 · 明文向量）"};
         static const int kMethodValues[] = {0, 2, 3, 6};
@@ -601,209 +596,26 @@ void DrawTabDecrypt()
             config.breakpoint_vec = (config.decrypt_method == 6);
         }
 
-        qqly::ui::ToggleRow("UDP 优先", &config.udp_priority);
-        ImGui::SetItemTooltip(
-            "开：先用 UDP 解出的坐标，查不到再回落内存直读\n"
-            "关：只用内存坐标，同时把 UDP 样本按位置就近绑定到 actor");
+        if (config.decrypt_method == 2)
+        {
+            qqly::ui::ToggleRow("UDP 优先", &config.udp_priority);
+            ImGui::SetItemTooltip(
+                "开：先用 UDP 解出的坐标，查不到再回落内存直读\n"
+                "关：只用内存坐标，同时把 UDP 样本按位置就近绑定到 actor");
+        }
 
         ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
         if (config.decrypt_method == 0)
             ImGui::TextWrapped("解密已关闭：坐标与 UDP 都不走");
         else if (config.decrypt_method == 2)
-            ImGui::TextWrapped("UDP解密：TwT 抓包 + RC4 + 33 进制校验");
+            ImGui::TextWrapped("UDP解密：抓服务器下发的坐标复制流并解密（只读取钥，不写游戏内存）。本版包头与密钥正在适配，进度看下方「UDP 诊断」与「解密日志」。");
         else if (config.decrypt_method == 3)
-            ImGui::TextWrapped("外部模拟解密（动态取钥 · 无断点）：不装任何硬件断点，不借用其它解密方式的数据。读 libUE4+0x200beb60 的 decryptFn，用 Unicorn 按真实调用约定（X0=组件+0x238，Q0=密文）离线解密，结果写入自己的结果表供绘制查询；只读游戏内存");
+            ImGui::TextWrapped("外部模拟解密（动态取钥 · 无断点）：不装任何硬件断点，不借用其它解密方式的数据。读 libUE4+0x200beb60 的 decryptFn，用 Unicorn 按真实调用约定（X0=组件+0x238，Q0=密文）离线解密，结果写入自己的结果表供绘制查询；只读游戏内存。");
         else if (config.decrypt_method == 6)
-            ImGui::TextWrapped("断点解密3（明文向量）：TwT 硬件执行断点挂 libUE4+0x10451E40（B decryptFn 返回点），命中时取 x20=目标组件、Q0 解密向量，写入 root/mesh 组件坐标表供绘制查询");
+            ImGui::TextWrapped("断点解密3（明文向量）：TwT 硬件执行断点挂 libUE4+0x10451E40（decryptFn 返回点），命中时取 x20=目标组件、Q0 解密向量，写入自己的坐标表供绘制查询。");
         else
             ImGui::TextWrapped("解密方式未识别");
         ImGui::PopStyleColor();
-    }
-    qqly::ui::EndCard();
-
-    {
-        using namespace qingqingliyuan::decrypt::lab;
-        const LabReport lab = CoordinateDecryptLab::LastReport();
-        const char *labBadge = !lab.has_run
-                                   ? "未运行"
-                                   : (lab.all_passed ? "PASS" : "FAIL");
-        if (qqly::ui::BeginCard("##card_dec_lab", "测试解密", labBadge))
-        {
-            if (qqly::ui::PrimaryButton("运行测试解密##decrypt_lab_run", ImVec2(-FLT_MIN, 0.0f)))
-                CoordinateDecryptLab::RunSelfTests();
-
-            const LabReport cur = CoordinateDecryptLab::LastReport();
-            const ImVec4 okCol = qqly::ui::Ok();
-            const ImVec4 warnCol = qqly::ui::Warn();
-
-            ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
-            ImGui::TextWrapped("%s", cur.disclaimer.c_str());
-            ImGui::PopStyleColor();
-
-            if (!cur.has_run)
-            {
-                qqly::ui::KpiRow("自检状态", "尚未运行（点击上方按钮执行四路离线自检）", &warnCol);
-            }
-            else
-            {
-                char totalBuf[160]{};
-                std::snprintf(totalBuf, sizeof(totalBuf),
-                              "%s | %d/%d 通过 | 总耗时 %.2f ms (合成向量)",
-                              cur.all_passed ? "ALL PASS" : "HAS FAIL",
-                              cur.passed_cases, cur.total_cases, cur.total_elapsed_ms);
-                qqly::ui::KpiRow("四路总览", totalBuf, cur.all_passed ? &okCol : &dangerCol);
-
-                for (const TrackReport &tr : cur.tracks)
-                {
-                    char rowBuf[256]{};
-                    if (tr.passed)
-                    {
-                        std::snprintf(rowBuf, sizeof(rowBuf),
-                                      "PASS %d/%d (%.2f ms)",
-                                      tr.cases_passed, tr.cases_total, tr.elapsed_ms);
-                    }
-                    else
-                    {
-                        std::snprintf(rowBuf, sizeof(rowBuf),
-                                      "FAIL %d/%d (%.2f ms) | %s",
-                                      tr.cases_passed, tr.cases_total, tr.elapsed_ms,
-                                      tr.failure_reason.c_str());
-                    }
-                    qqly::ui::KpiRow(tr.name.c_str(), rowBuf, tr.passed ? &okCol : &dangerCol);
-                }
-
-                if (ImGui::CollapsingHeader("四路用例明细##decrypt_lab_cases"))
-                {
-                    int rowIdx = 0;
-                    for (const TrackReport &tr : cur.tracks)
-                    {
-                        for (const CaseResult &cr : tr.cases)
-                        {
-                            char lineBuf[256]{};
-                            std::snprintf(lineBuf, sizeof(lineBuf),
-                                          "[%s][%s] %s: %s",
-                                          cr.passed ? "PASS" : "FAIL",
-                                          tr.name.c_str(),
-                                          cr.name.c_str(),
-                                          cr.detail.c_str());
-                            qqly::ui::ZebraRow(rowIdx++, lineBuf);
-                        }
-                    }
-                }
-            }
-        }
-        qqly::ui::EndCard();
-    }
-
-    if (qqly::ui::BeginCard("##card_dec_dfm_mapping", "DFM 坐标映射 & 解释器"))
-    {
-        qqly::ui::ToggleRow("启用 DFM 坐标映射管线", &config.dfm_coord_mapping);
-        static const char *const kCoordPriorities[] = {
-            "QingQingliyuan 默认 (UDP -> 坐标解释 -> RepMov -> Root -> Mesh)",
-            "引擎世界优先 (Mesh/Root -> RepMov -> 解释器)",
-            "仅 ReplicatedMovement.Location",
-            "仅解释器 (DFM UDP / coordinate)"};
-        ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x * 0.72f, 180.0f));
-        ImGui::Combo("坐标来源优先级##dfm_cp", &config.dfm_coord_priority, kCoordPriorities, 4);
-
-        qqly::ui::ToggleRow("coordinate DFM interpreter", &config.dfm_coord_interpreter);
-        qqly::ui::ToggleRow("100cm 跳变抑制", &config.dfm_jump_suppress);
-        if (config.dfm_jump_suppress)
-            qqly::ui::SliderRowInt("跳变阈值 (cm)", &config.dfm_jump_threshold_cm, 10, 2000, "%d cm");
-        qqly::ui::ToggleRow("Last-Good Hold (断帧保持)", &config.dfm_last_good_hold);
-        if (config.dfm_last_good_hold)
-            qqly::ui::SliderRowInt("保持最大帧数", &config.dfm_hold_max_frames, 1, 120, "%d 帧");
-        qqly::ui::ToggleRow("输出 dfm-coordinate 日志", &config.dfm_coord_log);
-
-        const dfm::coord::MappingDiagnostics md =
-            dfm::coord::SharedMapping().GetDiagnostics();
-        const ImVec4 okCol = qqly::ui::Ok();
-        const ImVec4 warnCol = qqly::ui::Warn();
-        const ImVec4 errCol = qqly::ui::Danger();
-
-        ImGui::Dummy(ImVec2(0.0f, 4.0f));
-        qqly::ui::KpiRow(
-            "当前坐标来源",
-            dfm::coord::SourceName(md.currentSource),
-            md.currentSource != dfm::coord::CoordinateSource::None ? &okCol : &warnCol);
-        qqly::ui::KpiRow(
-            "dfm-coordinate 状态",
-            dfm::coord::StatusName(md.lastStatus),
-            md.lastStatus == dfm::coord::CoordinateStatus::Ok ? &okCol : &warnCol);
-
-        char udpStateBuf[160]{};
-        std::snprintf(udpStateBuf, sizeof(udpStateBuf),
-                      "%s (%s)",
-                      dfm::coord::InterpreterCategoryName(md.udpInterpreterState),
-                      dfm::coord::InterpreterStateName(md.udpInterpreterState));
-        qqly::ui::KpiRow(
-            "UDP 解释器",
-            udpStateBuf,
-            md.udpInterpreterState == dfm::coord::InterpreterState::Ready
-                ? &okCol
-                : (std::strcmp(dfm::coord::InterpreterCategoryName(md.udpInterpreterState), "error") == 0
-                       ? &errCol
-                       : &warnCol));
-
-        char coordStateBuf[160]{};
-        std::snprintf(coordStateBuf, sizeof(coordStateBuf),
-                      "%s (%s)",
-                      dfm::coord::InterpreterCategoryName(md.coordInterpreterState),
-                      dfm::coord::InterpreterStateName(md.coordInterpreterState));
-        qqly::ui::KpiRow(
-            "坐标解释器",
-            coordStateBuf,
-            md.coordInterpreterState == dfm::coord::InterpreterState::Ready
-                ? &okCol
-                : (std::strcmp(dfm::coord::InterpreterCategoryName(md.coordInterpreterState), "error") == 0
-                       ? &errCol
-                       : &warnCol));
-
-        char buf[256]{};
-        std::snprintf(buf, sizeof(buf),
-                      "%.1f cm / %u 帧 (API %d | reject=%s)",
-                      md.lastReferenceError,
-                      static_cast<unsigned int>(md.lastReferenceAge),
-                      md.androidApiLevel,
-                      dfm::coord::RejectReasonName(md.lastRejectReason));
-        qqly::ui::KpiRow("ref_err / ref_age", buf);
-
-        std::snprintf(buf, sizeof(buf),
-                      "有效 %u(累计 %llu) | 非法拒绝 %u(累计 %llu: 范围 %u / NaN %u) | 跳变抑制 %u(累计 %llu) | Hold %u(累计 %llu)",
-                      static_cast<unsigned int>(md.resolvedCount),
-                      static_cast<unsigned long long>(md.totalValidCount),
-                      static_cast<unsigned int>(md.invalidRejectedCount),
-                      static_cast<unsigned long long>(md.totalInvalidRejectedCount),
-                      static_cast<unsigned int>(md.rangeRejectedCount),
-                      static_cast<unsigned int>(md.nanRejectedCount),
-                      static_cast<unsigned int>(md.countJumpSuppressed),
-                      static_cast<unsigned long long>(md.totalJumpSuppressed),
-                      static_cast<unsigned int>(md.countLastGoodHold),
-                      static_cast<unsigned long long>(md.totalLastGoodHold));
-        qqly::ui::KpiRow("坐标质量计数", buf);
-
-        std::snprintf(buf, sizeof(buf),
-                      "Breakpoint %u | UDP %u | 解释 %u | RepMovement %u | Root %u | Mesh %u | Hold %u",
-                      static_cast<unsigned int>(md.countBreakpoint),
-                      static_cast<unsigned int>(md.countUdp),
-                      static_cast<unsigned int>(md.countCoordInterp),
-                      static_cast<unsigned int>(md.countRepMovement),
-                      static_cast<unsigned int>(md.countRoot),
-                      static_cast<unsigned int>(md.countMesh),
-                      static_cast<unsigned int>(md.countLastGoodHold));
-        qqly::ui::KpiRow("源命中分布", buf);
-
-        if (md.sessionField[0] != '\0')
-        {
-            ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
-            ImGui::TextWrapped("dfm-coordinate: %s | %s | %s | %s | %s",
-                               md.sessionField,
-                               md.entryField,
-                               md.executionField,
-                               md.outputField,
-                               md.contextField);
-            ImGui::PopStyleColor();
-        }
     }
     qqly::ui::EndCard();
 
@@ -858,52 +670,37 @@ void DrawTabDecrypt()
                           static_cast<unsigned long long>(ds.lookups));
             qqly::ui::KpiRow("坐标成功", buf);
 
-            std::snprintf(buf, sizeof(buf), "超时 %llu | 读页失败 %llu | 结果无效 %llu | 其它 %llu | 均耗时 %lluus",
-                          static_cast<unsigned long long>(ds.failTimeout),
-                          static_cast<unsigned long long>(ds.failUnmapped),
-                          static_cast<unsigned long long>(ds.failInvalid),
-                          static_cast<unsigned long long>(ds.failOther),
-                          static_cast<unsigned long long>(ds.avgEmuUs));
-            qqly::ui::KpiRow("失败明细", buf);
+            if (config.decrypt_debug)
+            {
+                std::snprintf(buf, sizeof(buf), "超时 %llu | 读页失败 %llu | 结果无效 %llu | 其它 %llu | 均耗时 %lluus",
+                              static_cast<unsigned long long>(ds.failTimeout),
+                              static_cast<unsigned long long>(ds.failUnmapped),
+                              static_cast<unsigned long long>(ds.failInvalid),
+                              static_cast<unsigned long long>(ds.failOther),
+                              static_cast<unsigned long long>(ds.avgEmuUs));
+                qqly::ui::KpiRow("失败明细", buf);
 
-            std::snprintf(buf, sizeof(buf), "队列 %u | 退避 %u | 代码页 %llu | PACGA %llu | SVC %llu | 明文跳过 %llu",
-                          ds.queued, ds.backoff,
-                          static_cast<unsigned long long>(ds.codePages),
-                          static_cast<unsigned long long>(ds.pacgaCount),
-                          static_cast<unsigned long long>(ds.svcCount),
-                          static_cast<unsigned long long>(ds.plainSkips));
-            qqly::ui::KpiRow("运行", buf);
+                std::snprintf(buf, sizeof(buf), "队列 %u | 退避 %u | 代码页 %llu | PACGA %llu | SVC %llu | 明文跳过 %llu",
+                              ds.queued, ds.backoff,
+                              static_cast<unsigned long long>(ds.codePages),
+                              static_cast<unsigned long long>(ds.pacgaCount),
+                              static_cast<unsigned long long>(ds.svcCount),
+                              static_cast<unsigned long long>(ds.plainSkips));
+                qqly::ui::KpiRow("运行", buf);
+            }
 
             if (ds.lastError[0] != '\0')
                 qqly::ui::KpiRow("最近错误", ds.lastError, &dangerCol);
         }
         qqly::ui::EndCard();
     }
-    else if (config.decrypt_method == 6 || config.decrypt_method == 7)
+    else if (config.decrypt_method == 6)
     {
-        // v103: 只剩断点解密3（method 6；旧 ini 的 7 加载时已迁到 6），走 TwT vecbp 管线。
-        const bool isBp2 = false;
-        const bool isVecBp = true;
-        if (qqly::ui::BeginCard("##card_dec_bp", "断点解密3（TwT 硬件断点 · 明文向量 · vecbp）"))
+        if (qqly::ui::BeginCard("##card_dec_bp", "断点解密3（TwT 硬件断点 · 明文向量）"))
         {
             const QingQingliyuanBreakpointDecrypt::Status bs =
                 QingQingliyuanBreakpointDecrypt::GetStatus();
             char buf[256]{};
-            if (isBp2)
-            {
-                std::snprintf(buf, sizeof(buf),
-                              "phase=%s tid=%d(%s) rot=%d/%d entry=%llu ret=%llu probe=%llu stored=%llu",
-                              bs.phase[0] ? bs.phase : "-",
-                              bs.bp_tid,
-                              bs.bp_tid_name[0] ? bs.bp_tid_name : "-",
-                              bs.thread_idx, bs.thread_count,
-                              static_cast<unsigned long long>(bs.entry_hits),
-                              static_cast<unsigned long long>(bs.ret_hits),
-                              static_cast<unsigned long long>(bs.probe_hits),
-                              static_cast<unsigned long long>(bs.stored));
-                qqly::ui::KpiRow("bp2 统计", buf);
-            }
-
             std::snprintf(buf, sizeof(buf), "%s | %s | 断点 %s | BRP %d | %llus",
                           bs.wanted ? "开" : "关",
                           bs.phase[0] ? bs.phase : "-",
@@ -912,26 +709,13 @@ void DrawTabDecrypt()
                           static_cast<unsigned long long>(bs.elapsed_ms / 1000));
             qqly::ui::KpiRow("实时进度", buf);
 
-            std::snprintf(buf, sizeof(buf), "tid=%d(%s) | rot=%d/%d | entry=%llu ret=%llu",
+            std::snprintf(buf, sizeof(buf), "tid=%d(%s) | 轮换 %d/%d | entry=%llu ret=%llu",
                           bs.bp_tid,
                           bs.bp_tid_name[0] ? bs.bp_tid_name : "-",
                           bs.thread_idx, bs.thread_count,
                           static_cast<unsigned long long>(bs.entry_hits),
                           static_cast<unsigned long long>(bs.ret_hits));
             qqly::ui::KpiRow("线程/命中", buf);
-
-            std::snprintf(buf, sizeof(buf), "热探针=%llu | 调用点命中=%llu | 待配对=%llu",
-                          static_cast<unsigned long long>(bs.probe_hits),
-                          static_cast<unsigned long long>(bs.probe_ret_hits),
-                          static_cast<unsigned long long>(bs.queued));
-            qqly::ui::KpiRow("探针/队列", buf);
-
-            std::snprintf(buf, sizeof(buf), "entry=0x%llX ret=0x%llX | 命中 %llu | 待读 %llu",
-                          static_cast<unsigned long long>(bs.entry_pc),
-                          static_cast<unsigned long long>(bs.target_pc),
-                          static_cast<unsigned long long>(bs.total_hits),
-                          static_cast<unsigned long long>(bs.pending));
-            qqly::ui::KpiRow("断点地址", buf);
 
             std::snprintf(buf, sizeof(buf), "入库 %llu | 丢弃 %llu | 表命中 %llu | 未命中 %llu",
                           static_cast<unsigned long long>(bs.stored),
@@ -940,36 +724,114 @@ void DrawTabDecrypt()
                           static_cast<unsigned long long>(bs.table_misses));
             qqly::ui::KpiRow("坐标表", buf);
 
-            std::snprintf(buf, sizeof(buf), "回退 %llu | Hold %llu | 密文拦截 %llu | 跳变抑制 %llu",
-                          static_cast<unsigned long long>(bs.fallback_hits),
-                          static_cast<unsigned long long>(bs.hold_hits),
-                          static_cast<unsigned long long>(bs.encrypted_skips),
-                          static_cast<unsigned long long>(bs.jump_rejects));
-            qqly::ui::KpiRow("采样回退", buf);
+            if (config.decrypt_debug)
+            {
+                std::snprintf(buf, sizeof(buf), "热探针=%llu | 调用点命中=%llu | 待配对=%llu",
+                              static_cast<unsigned long long>(bs.probe_hits),
+                              static_cast<unsigned long long>(bs.probe_ret_hits),
+                              static_cast<unsigned long long>(bs.queued));
+                qqly::ui::KpiRow("探针/队列", buf);
+
+                std::snprintf(buf, sizeof(buf), "entry=0x%llX ret=0x%llX | 命中 %llu | 待读 %llu",
+                              static_cast<unsigned long long>(bs.entry_pc),
+                              static_cast<unsigned long long>(bs.target_pc),
+                              static_cast<unsigned long long>(bs.total_hits),
+                              static_cast<unsigned long long>(bs.pending));
+                qqly::ui::KpiRow("断点地址", buf);
+
+                std::snprintf(buf, sizeof(buf), "回退 %llu | Hold %llu | 密文拦截 %llu | 跳变抑制 %llu",
+                              static_cast<unsigned long long>(bs.fallback_hits),
+                              static_cast<unsigned long long>(bs.hold_hits),
+                              static_cast<unsigned long long>(bs.encrypted_skips),
+                              static_cast<unsigned long long>(bs.jump_rejects));
+                qqly::ui::KpiRow("采样回退", buf);
+            }
 
             if (bs.last_error[0] != '\0' && std::strcmp(bs.last_error, "-") != 0)
                 qqly::ui::KpiRow("最近错误", bs.last_error, &dangerCol);
 
             if (qqly::ui::GhostButton("重置并重新扫描断点##bp_reset", ImVec2(-FLT_MIN, 0.0f)))
                 QingQingliyuanBreakpointDecrypt::Reset();
-
-            ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
-            if (isVecBp)
-            {
-                ImGui::TextWrapped("vecbp 明文向量（TwT 硬件执行断点）：断点挂在 libUE4+0x10451E40（B decryptFn 返回点，安装前校验指令字 0x17FFFFB8）。"
-                                   "命中时取 x20=目标组件、Q0 的 3 个 float 作为解密世界坐标，按组件 +0x238/+0x220/+0x210 及组件基址写入坐标表，"
-                                   "供 SampleCoordinate 绘制查询；仅当实体自身 Mesh/Root 变换已加密时才使用表值，内存明文可用（人机/未加密目标）时始终用每帧新鲜坐标。"
-                                   "8s 无命中自动轮换线程。method 7 与 method 6 共用这条已验证的 TwT 稳定管线。");
-            }
-            ImGui::PopStyleColor();
         }
         qqly::ui::EndCard();
     }
 
+    // 坐标映射与校验：所有方式共用，但只做坐标层面的校验（跳变抑制 / Last-Good Hold / 来源统计），不取数。
+    if (qqly::ui::BeginCard("##card_dec_dfm_mapping", "坐标映射与校验"))
+    {
+        qqly::ui::ToggleRow("启用 DFM 坐标映射管线", &config.dfm_coord_mapping);
+        static const char *const kCoordPriorities[] = {
+            "默认 (UDP -> RepMov -> Root -> Mesh)",
+            "引擎世界优先 (Mesh/Root -> RepMov)",
+            "仅 ReplicatedMovement.Location"};
+        ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x * 0.72f, 180.0f));
+        ImGui::Combo("坐标来源优先级##dfm_cp", &config.dfm_coord_priority, kCoordPriorities, 3);
+
+        qqly::ui::ToggleRow("100cm 跳变抑制", &config.dfm_jump_suppress);
+        if (config.dfm_jump_suppress)
+            qqly::ui::SliderRowInt("跳变阈值 (cm)", &config.dfm_jump_threshold_cm, 10, 2000, "%d cm");
+        qqly::ui::ToggleRow("Last-Good Hold (断帧保持)", &config.dfm_last_good_hold);
+        if (config.dfm_last_good_hold)
+            qqly::ui::SliderRowInt("保持最大帧数", &config.dfm_hold_max_frames, 1, 120, "%d 帧");
+
+        const dfm::coord::MappingDiagnostics md =
+            dfm::coord::SharedMapping().GetDiagnostics();
+        ImGui::Dummy(ImVec2(0.0f, 4.0f));
+        qqly::ui::KpiRow(
+            "当前坐标来源",
+            dfm::coord::SourceName(md.currentSource),
+            md.currentSource != dfm::coord::CoordinateSource::None ? &okCol : &warnCol);
+        qqly::ui::KpiRow(
+            "dfm-coordinate 状态",
+            dfm::coord::StatusName(md.lastStatus),
+            md.lastStatus == dfm::coord::CoordinateStatus::Ok ? &okCol : &warnCol);
+
+        char buf[256]{};
+        std::snprintf(buf, sizeof(buf),
+                      "有效 %u(累计 %llu) | 非法拒绝 %u(累计 %llu: 范围 %u / NaN %u) | 跳变抑制 %u(累计 %llu) | Hold %u(累计 %llu)",
+                      static_cast<unsigned int>(md.resolvedCount),
+                      static_cast<unsigned long long>(md.totalValidCount),
+                      static_cast<unsigned int>(md.invalidRejectedCount),
+                      static_cast<unsigned long long>(md.totalInvalidRejectedCount),
+                      static_cast<unsigned int>(md.rangeRejectedCount),
+                      static_cast<unsigned int>(md.nanRejectedCount),
+                      static_cast<unsigned int>(md.countJumpSuppressed),
+                      static_cast<unsigned long long>(md.totalJumpSuppressed),
+                      static_cast<unsigned int>(md.countLastGoodHold),
+                      static_cast<unsigned long long>(md.totalLastGoodHold));
+        qqly::ui::KpiRow("坐标质量计数", buf);
+
+        std::snprintf(buf, sizeof(buf),
+                      "Breakpoint %u | UDP %u | RepMovement %u | Root %u | Mesh %u | Hold %u",
+                      static_cast<unsigned int>(md.countBreakpoint),
+                      static_cast<unsigned int>(md.countUdp),
+                      static_cast<unsigned int>(md.countRepMovement),
+                      static_cast<unsigned int>(md.countRoot),
+                      static_cast<unsigned int>(md.countMesh),
+                      static_cast<unsigned int>(md.countLastGoodHold));
+        qqly::ui::KpiRow("源命中分布", buf);
+
+        if (config.decrypt_debug)
+        {
+            qqly::ui::ToggleRow("输出 dfm-coordinate 日志", &config.dfm_coord_log);
+            if (md.sessionField[0] != '\0')
+            {
+                ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
+                ImGui::TextWrapped("dfm-coordinate: %s | %s | %s | %s | %s",
+                                   md.sessionField,
+                                   md.entryField,
+                                   md.executionField,
+                                   md.outputField,
+                                   md.contextField);
+                ImGui::PopStyleColor();
+            }
+        }
+    }
+    qqly::ui::EndCard();
+
     if (qqly::ui::BeginCard("##card_dec_tune", "微调"))
     {
         qqly::ui::SliderRowInt("坐标补偿", &config.coordinate_compensation, -200, 200, "%d");
-        qqly::ui::ToggleRow("脱框时打开##unlock", &config.frame_unlock);
         ImGui::Dummy(ImVec2(0.0f, 2.0f));
         if (qqly::ui::GhostButton(
                 config.decrypt_debug ? "解密调试：开###dec_debug" : "解密调试：关###dec_debug",
@@ -980,205 +842,52 @@ void DrawTabDecrypt()
     }
     qqly::ui::EndCard();
 
-    const qingqingliyuan::udp::PipelineStats udp =
-        qingqingliyuan::udp::SharedPipeline().GetStats();
-
-    if (qqly::ui::BeginCard("##card_dec_capture",
-                            "抓包统计",
-                            qingqingliyuan::udp::StateName(udp.state)))
+    // 解密日志：断点解密3 / 外部模拟解密 / 驱动桥 的日志都进同一个环形缓冲，这里只看解密相关行。
+    if (qqly::ui::BeginCard("##card_dec_log", "解密日志"))
     {
-        if (ImGui::CollapsingHeader("统计详情##cap_detail", ImGuiTreeNodeFlags_DefaultOpen))
+        qqly::ui::KpiRow("日志文件", emu::LogPath());
+        qqly::ui::ToggleRow("自动滚动到底部##dec_log_auto", &config.dfm_log_autoscroll);
+        if (qqly::ui::GhostButton("清空日志缓冲##dec_log_clear", ImVec2(-FLT_MIN, 0.0f)))
+            emu::ClearLogBuffer();
+
+        ImGui::Dummy(ImVec2(0.0f, 4.0f));
+        ImGui::PushStyleColor(ImGuiCol_ChildBg, qqly::ui::SurfaceBg());
+        const bool logBoxOpen = ImGui::BeginChild(
+            "##dec_log_scroll",
+            ImVec2(0.0f, 170.0f),
+            ImGuiChildFlags_Borders,
+            ImGuiWindowFlags_HorizontalScrollbar);
+        ImGui::PopStyleColor();
+        if (logBoxOpen)
         {
-            unsigned long long packets = 0;
-            unsigned long long coordinates = 0;
-            DFMPlayerEsp::GetUnpackCounters(packets, coordinates);
-
-            char buf[256]{};
-            std::snprintf(buf, sizeof(buf),
-                          "%llu 包 | 坐标 %llu",
-                          packets, coordinates);
-            qqly::ui::KpiRow("解包", buf);
-
-            if (qqly::ui::GhostButton("清空计数##unpack", ImVec2(-FLT_MIN, 0.0f)))
-                DFMPlayerEsp::ResetUnpackCounters();
-
-            ImGui::Dummy(ImVec2(0.0f, 4.0f));
-
-            std::snprintf(buf, sizeof(buf),
-                          "%s | 后端 %s | %s",
-                          qingqingliyuan::udp::StateName(udp.state),
-                          udp.capture_userspace ? "用户态 AF_PACKET"
-                                                : (udp.capture_twt ? "内核 TwT" : "内核 DFM"),
-                          udp.capture_bound ? "已绑定端口" : "未绑定端口");
-            qqly::ui::KpiRow("UDP 状态", buf);
-
-            const bool kernelFd = driver && driver->is_kernel_driver_connected();
-            const bool kernelReady = driver && driver->udp_capture_kernel_ready();
-            std::snprintf(buf, sizeof(buf),
-                          "主 fd %s | 抓包 %s | TwT fd %s",
-                          kernelFd ? "在" : "无",
-                          kernelReady ? "可试" : "不可用",
-                          udp.capture_twt ? "已启用" : "未启用");
-            qqly::ui::KpiRow("内核通道", buf);
-
-            if (udp.last_error[0] != '\0')
-                qqly::ui::KpiRow("抓包", udp.last_error, &dangerCol);
-
-            std::snprintf(buf, sizeof(buf),
-                          "抓包 %llu | 魔数 %llu | 解出 %llu (A %llu / B %llu / C %llu)",
-                          static_cast<unsigned long long>(udp.packets_seen),
-                          static_cast<unsigned long long>(udp.packets_magic),
-                          static_cast<unsigned long long>(udp.decoded),
-                          static_cast<unsigned long long>(udp.decoded_a),
-                          static_cast<unsigned long long>(udp.decoded_b),
-                          static_cast<unsigned long long>(udp.decoded_c));
-            qqly::ui::KpiRow("包计数", buf);
-
-            if (udp.capture_userspace)
+            static std::vector<emu::LogEntry> s_decLogEntries;
+            emu::SnapshotLogLines(s_decLogEntries, 3, 64);
+            if (s_decLogEntries.empty())
             {
                 ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
-                ImGui::TextWrapped("用户态抓包：socket 直读，未调用任何内核 ioctl");
+                ImGui::TextUnformatted("暂无解密日志（进局后出现 bpdecrypt / dynkey / udp 行）");
                 ImGui::PopStyleColor();
             }
-
-            std::snprintf(buf, sizeof(buf),
-                          "captured %llu | overflow %llu | truncated %llu",
-                          static_cast<unsigned long long>(udp.capture.captured),
-                          static_cast<unsigned long long>(udp.capture.overflow),
-                          static_cast<unsigned long long>(udp.capture.truncated));
-            qqly::ui::KpiRow("内核", buf);
-
-            std::snprintf(buf, sizeof(buf),
-                          "0x%llx | 游戏 socket fd %d",
-                          static_cast<unsigned long long>(
-                              driver ? driver->udp_capture_handle() : 0),
-                          static_cast<int>(udp.capture_fd));
-            qqly::ui::KpiRow("DFM 绑定句柄", buf);
-
-            if (udp.last_type != 0)
+            else
             {
-                std::snprintf(buf, sizeof(buf),
-                              "type=0x%X stream=0x%08X records=%u len=%llu",
-                              static_cast<unsigned int>(udp.last_type),
-                              static_cast<unsigned int>(udp.last_stream),
-                              static_cast<unsigned int>(udp.last_records),
-                              static_cast<unsigned long long>(udp.last_packet_len));
-                qqly::ui::KpiRow("末包", buf);
-            }
-        }
-    }
-    qqly::ui::EndCard();
-
-    if (qqly::ui::BeginCard("##card_dec_key",
-                            "密钥链",
-                            qingqingliyuan::udp::KeySourceName(udp.key_source)))
-    {
-        if (ImGui::CollapsingHeader("密钥与自检##key_detail", ImGuiTreeNodeFlags_DefaultOpen))
-        {
-            char buf[256]{};
-            std::snprintf(buf, sizeof(buf),
-                          "%s | 尝试 %llu | 解压 %llu",
-                          qingqingliyuan::udp::KeySourceName(udp.key_source),
-                          static_cast<unsigned long long>(udp.key_attempts),
-                          static_cast<unsigned long long>(udp.inflate_hits));
-            qqly::ui::KpiRow("密钥", buf);
-
-            std::snprintf(buf, sizeof(buf),
-                          "候选 %llu | 节点 %llu | container 0x%llx | first 0x%llx | count %llu | 严格 %llu / 宽松 %llu",
-                          static_cast<unsigned long long>(udp.key_candidates),
-                          static_cast<unsigned long long>(udp.key_nodes),
-                          static_cast<unsigned long long>(udp.chain_container),
-                          static_cast<unsigned long long>(udp.chain_first),
-                          static_cast<unsigned long long>(udp.chain_count),
-                          static_cast<unsigned long long>(udp.chain_strict),
-                          static_cast<unsigned long long>(udp.chain_relaxed));
-            qqly::ui::KpiRow("密钥链", buf);
-
-            if (udp.state == qingqingliyuan::udp::PipelineState::NeedKey ||
-                udp.key_source == qingqingliyuan::udp::KeySource::None)
-            {
-                static char keyHex[64] = {};
-                ImGui::Dummy(ImVec2(0.0f, 4.0f));
-                ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x * 0.68f, 160.0f));
-                ImGui::InputText("手动密钥##udpkey", keyHex, sizeof(keyHex));
-                if (qqly::ui::PrimaryButton("应用密钥##udpkey_apply", ImVec2(-FLT_MIN, 0.0f)))
+                for (const emu::LogEntry &entry : s_decLogEntries)
                 {
-                    if (qingqingliyuan::udp::SharedPipeline().SetKeyHex(keyHex))
-                        std::snprintf(keyHex, sizeof(keyHex), "%s", "");
+                    const ImVec4 col =
+                        entry.level == 'E'
+                            ? qqly::ui::Danger()
+                            : (entry.level == 'W' ? qqly::ui::Warn() : qqly::ui::TextDim());
+                    ImGui::PushStyleColor(ImGuiCol_Text, col);
+                    ImGui::TextUnformatted(entry.line.c_str());
+                    ImGui::PopStyleColor();
                 }
-                ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
-                ImGui::TextWrapped(
-                    "密钥静态不可得：先试 DFM_SGAME_PAYLOAD_KEY，"
-                    "再走 libapollo 对象链；仍失败时在此填 32 位 hex。");
-                ImGui::PopStyleColor();
-            }
-
-            ImGui::Dummy(ImVec2(0.0f, 4.0f));
-            if (qqly::ui::GhostButton("解码自检##udpselftest", ImVec2(-FLT_MIN, 0.0f)))
-                qingqingliyuan::udp::RunDecoderSelfTest();
-            ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
-            ImGui::TextWrapped("%s", qingqingliyuan::udp::LastSelfTestReport());
-            ImGui::PopStyleColor();
-        }
-    }
-    qqly::ui::EndCard();
-
-    if (qqly::ui::BeginCard("##card_dec_coord", "坐标表"))
-    {
-        if (ImGui::CollapsingHeader("坐标表与明细##coord_detail", ImGuiTreeNodeFlags_DefaultOpen))
-        {
-            unsigned long long hits = 0;
-            unsigned long long tableSize = 0;
-            unsigned long long walked = 0;
-            unsigned long long scanned = 0;
-            DFMPlayerEsp::GetUdpCoordCounters(hits, tableSize, walked, scanned);
-
-            char buf[256]{};
-            std::snprintf(buf, sizeof(buf),
-                          "%llu 条 | 命中 %llu | 走表 %llu | 扫描 %llu",
-                          tableSize, hits, walked, scanned);
-            qqly::ui::KpiRow("坐标表", buf);
-
-            const qingqingliyuan::udp::CoordinateStats coord =
-                qingqingliyuan::udp::SharedCoordinates().GetStats();
-            std::snprintf(buf, sizeof(buf),
-                          "绑定 %llu | 过期 %llu | 未命中 %llu | 丢弃 %llu",
-                          static_cast<unsigned long long>(coord.associated),
-                          static_cast<unsigned long long>(coord.expired),
-                          static_cast<unsigned long long>(coord.misses),
-                          static_cast<unsigned long long>(coord.rejected));
-            qqly::ui::KpiRow("绑定", buf);
-
-            if (tableSize == 0 && udp.decoded > 0)
-            {
-                ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
-                ImGui::TextWrapped("已解出包但未解析出坐标：记录体布局与预期不符。");
-                ImGui::PopStyleColor();
-            }
-
-            const std::vector<qingqingliyuan::udp::CoordSample> udpSamples =
-                qingqingliyuan::udp::SharedCoordinates().Snapshot(8);
-            if (!udpSamples.empty())
-            {
-                char hdrBuf[64]{};
-                std::snprintf(hdrBuf, sizeof(hdrBuf),
-                              "解出坐标 %u 条（最近 8 条）",
-                              static_cast<unsigned int>(udpSamples.size()));
-                qqly::ui::SectionHeader(hdrBuf);
-
-                int rowIdx = 0;
-                for (const qingqingliyuan::udp::CoordSample &sample : udpSamples)
+                if (config.dfm_log_autoscroll &&
+                    ImGui::GetScrollY() >= ImGui::GetScrollMaxY() - 24.0f)
                 {
-                    char lineBuf[128]{};
-                    std::snprintf(lineBuf, sizeof(lineBuf),
-                                  "id=%08X sub=%u  x=%.1f y=%.1f z=%.1f",
-                                  static_cast<unsigned int>(sample.id),
-                                  static_cast<unsigned int>(sample.subtype),
-                                  sample.x, sample.y, sample.z);
-                    qqly::ui::ZebraRow(rowIdx++, lineBuf);
+                    ImGui::SetScrollHereY(1.0f);
                 }
             }
         }
+        ImGui::EndChild();
     }
     qqly::ui::EndCard();
 
@@ -1222,14 +931,161 @@ void DrawTabDecrypt()
                               debug.lastX, debug.lastY, debug.lastZ);
                 qqly::ui::KpiRow("最后来源", buf);
 
+                qqly::ui::ToggleRow("脱框时打开（缓存维护读）##unlock", &config.frame_unlock);
                 qqly::ui::KpiRow(
                     "读命令",
                     config.frame_unlock
-                        ? "0xC0204405 缓存维护读（脱框时打开）"
+                        ? "0xC0204405 缓存维护读"
                         : "0xC0204403 普通读");
             }
         }
         qqly::ui::EndCard();
+
+        if (config.decrypt_method == 2)
+        {
+            const qingqingliyuan::udp::PipelineStats udp =
+                qingqingliyuan::udp::SharedPipeline().GetStats();
+
+            if (qqly::ui::BeginCard("##card_dec_capture",
+                                    "UDP 抓包统计",
+                                    qingqingliyuan::udp::StateName(udp.state)))
+            {
+                if (ImGui::CollapsingHeader("统计详情##cap_detail"))
+                {
+                    char buf[256]{};
+                    std::snprintf(buf, sizeof(buf),
+                                  "%s | 后端 %s | %s",
+                                  qingqingliyuan::udp::StateName(udp.state),
+                                  udp.capture_userspace ? "用户态 AF_PACKET"
+                                                        : (udp.capture_twt ? "内核 TwT" : "内核 DFM"),
+                                  udp.capture_bound ? "已绑定端口" : "未绑定端口");
+                    qqly::ui::KpiRow("UDP 状态", buf);
+
+                    const bool kernelFd = driver && driver->is_kernel_driver_connected();
+                    const bool kernelReady = driver && driver->udp_capture_kernel_ready();
+                    std::snprintf(buf, sizeof(buf),
+                                  "主 fd %s | 抓包 %s | TwT fd %s",
+                                  kernelFd ? "在" : "无",
+                                  kernelReady ? "可试" : "不可用",
+                                  udp.capture_twt ? "已启用" : "未启用");
+                    qqly::ui::KpiRow("内核通道", buf);
+
+                    if (udp.last_error[0] != '\0')
+                        qqly::ui::KpiRow("抓包", udp.last_error, &dangerCol);
+
+                    std::snprintf(buf, sizeof(buf),
+                                  "抓包 %llu | 魔数 %llu | 解出 %llu (A %llu / B %llu / C %llu)",
+                                  static_cast<unsigned long long>(udp.packets_seen),
+                                  static_cast<unsigned long long>(udp.packets_magic),
+                                  static_cast<unsigned long long>(udp.decoded),
+                                  static_cast<unsigned long long>(udp.decoded_a),
+                                  static_cast<unsigned long long>(udp.decoded_b),
+                                  static_cast<unsigned long long>(udp.decoded_c));
+                    qqly::ui::KpiRow("包计数", buf);
+
+                    std::snprintf(buf, sizeof(buf),
+                                  "captured %llu | overflow %llu | truncated %llu",
+                                  static_cast<unsigned long long>(udp.capture.captured),
+                                  static_cast<unsigned long long>(udp.capture.overflow),
+                                  static_cast<unsigned long long>(udp.capture.truncated));
+                    qqly::ui::KpiRow("内核", buf);
+
+                    if (udp.last_type != 0)
+                    {
+                        std::snprintf(buf, sizeof(buf),
+                                      "type=0x%X stream=0x%08X records=%u len=%llu",
+                                      static_cast<unsigned int>(udp.last_type),
+                                      static_cast<unsigned int>(udp.last_stream),
+                                      static_cast<unsigned int>(udp.last_records),
+                                      static_cast<unsigned long long>(udp.last_packet_len));
+                        qqly::ui::KpiRow("末包", buf);
+                    }
+                }
+            }
+            qqly::ui::EndCard();
+
+            if (qqly::ui::BeginCard("##card_dec_key",
+                                    "UDP 密钥",
+                                    qingqingliyuan::udp::KeySourceName(udp.key_source)))
+            {
+                if (ImGui::CollapsingHeader("密钥与自检##key_detail"))
+                {
+                    char buf[256]{};
+                    std::snprintf(buf, sizeof(buf),
+                                  "%s | 尝试 %llu | 解压 %llu",
+                                  qingqingliyuan::udp::KeySourceName(udp.key_source),
+                                  static_cast<unsigned long long>(udp.key_attempts),
+                                  static_cast<unsigned long long>(udp.inflate_hits));
+                    qqly::ui::KpiRow("密钥", buf);
+
+                    static char keyHex[64] = {};
+                    ImGui::SetNextItemWidth(std::max(ImGui::GetContentRegionAvail().x * 0.68f, 160.0f));
+                    ImGui::InputText("手动密钥##udpkey", keyHex, sizeof(keyHex));
+                    if (qqly::ui::PrimaryButton("应用密钥##udpkey_apply", ImVec2(-FLT_MIN, 0.0f)))
+                    {
+                        if (qingqingliyuan::udp::SharedPipeline().SetKeyHex(keyHex))
+                            std::snprintf(keyHex, sizeof(keyHex), "%s", "");
+                    }
+                    ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
+                    ImGui::TextWrapped(
+                        "密钥静态不可得时在此填 32 位 hex（可由断点/读内存取得后粘贴）。");
+                    ImGui::PopStyleColor();
+
+                    if (qqly::ui::GhostButton("解码自检##udpselftest", ImVec2(-FLT_MIN, 0.0f)))
+                        qingqingliyuan::udp::RunDecoderSelfTest();
+                    ImGui::PushStyleColor(ImGuiCol_Text, qqly::ui::TextDim());
+                    ImGui::TextWrapped("%s", qingqingliyuan::udp::LastSelfTestReport());
+                    ImGui::PopStyleColor();
+                }
+            }
+            qqly::ui::EndCard();
+
+            if (qqly::ui::BeginCard("##card_dec_coord", "UDP 坐标表"))
+            {
+                if (ImGui::CollapsingHeader("坐标表与明细##coord_detail"))
+                {
+                    unsigned long long hits = 0;
+                    unsigned long long tableSize = 0;
+                    unsigned long long walked = 0;
+                    unsigned long long scanned = 0;
+                    DFMPlayerEsp::GetUdpCoordCounters(hits, tableSize, walked, scanned);
+
+                    char buf[256]{};
+                    std::snprintf(buf, sizeof(buf),
+                                  "%llu 条 | 命中 %llu | 走表 %llu | 扫描 %llu",
+                                  tableSize, hits, walked, scanned);
+                    qqly::ui::KpiRow("坐标表", buf);
+
+                    const qingqingliyuan::udp::CoordinateStats coord =
+                        qingqingliyuan::udp::SharedCoordinates().GetStats();
+                    std::snprintf(buf, sizeof(buf),
+                                  "绑定 %llu | 过期 %llu | 未命中 %llu | 丢弃 %llu",
+                                  static_cast<unsigned long long>(coord.associated),
+                                  static_cast<unsigned long long>(coord.expired),
+                                  static_cast<unsigned long long>(coord.misses),
+                                  static_cast<unsigned long long>(coord.rejected));
+                    qqly::ui::KpiRow("绑定", buf);
+
+                    const std::vector<qingqingliyuan::udp::CoordSample> udpSamples =
+                        qingqingliyuan::udp::SharedCoordinates().Snapshot(8);
+                    if (!udpSamples.empty())
+                    {
+                        int rowIdx = 0;
+                        for (const qingqingliyuan::udp::CoordSample &sample : udpSamples)
+                        {
+                            char lineBuf[128]{};
+                            std::snprintf(lineBuf, sizeof(lineBuf),
+                                          "id=%08X sub=%u  x=%.1f y=%.1f z=%.1f",
+                                          static_cast<unsigned int>(sample.id),
+                                          static_cast<unsigned int>(sample.subtype),
+                                          sample.x, sample.y, sample.z);
+                            qqly::ui::ZebraRow(rowIdx++, lineBuf);
+                        }
+                    }
+                }
+            }
+            qqly::ui::EndCard();
+        }
     }
 }
 

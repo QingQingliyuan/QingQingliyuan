@@ -192,10 +192,13 @@ void SnapshotLogLines(std::vector<LogEntry> &out, int filter, std::size_t maxCou
 		}
 		else if (filter == 3)
 		{
+			// v108: 「解密与断点」= 断点解密3(bpdecrypt) / 外部模拟解密(dynkey、emu、bridge) / UDP / 驱动桥
 			match = it->line.find("bpdecrypt") != std::string::npos ||
+					it->line.find("dynkey") != std::string::npos ||
 					it->line.find("udp") != std::string::npos ||
 					it->line.find("emu") != std::string::npos ||
-					it->line.find("Bridge") != std::string::npos;
+					it->line.find("bridge") != std::string::npos ||
+					it->line.find("decrypt") != std::string::npos;
 		}
 		if (match)
 			out.push_back(*it);

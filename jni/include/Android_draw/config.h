@@ -568,6 +568,8 @@ public:
             config.dfm_region = 0;
         if (config.dfm_coord_priority < 0 || config.dfm_coord_priority > 3)
             config.dfm_coord_priority = 0;
+        if (config.dfm_coord_priority > 2)
+            config.dfm_coord_priority = 0; // v108: 「仅解释器」优先级随 DFM 坐标解释器开关一起下架
         if (config.dfm_jump_threshold_cm < 10)
             config.dfm_jump_threshold_cm = 10;
         else if (config.dfm_jump_threshold_cm > 2000)
