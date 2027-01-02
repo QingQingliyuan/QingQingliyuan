@@ -2,9 +2,10 @@
 
 - 仓库：https://github.com/QingQingliyuan/QingQingliyuan
 - 默认分支：main
-- 最近集成分支：feat/breakpoint-decrypt-run（v107 新支路 @ 40e4658）；main 仍为主之路 v86（断点解密3，8cf38e6）
-- 最近更新：2027-01-02（v107；Release v107-20270102 含 main-v86(bp3) 与 v107 新支路(bp4) 双版本）
+- 最近集成分支：feat/breakpoint-decrypt-run（v108 新支路 @ 7d550d2）；main 仍为主之路 v86（断点解密3，8cf38e6）
+- 最近更新：2027-01-02（v108；Release v108-20270102 含 main-v86(bp3) 与 v108 新支路(bp4) 双版本）
 - 当前版本要点：
+  - v108 解密页 UI 精简：只保留 解密方式 / 当前方式状态卡 / 坐标映射与校验 / 微调 / 解密日志 五张卡；删除「测试解密」自检卡、DFM 坐标解释器开关与相关行、bp2 死分支；UDP 抓包统计/密钥/坐标表只在「解密调试」开且 UDP 方式下显示；日志过滤新增 dynkey/decrypt/bridge。详见 NOTES_v107_cleanup.md v108 节。
   - v107 解密页只剩 4 项：解密关 / UDP解密(2) / 外部模拟解密·动态取钥·无断点(3) / 断点解密3(6)。删除「坐标解密」(1) 与旧 BridgeLocator 外部模拟及其 capstone；各方式互不借数据（dynkey 自带登记队列+结果表，不再用断点解密的采样器/坐标表），只共用 fenc_fields.h 纯格式定义与坐标层校验；旧 ini 1→0、7→6、8→3。详见 NOTES_v107_cleanup.md。
 - v106 外部模拟解密·动态取钥（decrypt_method=8，无断点、不写游戏内存）：读 libUE4+0x200beb60 decryptFn / +0x200beb68 mode，工作线程每 40ms 对采样层登记的密文组件用 Unicorn 按真实调用约定（X0=组件+0x238，Q0=密文）跑 decryptFn，Q0 低 12B 经 IsValidWorldCoord 后写入断点解密3 同一张坐标表；UI 下拉第 6 项 + 状态卡；心跳 `method=8 dynkey:...`。真机未验证。
   - UDP 路线取证（NOTES_v106_dynkey.md §二）：libtersafe 本版导出 tss_sdk_encryptpacket@0x1CE100/decryptpacket@0x1CE480，但其 20B 头格式与旧 0x00000B00/RC4 头在真机第 13 把原始流均 0 命中。按 sll_pkttype 纠正方向后：服务器→客户端坐标流（43447→39401）是高熵密文（熵 8.00、首字节低 5 位恒 0、尾 `…0000000c`），客户端上行是明文——本版 UDP 需要 key。只读取钥路线：断点挂 libc recvfrom → libUE4 接收链 → 解密函数入口读 x0..x7 取 key → Unicorn/纯算法解密 → UE4 复制流解析；真人 RepMovement 仍是 ACE 密文，复用 dynkey。
@@ -13,7 +14,7 @@
   - v99 要点仍有效：采集点 libUE4+0x10451E40（x20/Q0）；Mesh/Root 明文可用时不走断点表；65536 槽坐标表；死亡过滤；队伍粘滞。
 - 可观测足迹审计（反重力 Hydrogen Medium 产出）：E:\dsh\_work\df_decrypt_20261226\ag_stealth\report.md（adb_enabled/开发者选项、/dev/uinput 虚拟输入设备、SurfaceFlinger 图层名、进程名等为剩余高/中风险项）。
 - 本地工程目录：E:\dsh\_work\df_decrypt_20261226\repo_sigtrap（新支路）；repo_qing（main）
-- 成品二进制：C:\Users\a'd'mie\Downloads\QingQingliyuan.tf.v107（解密页清理版新支路，11,646,016 B，sha256 bd27fe6508629c429767393b4372a05ef40a29e154d42cb2fb6d9593b0bba52e）、QingQingliyuan.tf.v106、QingQingliyuan.tf.v105、QingQingliyuan.tf.main-v86（不入库，Release 可下载）
+- 成品二进制：C:\Users\a'd'mie\Downloads\QingQingliyuan.tf.v108（解密页精简版新支路，11,591,312 B，sha256 dc1804a1708c04f7f171964e872f9142730f828b91a5075e3afc78cf2b807e65）、QingQingliyuan.tf.v107、QingQingliyuan.tf.v106、QingQingliyuan.tf.main-v86（不入库，Release 可下载）
 - 构建：powershell -ExecutionPolicy Bypass -File .\build.ps1 -NdkRoot E:\dsh\tools\android-ndk\android-ndk-r27d
 - 主机自测：g++ -std=c++17 -Ijni/include -Ijni/src tests/bp_idle_hold_test.cpp jni/src/decrypt/bp_coord_table.cpp jni/src/decrypt/bp_sample.cpp（mingw：E:\dsh\tools\mingw64\bin）
 - CI 发布：gh workflow run android-native.yml --ref feat/breakpoint-decrypt-run -f release_tag=v<N>-<yyyyMMdd>
